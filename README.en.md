@@ -8,6 +8,9 @@
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20Linux-34C759?style=flat-square" />
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
+    <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
+<a href="#contributors"><img alt="All Contributors" src="https://img.shields.io/badge/All%20Contributors-10-007AFF?style=flat-square" /></a>
+<!-- ALL-CONTRIBUTORS-BADGE:END -->
   </p>
   <p>
     <a href="README.md">简体中文</a> &nbsp;|&nbsp; <strong>English</strong> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/">Website</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/docs/">Docs</a>
@@ -102,6 +105,41 @@ Download the latest packages and APKs from [GitHub Releases](https://github.com/
 | **Android** | `HacBox-v*-arm64-v8a.apk` | Android 8.0+ (API 26+) |
 | **Windows** | `HacBox-v*-win-x64.zip` | Windows 10 / 11 (x64), portable ZIP with in-app updates |
 | **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | Linux x64 distributions |
+
+---
+
+## Contributors
+
+Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/en/reference/emoji-key/)):
+
+<!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
+<!-- prettier-ignore-start -->
+<!-- markdownlint-disable -->
+<table>
+  <tbody>
+    <tr>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/WenSu577"><img src="https://avatars.githubusercontent.com/u/57711961?v=4&size=100" width="100px" height="100px" alt="WenSu577"/><br /><sub><b>WenSu577</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3AWenSu577" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/shionryuu"><img src="https://avatars.githubusercontent.com/u/8946974?v=4&size=100" width="100px" height="100px" alt="shionryuu"/><br /><sub><b>shionryuu</b></sub></a><br /><a href="#ideas-shionryuu" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/xmengnet"><img src="https://avatars.githubusercontent.com/u/51263043?v=4&size=100" width="100px" height="100px" alt="xmengnet"/><br /><sub><b>xmengnet</b></sub></a><br /><a href="#ideas-xmengnet" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/sxljj521-pixel"><img src="https://avatars.githubusercontent.com/u/271796666?v=4&size=100" width="100px" height="100px" alt="故山河万里"/><br /><sub><b>故山河万里</b></sub></a><br /><a href="#ideas-sxljj521-pixel" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/biankobe24"><img src="https://avatars.githubusercontent.com/u/9103468?v=4&size=100" width="100px" height="100px" alt="biankobe24"/><br /><sub><b>biankobe24</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Abiankobe24" title="Bug reports">🐛</a> <a href="#ideas-biankobe24" title="Ideas, Planning, & Feedback">🤔</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/Otis0227"><img src="https://avatars.githubusercontent.com/u/106000651?v=4&size=100" width="100px" height="100px" alt="Otis0227"/><br /><sub><b>Otis0227</b></sub></a><br /><a href="#ideas-Otis0227" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/ads12333"><img src="https://avatars.githubusercontent.com/u/195622540?v=4&size=100" width="100px" height="100px" alt="gitvip770"/><br /><sub><b>gitvip770</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Aads12333" title="Bug reports">🐛</a> <a href="#ideas-ads12333" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/zhangxuewen1112"><img src="https://avatars.githubusercontent.com/u/33448454?v=4&size=100" width="100px" height="100px" alt="Ioco"/><br /><sub><b>Ioco</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues/9" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/wanwushequ"><img src="https://avatars.githubusercontent.com/u/233606456?v=4&size=100" width="100px" height="100px" alt="Michael"/><br /><sub><b>Michael</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Awanwushequ" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/necrosn"><img src="https://avatars.githubusercontent.com/u/72331367?v=4&size=100" width="100px" height="100px" alt="necrosn"/><br /><sub><b>necrosn</b></sub></a><br /><a href="#ideas-necrosn" title="Ideas, Planning, & Feedback">🤔</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- markdownlint-restore -->
+<!-- prettier-ignore-end -->
+
+<!-- ALL-CONTRIBUTORS-LIST:END -->
+
+This project follows the [all-contributors](https://github.com/all-contributors/all-contributors) specification. Contributions of any kind are welcome!
 
 ---
 

@@ -108,6 +108,11 @@ export function classifyDesktopAssetKey(name) {
   if (lower.endsWith('-win-x64.msi') || (lower.endsWith('.msi') && !lower.includes('arm64'))) return 'win32-x64-msi'
   if (lower.endsWith('-win-x64.zip') || lower.endsWith('-win32-x64.zip')) return 'win32-x64-zip'
 
+  // The native macOS client starts from the 0.3.2 tree. Do not resurface
+  // discontinued Electron packages when no current macOS release exists.
+  const mac = /^hacbox-v?(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[a-z0-9.-]+)?-(?:macos|darwin)-(arm64|x64)\.(zip|dmg)$/.exec(lower)
+  if (mac && compareSemver(mac[1], '0.3.2') >= 0) return `darwin-${mac[2]}-${mac[3]}`
+
   // Linux x64 (aligned 1:1 with desktop/crates/hacbox-platform/src/target.rs & hacbox-updater/src/feed.rs)
   const isArm64 = lower.includes('arm64') || lower.includes('aarch64')
   if (!isArm64) {
@@ -121,6 +126,8 @@ export function classifyDesktopAssetKey(name) {
 export function desktopTargetForAssetKey(key) {
   if (key.startsWith('win32-x64-')) return 'win32-x64'
   if (key.startsWith('linux-x64-')) return 'linux-x64'
+  if (key.startsWith('darwin-arm64-')) return 'darwin-arm64'
+  if (key.startsWith('darwin-x64-')) return 'darwin-x64'
   return ''
 }
 
@@ -435,7 +442,7 @@ async function resolveDesktopTargetRelease(releases, target, fetchText, reposito
 
 /**
  * Builds the platform-separated update feed from a GitHub Releases API payload.
- * Maintains Android, Windows x64, and Linux x64 as primary targets.
+ * Resolves Android, Windows, Linux and both macOS architectures independently.
  */
 export async function buildUpdateFeed(
   releases,
@@ -443,7 +450,7 @@ export async function buildUpdateFeed(
     fetchText,
     repository = DEFAULT_REPOSITORY,
     generatedAt = new Date().toISOString(),
-    desktopTargets = ['win32-x64', 'linux-x64', 'linux-arm64']
+    desktopTargets = ['win32-x64', 'linux-x64', 'linux-arm64', 'darwin-arm64', 'darwin-x64']
   }
 ) {
   if (!Array.isArray(releases)) {

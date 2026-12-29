@@ -10,6 +10,9 @@ on:
       - 'core-daemon/**'
       - 'core-shared/**'
       - 'scripts/*desktop_macos.*'
+      - 'scripts/desktop_release_assets.mjs'
+      - 'scripts/generate_update_feed.mjs'
+      - '.github/workflows/desktop-release.yml'
   workflow_call:
     inputs:
       release_tag:
@@ -56,10 +59,12 @@ jobs:
         working-directory: core-daemon
         run: |
           test "$(go env CGO_ENABLED)" = 1
-          go test ./internal/sysproxy
+          go test ./internal/sysproxy ./internal/appscan ./internal/store
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Check platform packaging and update feeds
+        run: node --test scripts/test_release_assets.mjs scripts/test_update_feed.mjs
       - uses: actions/cache@v4
         with:
           path: |

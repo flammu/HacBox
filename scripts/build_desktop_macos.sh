@@ -46,7 +46,7 @@ mkdir -p "$(dirname "$CORE")"
     -ldflags "-s -w -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsmlkem=0 -X github.com/sagernet/sing-box/constant.Version=$SING_BOX_VERSION" \
     -o "$CORE" ./cmd/hacbox-core
 )
-lipo -verify_arch "$MACH_ARCH" "$CORE"
+lipo "$CORE" -verify_arch "$MACH_ARCH"
 if [[ "$CORE_ONLY" == 1 ]]; then
   exit 0
 fi
@@ -103,7 +103,7 @@ SIGN=(--force --sign "${HACBOX_MACOS_SIGN_IDENTITY:--}")
 if [[ -n "${HACBOX_MACOS_SIGN_IDENTITY:-}" ]]; then
   SIGN+=(--options runtime --timestamp)
 fi
-for exe in "$BIN"/*; do lipo -verify_arch "$MACH_ARCH" "$exe"; done
+for exe in "$BIN"/*; do lipo "$exe" -verify_arch "$MACH_ARCH"; done
 codesign "${SIGN[@]}" "$BIN/hacbox-core"
 codesign "${SIGN[@]}" "$BIN/hacbox-cli"
 codesign "${SIGN[@]}" "$APP"

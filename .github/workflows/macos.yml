@@ -6,10 +6,9 @@ on:
     branches: ['**']
     paths:
       - '.github/workflows/macos.yml'
-      - 'desktop/installer/macos/**'
-      - 'desktop/crates/hacbox-platform/src/macos/**'
-      - 'core-daemon/**/*_darwin*.go'
-      - 'core-daemon/**/*_darwin.m'
+      - 'desktop/**'
+      - 'core-daemon/**'
+      - 'core-shared/**'
       - 'scripts/*desktop_macos.*'
   workflow_call:
     inputs:
@@ -30,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             arch: arm64
           - os: macos-15-intel
             arch: x64
@@ -40,6 +39,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       HACBOX_VERSION: ${{ inputs.release_tag }}
       RUNE_LOGIN_ITEM: memory
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,6 +52,11 @@ jobs:
           cache-dependency-path: |
             core-daemon/go.sum
             core-shared/go.sum
+      - name: Test native network preferences without modifying this Mac
+        working-directory: core-daemon
+        run: |
+          test "$(go env CGO_ENABLED)" = 1
+          go test ./internal/sysproxy
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -60,7 +66,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             desktop/target
-          key: macos-${{ matrix.arch }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml', 'desktop/patches/*.patch') }}
+          key: macos-${{ matrix.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml', 'desktop/patches/*.patch') }}
       - name: Check Rust workspace with pinned toolchain
         working-directory: desktop
         run: |

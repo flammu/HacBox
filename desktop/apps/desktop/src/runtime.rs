@@ -3823,6 +3823,16 @@ impl RuntimeController {
                 }
             }
             AppCommand::WindowVisibilityChanged(visible) => {
+                // The user may have approved or removed the login item in
+                // System Settings while HacBox was in the menu bar.
+                #[cfg(target_os = "macos")]
+                if visible
+                    && !self.isolated_run
+                    && let Ok(enabled) = self.autostart.is_enabled()
+                {
+                    self.app_handle
+                        .update(move |st, _| st.autostart_enabled = enabled);
+                }
                 if !visible {
                     self.app_handle.update(|st, _| {
                         st.hovered_bundle_id = None;

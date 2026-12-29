@@ -682,7 +682,9 @@ impl CoreClient {
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
 
-        let (ready_tx, ready_rx) = if cfg!(target_os = "linux") {
+        // On macOS stale-proxy recovery may need the user to approve
+        // preferences before the core can begin serving stdio requests.
+        let (ready_tx, ready_rx) = if cfg!(any(target_os = "linux", target_os = "macos")) {
             cmd.env("HACBOX_STDIO_READY", "1");
             let (tx, rx) = mpsc::channel();
             (Some(tx), Some(rx))
@@ -2026,8 +2028,8 @@ mod tests {
         p
     }
 
-    #[cfg(target_os = "linux")]
-    fn linux_stdio_handshake(behavior: &str) -> CoreResult<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stdio_handshake(behavior: &str) -> CoreResult<()> {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_dir("stdio-ready");
@@ -2051,7 +2053,7 @@ while read -r line; do :; done
             data_dir: dir.clone(),
             ruleset_dir: dir.clone(),
             core_binary_path: core,
-            platform: PlatformKind::Linux,
+            platform: PlatformKind::current(),
             auto_reconnect: false,
         });
         let result = client.spawn_stdio_core();
@@ -2064,27 +2066,27 @@ while read -r line; do :; done
         result
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_cold_start_does_not_consume_ping_deadline() {
-        linux_stdio_handshake("sleep 5.3; ready; pong").unwrap();
+    fn cold_start_does_not_consume_ping_deadline() {
+        stdio_handshake("sleep 5.3; ready; pong").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_ready_is_not_pong_and_does_not_extend_ping_deadline() {
+    fn ready_is_not_pong_and_does_not_extend_ping_deadline() {
         let start = std::time::Instant::now();
-        let result = linux_stdio_handshake("ready; ready");
+        let result = stdio_handshake("ready; ready");
         assert!(matches!(result, Err(CoreClientError::Timeout { method }) if method == "ping"));
         assert!(start.elapsed() < Duration::from_secs(15));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_legacy_pong_and_early_exit_do_not_wait_for_ready() {
+    fn legacy_pong_and_early_exit_do_not_wait_for_ready() {
         let start = std::time::Instant::now();
-        linux_stdio_handshake("pong").unwrap();
-        assert!(linux_stdio_handshake("exit 1").is_err());
+        stdio_handshake("pong").unwrap();
+        assert!(stdio_handshake("exit 1").is_err());
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 

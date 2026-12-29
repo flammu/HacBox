@@ -97,10 +97,12 @@ cp -R "$DESKTOP/resources/sb-dashboard" "$RES/"
 cp "$ROOT"/{LICENSE,NOTICE} "$ROOT/app/src/main/assets/licenses/ss-plugins.txt" "$RES/licenses/"
 
 cp "$DESKTOP/installer/macos/Info.plist" "$CONTENTS/"
+cp -R "$DESKTOP/installer/macos"/*.lproj "$RES/"
 cp "$DESKTOP/installer/macos/com.hacrubin.hacbox.login.plist" "$CONTENTS/Library/LaunchAgents/"
 plutil -replace CFBundleShortVersionString -string "$SHORT_VERSION" "$CONTENTS/Info.plist"
 plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$CONTENTS/Info.plist"
-plutil -lint "$CONTENTS/Info.plist" "$CONTENTS"/Library/LaunchAgents/*.plist "$DESKTOP/installer/macos/HacBox.entitlements"
+plutil -lint "$CONTENTS/Info.plist" "$CONTENTS"/Library/LaunchAgents/*.plist \
+  "$DESKTOP/installer/macos/HacBox.entitlements" "$RES"/*.lproj/InfoPlist.strings
 
 ICONSET="$WORK/HacBox.iconset"
 mkdir -p "$ICONSET"

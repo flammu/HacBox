@@ -3,6 +3,7 @@ package rpc
 import (
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -266,6 +267,9 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 		}
 	default:
 		return agent.ErrDenied
+	}
+	if runtime.GOOS == "darwin" && (st.TunEnabled || st.WinBridgeEnabled) {
+		return agent.ErrConfig
 	}
 	_, err := view.UpdateSettings(func(dst *model.AppSettings) { *dst = st })
 	return err

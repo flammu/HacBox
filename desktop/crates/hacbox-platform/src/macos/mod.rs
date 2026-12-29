@@ -165,6 +165,35 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_item_round_trip_with_memory_backend() {
+        if std::env::var("RUNE_LOGIN_ITEM").as_deref() != Ok("memory") {
+            return; // Never register or remove an actual login item in tests.
+        }
+        assert!(MacOsHost.set_enabled(true).unwrap());
+        assert!(MacOsHost.is_enabled().unwrap());
+        assert!(!MacOsHost.set_enabled(false).unwrap());
+        assert!(!MacOsHost.is_enabled().unwrap());
+    }
+
+    #[test]
+    fn manual_install_preserves_the_verified_package_path() {
+        let req = UpdateApplyRequest {
+            package_path: "/Users/test/Updates/HacBox.dmg".into(),
+            target_version: "0.3.3".into(),
+            updates_dir: "/Users/test/Updates".into(),
+            data_dir: "/Users/test/Data".into(),
+            executable_path: "/Applications/HacBox.app/Contents/MacOS/HacBox".into(),
+            core_binary_path: "/Applications/HacBox.app/Contents/MacOS/hacbox-core".into(),
+            current_pid: std::process::id(),
+            relaunch_args: vec![],
+        };
+        assert!(matches!(MacOsHost.apply_update(&req).unwrap(),
+            UpdateApplyOutcome::ManualInstallRequired { package_path, .. } if package_path == req.package_path
+        ));
+    }
+
     #[test]
     fn standalone_release_only_trusts_adjacent_core() {
         let exe = Path::new("/opt/bin/hacbox-cli");

@@ -1165,6 +1165,49 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
+    fn login_respects_start_minimized_and_explicit_show() {
+        let dir = std::env::temp_dir().join(format!("hacbox-login-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("hacbox-state.json");
+        std::fs::write(&path, r#"{"settings":{"startMinimized":true}}"#).unwrap();
+        for (args, relaunch, expected) in [
+            (vec!["--login"], false, true),
+            (vec!["--login", "--show"], false, false),
+            (vec!["--login"], true, false),
+            (vec![], false, false),
+        ] {
+            let mut opts = LaunchOptions::parse_args_with_relaunch(args, relaunch);
+            apply_login_preference(&mut opts, &dir);
+            assert_eq!(opts.start_minimized, expected);
+        }
+        std::fs::write(&path, "{").unwrap();
+        let mut login = LaunchOptions::parse_args_with_relaunch(["--login"], false);
+        apply_login_preference(&mut login, &dir);
+        assert!(!login.start_minimized);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn macos_exposes_only_supported_proxy_controls() {
+        let mut state = HacAppState::default();
+        state.platform = hacbox_platform::PlatformKind::MacOS;
+        state.privilege.win_bridge_supported = Some(true);
+        state.privilege.tun_ready = true;
+        let mut rt = Runtime::new(state, view_shell, (1280.0, 2048.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("dash-toggle-sysproxy-label").is_some());
+        assert!(rt.find("dash-toggle-tun-label").is_none());
+        assert!(rt.find("dash-toggle-winbridge-label").is_none());
+        rt.update(|st, _| st.open_standalone_settings());
+        rt.frame(0.0);
+        assert!(rt.find("settings-macos-proxy-row").is_some());
+        assert!(rt.find("priv-install-btn").is_none());
+        assert!(rt.find("settings-tun-stack-row").is_none());
+        assert!(rt.find("settings-tun-mtu-row").is_none());
+    }
+
+    #[test]
     fn launch_options_parses_flags_and_data_dir() {
         let opts = LaunchOptions::parse_args([
             "--start-minimized",
@@ -4472,6 +4515,8 @@ mod tests {
         );
         st.settings.mixed_port = 2080;
         st.settings.allow_lan = false;
+        // Exercise both privileged intake modes independently of the test host.
+        st.platform = hacbox_platform::PlatformKind::Windows;
         st.privilege.win_bridge_supported = Some(true);
         st.privilege.win_bridge_available = true;
         st.profiles = (1..=18)

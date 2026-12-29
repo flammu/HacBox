@@ -4075,6 +4075,9 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				return nil, err
 			}
 		}
+		if runtime.GOOS == "darwin" && (candidate.TunEnabled || candidate.WinBridgeEnabled) {
+			return nil, errors.New("TUN and transparent proxy are unavailable on macOS")
+		}
 		// Keep TUN and the transparent bridge mutually exclusive before validating candidate config.
 		if !prev.WinBridgeEnabled && candidate.WinBridgeEnabled {
 			candidate.TunEnabled = false

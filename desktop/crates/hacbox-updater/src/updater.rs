@@ -128,7 +128,7 @@ struct UpdaterInner {
 }
 
 /// Complete desktop updater state machine mirroring `desktop/src/main/updater.ts`
-/// for Windows + Linux + reserved macOS extension seam.
+/// for Windows, Linux and macOS.
 pub struct DesktopUpdater {
     config: DesktopUpdaterConfig,
     state_path: PathBuf,
@@ -2334,7 +2334,7 @@ mod tests {
         assert!(st.has_update);
         assert!(st.error.as_deref().unwrap_or("").contains("SHA-256"));
 
-        // Reserved macOS target rejects unrelated manifest hash filename
+        // macOS target rejects unrelated manifest hash filename
         let u_mac = DesktopUpdater::new(base_cfg(
             &dir.join("mac"),
             DesktopTarget::MacOsArm64,

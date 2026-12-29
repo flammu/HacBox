@@ -1,0 +1,100 @@
+name: macOS Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths:
+      - '.github/workflows/macos.yml'
+      - 'desktop/installer/macos/**'
+      - 'desktop/crates/hacbox-platform/src/macos/**'
+      - 'core-daemon/**/*_darwin*.go'
+      - 'core-daemon/**/*_darwin.m'
+      - 'scripts/*desktop_macos.*'
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        default: ''
+      build_ref:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Build and test macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      HACBOX_VERSION: ${{ inputs.release_tag }}
+      RUNE_LOGIN_ITEM: memory
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.build_ref || inputs.release_tag || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            core-daemon/go.sum
+            core-shared/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            desktop/target
+          key: macos-${{ matrix.arch }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml', 'desktop/patches/*.patch') }}
+      - name: Check Rust workspace with pinned toolchain
+        working-directory: desktop
+        run: |
+          bash scripts/sync-rune-patch.sh
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: Test Go core
+        run: |
+          tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
+          (cd core-shared && go test -tags "$tags" ./...)
+          (cd core-daemon && go test -tags "$tags" ./...)
+      - name: Fetch bundled sing-box dashboard
+        uses: ./.github/actions/sing-box-dashboard
+        with:
+          dest: desktop/resources/sb-dashboard
+      - name: Package signed app, ZIP and DMG
+        run: ./scripts/build_desktop_macos.sh
+      - name: Verify distribution and launch the packaged desktop
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          (cd desktop/dist && shasum -a 256 -c ./*-macos-"$ARCH".*.sha256)
+          ditto -x -k desktop/dist/*-macos-"$ARCH".zip "$RUNNER_TEMP/app test"
+          app="$RUNNER_TEMP/app test/HacBox.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          node scripts/test_desktop_macos.mjs "$app"
+      - name: Stage packages for the release workflow
+        if: inputs.release_tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: hacbox-desktop-macos-${{ matrix.arch }}
+          path: |
+            desktop/dist/HacBox-v*-macos-*.zip
+            desktop/dist/HacBox-v*-macos-*.dmg
+          if-no-files-found: error
+          compression-level: 0

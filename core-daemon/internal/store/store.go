@@ -189,6 +189,13 @@ func Open(dataDir string) (*Store, error) {
 				d.RulesInitialized = true
 			}
 		}
+		// Old desktop installs and imported states may request privileged
+		// interception. Never auto-connect with reduced coverage on macOS.
+		if runtime.GOOS == "darwin" && (d.Settings.TunEnabled || d.Settings.WinBridgeEnabled) {
+			d.Settings.TunEnabled = false
+			d.Settings.WinBridgeEnabled = false
+			d.Settings.AutoConnect = false
+		}
 		s.data = d
 		s.normalizeLocked()
 		return s, nil

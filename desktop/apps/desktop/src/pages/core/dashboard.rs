@@ -1445,6 +1445,10 @@ fn build_intake_rows_styled(
         ));
     }
 
+    if !state.tun_supported() {
+        return rows;
+    }
+
     // TUN Mode third (inline amber badge only when unprivileged; label opens AppProxy TUN tab)
     let tun_armed = is_stopped && state.settings.tun_enabled;
     let tun_checked = !is_stopped && state.settings.tun_enabled;

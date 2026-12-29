@@ -35,6 +35,7 @@ pub struct TraySnapshot {
     pub connected: bool,
     pub outbound_mode: String,
     pub system_proxy_enabled: bool,
+    pub tun_supported: bool,
     pub tun_enabled: bool,
     pub tun_ready: bool,
     pub win_bridge_supported: bool,
@@ -63,6 +64,7 @@ impl Default for TraySnapshot {
             connected: false,
             outbound_mode: "RULE".into(),
             system_proxy_enabled: false,
+            tun_supported: PlatformKind::current() != PlatformKind::MacOS,
             tun_enabled: false,
             tun_ready: false,
             win_bridge_supported: bridge_supported,
@@ -94,10 +96,8 @@ impl TraySnapshot {
         self.system_proxy_enabled = snap.settings.system_proxy_enabled;
         self.tun_enabled = snap.settings.tun_enabled;
         self.tun_ready = snap.privilege.tun_ready;
-        self.win_bridge_supported = snap.privilege.win_bridge_supported.unwrap_or(matches!(
-            PlatformKind::current(),
-            PlatformKind::Windows | PlatformKind::Linux
-        ));
+        self.win_bridge_supported = PlatformKind::current() != PlatformKind::MacOS
+            && snap.privilege.win_bridge_supported.unwrap_or(true);
         self.win_bridge_available = snap.privilege.win_bridge_available;
         self.win_bridge_enabled = snap.settings.win_bridge_enabled;
         self.win_bridge_state =
@@ -401,7 +401,9 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
                 .enabled(!snap.tun_enabled),
         );
     }
-    items.push(TrayItem::check("toggle-tun", tun_label, snap.tun_enabled));
+    if snap.tun_supported {
+        items.push(TrayItem::check("toggle-tun", tun_label, snap.tun_enabled));
+    }
 
     items.push(TrayItem::Separator);
     items.push(TrayItem::action("copy-proxy-cmd", s.tray_copy_proxy_cmd));
@@ -698,6 +700,7 @@ mod tests {
             connected: true,
             outbound_mode: "RULE".into(),
             system_proxy_enabled: true,
+            tun_supported: true,
             win_bridge_supported: true,
             win_bridge_available: true,
             tun_ready: false,

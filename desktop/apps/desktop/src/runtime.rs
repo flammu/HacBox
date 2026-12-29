@@ -3561,9 +3561,27 @@ impl RuntimeController {
                         sync.retry = None;
                         self.app_handle.update(move |st, _| {
                             st.autostart_enabled = actual;
+                            if st.platform == PlatformKind::MacOS
+                                && st.settings.launch_at_login != actual
+                            {
+                                st.settings.launch_at_login = actual;
+                                st.dispatch(AppCommand::SaveSettings {
+                                    settings: Box::new(st.settings.clone()),
+                                    fields: vec!["launchAtLogin".into()],
+                                    reload_if_running: false,
+                                });
+                            }
                         });
                     }
-                    Err(e) => self.toast_autostart_error(e),
+                    Err(e) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let actual = self.autostart.is_enabled().unwrap_or(!enabled);
+                            self.app_handle
+                                .update(move |st, _| st.autostart_enabled = actual);
+                        }
+                        self.toast_autostart_error(e);
+                    }
                 }
             }
 

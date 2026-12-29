@@ -321,51 +321,13 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
                 Some(trailing),
             )
         }
-        PlatformKind::MacOS => {
-            let ok = p.tun_ready || p.mac_setuid_granted || p.is_elevated;
-            let status_text = if ok { "" } else { s.settings_privilege_unauth };
-            let status_color = t.amber;
-            let btn = if ok && p.mac_setuid_granted {
-                prism_pill_button(
-                    theme,
-                    "priv-uninstall-btn",
-                    s.priv_uninstall_mac,
-                    None,
-                    PrismButtonVariant::Danger,
-                    PrismButtonSize::Sm,
-                    false,
-                    |st: &mut HacAppState| st.dispatch(AppCommand::UninstallService),
-                )
-            } else {
-                prism_pill_button(
-                    theme,
-                    "priv-install-btn",
-                    s.priv_install_mac,
-                    None,
-                    PrismButtonVariant::Primary,
-                    PrismButtonSize::Sm,
-                    false,
-                    |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
-                )
-            };
-            let mut trailing = row().center_y().gap(10.0);
-            if !status_text.is_empty() {
-                trailing = trailing.child(
-                    text(status_text)
-                        .font(theme.ty.caption_medium)
-                        .color(status_color)
-                        .single_line(),
-                );
-            }
-            let trailing = trailing.child(btn);
-            prism_setting_row_static(
-                theme,
-                &PrismSettingRowSpec::new("settings-priv-row", s.settings_privilege_service)
-                    .glyph(HacGlyph::Key)
-                    .show_chevron(false),
-                Some(trailing),
-            )
-        }
+        PlatformKind::MacOS => prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("settings-macos-proxy-row", s.macos_proxy_modes)
+                .glyph(HacGlyph::LocalProxy)
+                .show_chevron(false),
+            None,
+        ),
     }
 }
 
@@ -531,9 +493,12 @@ pub fn view_settings(
             |st: &mut HacAppState| {
                 let next = !st.autostart_enabled;
                 st.autostart_enabled = next;
-                st.settings.launch_at_login = next;
                 st.dispatch(AppCommand::SetAutostart(next));
-                save_single_field(st, "launchAtLogin", false);
+                // SMAppService registration can require approval in System Settings.
+                if st.platform != PlatformKind::MacOS {
+                    st.settings.launch_at_login = next;
+                    save_single_field(st, "launchAtLogin", false);
+                }
             },
         ),
         hairline_divider_inset(theme, 52.0, 18.0),
@@ -944,206 +909,206 @@ pub fn view_settings(
     let mixed_port_title = s.mixed_port_label.to_string();
     let tun_mtu_title = s.tun_mtu_label.to_string();
 
+    let mut core_rows = vec![
+        proxy_mode_row,
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new("settings-mixed-port-row", s.mixed_port_label)
+                .glyph(HacGlyph::LocalProxy)
+                .value_text(&mixed_port_str)
+                .show_chevron(true),
+            None,
+            move |st: &mut HacAppState| {
+                let cur = if st.settings.mixed_port > 0 {
+                    st.settings.mixed_port
+                } else {
+                    2080
+                };
+                st.open_settings_text_editor(SettingsTextEditorDraft {
+                    target: SettingsTextTarget::MixedPort,
+                    title: mixed_port_title.clone(),
+                    value: cur.to_string(),
+                    placeholder: "2080".to_string(),
+                    mono: true,
+                    error: None,
+                });
+            },
+        ),
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_switch_row(
+            theme,
+            "settings-allow-lan",
+            Some(HacGlyph::Connections),
+            s.allow_lan_label,
+            None,
+            state.settings.allow_lan,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.allow_lan = !st.settings.allow_lan;
+                save_single_field(st, "allowLan", true);
+            },
+        ),
+    ];
+    if state.tun_supported() {
+        core_rows.extend([
+            hairline_divider_inset(theme, 52.0, 18.0),
+            prism_setting_row_static(
+                theme,
+                &PrismSettingRowSpec::new("settings-tun-stack-row", s.tun_stack_label)
+                    .glyph(HacGlyph::Memory)
+                    .show_chevron(false),
+                Some(prism_segmented_control(
+                    theme,
+                    "settings-tun-stack-seg",
+                    &[
+                        SegmentOption::new(s.tun_stack_gvisor),
+                        SegmentOption::new(s.tun_stack_mixed),
+                        SegmentOption::new(s.tun_stack_system),
+                    ],
+                    tun_stack_idx,
+                    false,
+                    |st: &mut HacAppState, idx| {
+                        st.settings.tun_stack = match idx {
+                            0 => "gvisor".to_string(),
+                            1 => "mixed".to_string(),
+                            _ => "system".to_string(),
+                        };
+                        save_single_field(st, "tunStack", true);
+                    },
+                )),
+            ),
+            hairline_divider_inset(theme, 52.0, 18.0),
+            prism_setting_row(
+                theme,
+                &PrismSettingRowSpec::new("settings-tun-mtu-row", s.tun_mtu_label)
+                    .glyph(HacGlyph::Tune)
+                    .value_text(&tun_mtu_str)
+                    .show_chevron(true),
+                None,
+                move |st: &mut HacAppState| {
+                    let cur = if st.settings.tun_mtu > 0 {
+                        st.settings.tun_mtu
+                    } else {
+                        9000
+                    };
+                    st.open_settings_text_editor(SettingsTextEditorDraft {
+                        target: SettingsTextTarget::TunMtu,
+                        title: tun_mtu_title.clone(),
+                        value: cur.to_string(),
+                        placeholder: "9000".to_string(),
+                        mono: true,
+                        error: None,
+                    });
+                },
+            ),
+            hairline_divider_inset(theme, 52.0, 18.0),
+            prism_switch_row(
+                theme,
+                "settings-strict-route",
+                Some(HacGlyph::Route),
+                s.strict_route_label,
+                None,
+                state.settings.strict_route,
+                false,
+                |st: &mut HacAppState| {
+                    st.settings.strict_route = !st.settings.strict_route;
+                    save_single_field(st, "strictRoute", true);
+                },
+            ),
+        ]);
+    }
+    core_rows.extend([
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_switch_row(
+            theme,
+            "settings-sniff",
+            Some(HacGlyph::Search),
+            s.sniff_label,
+            None,
+            state.settings.sniff_enabled,
+            false,
+            |st: &mut HacAppState| {
+                st.settings.sniff_enabled = !st.settings.sniff_enabled;
+                save_single_field(st, "sniffEnabled", true);
+            },
+        ),
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_switch_row(
+            theme,
+            "settings-bypass-lan",
+            Some(HacGlyph::Filter),
+            s.bypass_lan_label,
+            None,
+            state.settings.bypass_lan,
+            false,
+            |st: &mut HacAppState| {
+                let next = !st.settings.bypass_lan;
+                st.settings.bypass_lan = next;
+                st.settings.bypass_lan_in_core = next;
+                st.dispatch(AppCommand::SaveSettings {
+                    settings: Box::new(st.settings.clone()),
+                    fields: vec!["bypassLan".into(), "bypassLanInCore".into()],
+                    reload_if_running: true,
+                });
+            },
+        ),
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("settings-ipv6-row", s.settings_ipv6_mode)
+                .glyph(HacGlyph::Traffic)
+                .show_chevron(false),
+            Some(prism_segmented_control(
+                theme,
+                "settings-ipv6-seg",
+                &[
+                    SegmentOption::new(s.settings_ipv6_disable),
+                    SegmentOption::new(s.settings_ipv6_enable),
+                    SegmentOption::new(s.settings_ipv6_prefer),
+                    SegmentOption::new(s.settings_ipv6_only),
+                ],
+                ipv6_idx,
+                false,
+                |st: &mut HacAppState, idx| {
+                    st.settings.ipv6_mode = match idx {
+                        1 => "ENABLE".to_string(),
+                        2 => "PREFER".to_string(),
+                        3 => "ONLY".to_string(),
+                        _ => "DISABLE".to_string(),
+                    };
+                    save_single_field(st, "ipv6Mode", true);
+                },
+            )),
+        ),
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("settings-ruleset-src-row", s.settings_rule_set_source)
+                .glyph(HacGlyph::Cloud)
+                .show_chevron(false),
+            Some(prism_segmented_control(
+                theme,
+                "settings-ruleset-src-seg",
+                &[SegmentOption::new("jsDelivr"), SegmentOption::new("GitHub")],
+                ruleset_src_idx,
+                false,
+                |st: &mut HacAppState, idx| {
+                    st.settings.rule_set_source = if idx == 1 {
+                        "GITHUB".to_string()
+                    } else {
+                        "JSDELIVR".to_string()
+                    };
+                    save_single_field(st, "ruleSetSource", false);
+                },
+            )),
+        ),
+    ]);
     let core_group = col()
         .key("settings-sec-core")
         .w_full()
         .child(prism_group_label(theme, s.settings_core))
-        .child(prism_grouped_card(
-            theme,
-            false,
-            vec![
-                proxy_mode_row,
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_setting_row(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-mixed-port-row", s.mixed_port_label)
-                        .glyph(HacGlyph::LocalProxy)
-                        .value_text(&mixed_port_str)
-                        .show_chevron(true),
-                    None,
-                    move |st: &mut HacAppState| {
-                        let cur = if st.settings.mixed_port > 0 {
-                            st.settings.mixed_port
-                        } else {
-                            2080
-                        };
-                        st.open_settings_text_editor(SettingsTextEditorDraft {
-                            target: SettingsTextTarget::MixedPort,
-                            title: mixed_port_title.clone(),
-                            value: cur.to_string(),
-                            placeholder: "2080".to_string(),
-                            mono: true,
-                            error: None,
-                        });
-                    },
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_switch_row(
-                    theme,
-                    "settings-allow-lan",
-                    Some(HacGlyph::Connections),
-                    s.allow_lan_label,
-                    None,
-                    state.settings.allow_lan,
-                    false,
-                    |st: &mut HacAppState| {
-                        st.settings.allow_lan = !st.settings.allow_lan;
-                        save_single_field(st, "allowLan", true);
-                    },
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_setting_row_static(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-tun-stack-row", s.tun_stack_label)
-                        .glyph(HacGlyph::Memory)
-                        .show_chevron(false),
-                    Some(prism_segmented_control(
-                        theme,
-                        "settings-tun-stack-seg",
-                        &[
-                            SegmentOption::new(s.tun_stack_gvisor),
-                            SegmentOption::new(s.tun_stack_mixed),
-                            SegmentOption::new(s.tun_stack_system),
-                        ],
-                        tun_stack_idx,
-                        false,
-                        |st: &mut HacAppState, idx| {
-                            st.settings.tun_stack = match idx {
-                                0 => "gvisor".to_string(),
-                                1 => "mixed".to_string(),
-                                _ => "system".to_string(),
-                            };
-                            save_single_field(st, "tunStack", true);
-                        },
-                    )),
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_setting_row(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-tun-mtu-row", s.tun_mtu_label)
-                        .glyph(HacGlyph::Tune)
-                        .value_text(&tun_mtu_str)
-                        .show_chevron(true),
-                    None,
-                    move |st: &mut HacAppState| {
-                        let cur = if st.settings.tun_mtu > 0 {
-                            st.settings.tun_mtu
-                        } else {
-                            9000
-                        };
-                        st.open_settings_text_editor(SettingsTextEditorDraft {
-                            target: SettingsTextTarget::TunMtu,
-                            title: tun_mtu_title.clone(),
-                            value: cur.to_string(),
-                            placeholder: "9000".to_string(),
-                            mono: true,
-                            error: None,
-                        });
-                    },
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_switch_row(
-                    theme,
-                    "settings-strict-route",
-                    Some(HacGlyph::Route),
-                    s.strict_route_label,
-                    None,
-                    state.settings.strict_route,
-                    false,
-                    |st: &mut HacAppState| {
-                        st.settings.strict_route = !st.settings.strict_route;
-                        save_single_field(st, "strictRoute", true);
-                    },
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_switch_row(
-                    theme,
-                    "settings-sniff",
-                    Some(HacGlyph::Search),
-                    s.sniff_label,
-                    None,
-                    state.settings.sniff_enabled,
-                    false,
-                    |st: &mut HacAppState| {
-                        st.settings.sniff_enabled = !st.settings.sniff_enabled;
-                        save_single_field(st, "sniffEnabled", true);
-                    },
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_switch_row(
-                    theme,
-                    "settings-bypass-lan",
-                    Some(HacGlyph::Filter),
-                    s.bypass_lan_label,
-                    None,
-                    state.settings.bypass_lan,
-                    false,
-                    |st: &mut HacAppState| {
-                        let next = !st.settings.bypass_lan;
-                        st.settings.bypass_lan = next;
-                        st.settings.bypass_lan_in_core = next;
-                        st.dispatch(AppCommand::SaveSettings {
-                            settings: Box::new(st.settings.clone()),
-                            fields: vec!["bypassLan".into(), "bypassLanInCore".into()],
-                            reload_if_running: true,
-                        });
-                    },
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_setting_row_static(
-                    theme,
-                    &PrismSettingRowSpec::new("settings-ipv6-row", s.settings_ipv6_mode)
-                        .glyph(HacGlyph::Traffic)
-                        .show_chevron(false),
-                    Some(prism_segmented_control(
-                        theme,
-                        "settings-ipv6-seg",
-                        &[
-                            SegmentOption::new(s.settings_ipv6_disable),
-                            SegmentOption::new(s.settings_ipv6_enable),
-                            SegmentOption::new(s.settings_ipv6_prefer),
-                            SegmentOption::new(s.settings_ipv6_only),
-                        ],
-                        ipv6_idx,
-                        false,
-                        |st: &mut HacAppState, idx| {
-                            st.settings.ipv6_mode = match idx {
-                                1 => "ENABLE".to_string(),
-                                2 => "PREFER".to_string(),
-                                3 => "ONLY".to_string(),
-                                _ => "DISABLE".to_string(),
-                            };
-                            save_single_field(st, "ipv6Mode", true);
-                        },
-                    )),
-                ),
-                hairline_divider_inset(theme, 52.0, 18.0),
-                prism_setting_row_static(
-                    theme,
-                    &PrismSettingRowSpec::new(
-                        "settings-ruleset-src-row",
-                        s.settings_rule_set_source,
-                    )
-                    .glyph(HacGlyph::Cloud)
-                    .show_chevron(false),
-                    Some(prism_segmented_control(
-                        theme,
-                        "settings-ruleset-src-seg",
-                        &[SegmentOption::new("jsDelivr"), SegmentOption::new("GitHub")],
-                        ruleset_src_idx,
-                        false,
-                        |st: &mut HacAppState, idx| {
-                            st.settings.rule_set_source = if idx == 1 {
-                                "GITHUB".to_string()
-                            } else {
-                                "JSDELIVR".to_string()
-                            };
-                            save_single_field(st, "ruleSetSource", false);
-                        },
-                    )),
-                ),
-            ],
-        ));
+        .child(prism_grouped_card(theme, false, core_rows));
 
     // --- GROUP 5: EXTERNAL CONTROLLER (Clash API + sing-box API Level-2 Detached Cards) ---
     let clash_on = state.settings.external_controller.enabled;

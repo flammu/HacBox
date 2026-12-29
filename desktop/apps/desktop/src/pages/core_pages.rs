@@ -441,7 +441,8 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("app-proxy-winbridge-master").is_none());
-        assert!(rt.find("app-proxy-tun-master").is_some());
+        assert!(rt.find("app-proxy-tun-master").is_none());
+        assert!(rt.find("app-proxy-tun-install-svc").is_none());
     }
 
     #[test]

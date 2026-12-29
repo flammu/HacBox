@@ -1673,6 +1673,10 @@ impl Default for HacAppState {
 }
 
 impl HacAppState {
+    pub(crate) fn tun_supported(&self) -> bool {
+        self.platform != PlatformKind::MacOS
+    }
+
     /// Keep the off switch reachable if a service update removes eBPF access.
     pub(crate) fn bridge_supported(&self) -> bool {
         match self.platform {

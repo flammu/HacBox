@@ -53,11 +53,12 @@ async function checkCore() {
     const state = await call('state/get')
     assert.equal(state.privilege.platform, process.platform)
     const settings = {
-      systemProxyEnabled: false, autoConnect: false, outboundMode: 'DIRECT', mixedPort,
+      systemProxyEnabled: false, autoConnect: false, startMinimized: true, outboundMode: 'DIRECT', mixedPort,
       agentControl: {enabled: true, permission: 'readonly'}
     }
     const saved = await call('settings/update', {settings, fields: Object.keys(settings)})
     assert.equal(saved.settings.systemProxyEnabled, false)
+    assert.equal(saved.settings.startMinimized, true)
     assert.equal(saved.settings.agentControl.permission, 'readonly')
     for (const field of ['tunEnabled', 'winBridgeEnabled']) {
       await assert.rejects(
@@ -89,15 +90,17 @@ async function checkCore() {
   }
 }
 
-async function checkDesktop() {
+async function checkDesktop(...args) {
+  console.log('Checking desktop launch', args.join(' ') || '(normal)')
   // The desktop must start the bundled core and use the profile just saved via RPC.
   const endpoint = join(data, 'agent-endpoint.json')
   assert.ok(!existsSync(endpoint))
-  const gui = spawn(bin('HacBox'), ['--data-dir', data, '--renderer', 'cpu'], {stdio: 'inherit'})
+  const gui = spawn(bin('HacBox'), ['--data-dir', data, '--renderer', 'cpu', ...args], {stdio: 'inherit'})
   const closed = once(gui, 'close')
   try {
     for (let n = 0; n < 150 && !existsSync(endpoint); n++) {
       assert.equal(gui.exitCode, null, 'desktop exited at launch')
+      assert.equal(gui.signalCode, null, 'desktop crashed at launch')
       await delay(200)
     }
     assert.ok(existsSync(endpoint), 'desktop did not establish a core session')
@@ -106,11 +109,28 @@ async function checkDesktop() {
     await delay(1500)
     assert.equal(gui.exitCode, null)
     assert.equal(gui.signalCode, null)
+
+    // Ask the exact AppKit process to quit. Exercise Rune's normal quit hooks,
+    // including the windowless login path, before reusing the same profile.
+    await execute('/usr/bin/swift', ['-e', `
+      import AppKit
+      guard let app = NSRunningApplication(processIdentifier: ${gui.pid}),
+            app.executableURL?.lastPathComponent == "HacBox",
+            app.isFinishedLaunching, app.terminate() else { exit(1) }
+    `], {timeout: 90000})
+    const deadline = setTimeout(() => gui.kill('SIGKILL'), 45000)
+    const [code, signal] = await closed
+    clearTimeout(deadline)
+    assert.equal(signal, null, 'desktop failed to shut down cleanly')
+    assert.equal(code, 0)
+    assert.ok(!existsSync(endpoint), 'core endpoint left behind after quit')
   } finally {
-    gui.kill()
-    const timeout = setTimeout(() => gui.kill('SIGKILL'), 5000)
-    await closed
-    clearTimeout(timeout)
+    if (gui.exitCode === null && gui.signalCode === null) {
+      gui.kill()
+      const timeout = setTimeout(() => gui.kill('SIGKILL'), 5000)
+      await closed
+      clearTimeout(timeout)
+    }
   }
 }
 
@@ -120,6 +140,7 @@ try {
   console.log(version)
   await checkCore()
   await checkDesktop()
+  await checkDesktop('--login')
   assert.ok(!existsSync(join(data, 'macos-proxy.json')), 'unexpected system proxy recovery record')
   console.log('Bundle startup, HTTP, SOCKS5, CLI and RPC passed.')
 } finally {

@@ -106,6 +106,7 @@ pub fn view_active_modal(
 
     let _gpu_scope = ModalGpuScope::enter(cx.renderer_kind().is_gpu());
     let mut modal_layer: Vec<El> = Vec::new();
+    let guide_width = (cx.window_width() - 32.0).clamp(320.0, 576.0);
     match &state.modal {
         ActiveModal::None => {}
         ActiveModal::AgentAudit(audit) => {
@@ -206,6 +207,11 @@ pub fn view_active_modal(
                 &mut modal_layer,
             );
         }
+        ActiveModal::ServiceRecovery | ActiveModal::PrivilegePrompt { .. }
+            if !state.tun_supported() && !state.bridge_supported() =>
+        {
+            view_mode_guide_modal(state, theme, s, guide_width, &mut modal_layer);
+        }
         ActiveModal::ServiceRecovery => {
             view_privilege_prompt_modal(state, false, theme, s, &mut modal_layer);
         }
@@ -239,10 +245,14 @@ pub fn view_active_modal(
         ActiveModal::TrafficFilter => {
             settings_tools_modals::view_traffic_filter_modal(state, theme, s, &mut modal_layer);
         }
-        ActiveModal::Onboarding => view_onboarding_modal(state, theme, s, &mut modal_layer),
+        ActiveModal::Onboarding => {
+            view_onboarding_modal(state, theme, s, guide_width, &mut modal_layer)
+        }
         ActiveModal::StartupUpdate => view_startup_update_modal(state, theme, s, &mut modal_layer),
         ActiveModal::StylePicker => view_style_picker_modal(state, theme, s, &mut modal_layer),
-        ActiveModal::ModeGuide => view_mode_guide_modal(state, theme, s, &mut modal_layer),
+        ActiveModal::ModeGuide => {
+            view_mode_guide_modal(state, theme, s, guide_width, &mut modal_layer)
+        }
         ActiveModal::Confirm(cfg) => {
             let cmd = cfg.on_confirm.clone();
             let spec = ModalSheetSpec::new("modal-confirm", &cfg.title, true).width(400.0);
@@ -300,13 +310,14 @@ pub fn view_active_modal(
 }
 
 // ---------------------------------------------------------------------------
-// 2-Step Onboarding Wizard (576pt Mode Education + 3-Preset Radio Picker)
+// Two-step onboarding with platform-specific connection choices.
 // ---------------------------------------------------------------------------
 
 fn view_onboarding_modal(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
+    width: f32,
     layer: &mut Vec<El>,
 ) {
     let t = &theme.tokens;
@@ -344,10 +355,10 @@ fn view_onboarding_modal(
         let mut cards: Vec<(HacGlyph, &str, &str, &str)> = vec![(
             HacGlyph::LocalProxy,
             s.system_proxy,
-            if is_en {
-                "Browsers & Apps"
-            } else {
-                "浏览器与常规软件"
+            match s.locale {
+                ResolvedLocale::En => "Browsers & Apps",
+                ResolvedLocale::ZhTw => "瀏覽器與一般應用程式",
+                ResolvedLocale::ZhCn => "浏览器与常规软件",
             },
             if !state.tun_supported() {
                 s.macos_system_hint
@@ -703,7 +714,7 @@ fn view_onboarding_modal(
         "modal-onboarding",
         s.onboarding_title,
         None,
-        576.0,
+        width,
         Some(580.0),
         body,
         footer,
@@ -958,6 +969,7 @@ fn view_mode_guide_modal(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
+    width: f32,
     layer: &mut Vec<El>,
 ) {
     let t = &theme.tokens;
@@ -1241,7 +1253,7 @@ fn view_mode_guide_modal(
             |st: &mut HacAppState| st.close_modal(),
         ));
 
-    let spec = ModalSheetSpec::new("modal-mode-guide", s.usage_guide_title, true).width(576.0);
+    let spec = ModalSheetSpec::new("modal-mode-guide", s.usage_guide_title, true).width(width);
     modal_sheet(
         theme,
         &spec,
@@ -1260,9 +1272,6 @@ fn view_privilege_prompt_modal(
     layer: &mut Vec<El>,
 ) {
     let is_linux = state.platform == PlatformKind::Linux;
-    if !state.tun_supported() && !state.bridge_supported() {
-        return view_mode_guide_modal(state, theme, s, layer);
-    }
     let retry = matches!(state.modal, ActiveModal::ServiceRecovery);
     let desc = if retry {
         s.service_retry_body

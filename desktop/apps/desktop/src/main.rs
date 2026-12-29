@@ -159,6 +159,8 @@ fn view_sidebar(
         s.win_bridge_mode
     } else if state.settings.system_proxy_enabled {
         s.system_proxy
+    } else if state.platform == hacbox_platform::PlatformKind::MacOS && is_running {
+        s.local_proxy
     } else {
         s.off_label
     };
@@ -1189,8 +1191,51 @@ mod tests {
     }
 
     #[test]
+    fn macos_narrow_dashboards_keep_proxy_controls_separate() {
+        use crate::app_state::DashboardStyle;
+        for (style, width, above, below) in [
+            (
+                DashboardStyle::Classic,
+                950.0,
+                "dash-outbound-mode-seg",
+                "dash-classic-intake-strip",
+            ),
+            (
+                DashboardStyle::Compact,
+                770.0,
+                "dash-compact-duration",
+                "dash-compact-mode-seg",
+            ),
+        ] {
+            let mut state = build_qa_showcase_state();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.dashboard_style = style;
+            state.settings.language = "EN".into();
+            state.navigate(NavPage::Dashboard);
+            let mut rt = Runtime::new(state, view_shell, (width, 1040.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let rect = |key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let top = rect(above);
+            let bottom = rect(below);
+            assert!(
+                top[1] + top[3] <= bottom[1],
+                "{above} {top:?} overlaps {below} {bottom:?}"
+            );
+            assert!(rt.find("dash-local-proxy").is_some());
+        }
+    }
+
+    #[test]
     fn macos_exposes_only_supported_proxy_controls() {
+        let (tx, rx) = mpsc::channel();
         let mut state = HacAppState::default();
+        state.bus = CommandBus::new(tx);
         state.platform = hacbox_platform::PlatformKind::MacOS;
         state.privilege.win_bridge_supported = Some(true);
         state.privilege.tun_ready = true;
@@ -1199,6 +1244,26 @@ mod tests {
         assert!(rt.find("dash-toggle-sysproxy-label").is_some());
         assert!(rt.find("dash-toggle-tun-label").is_none());
         assert!(rt.find("dash-toggle-winbridge-label").is_none());
+        click_key(&mut rt, "dash-local-proxy");
+        assert!(rt.find("modal-local-proxy-copy-http").is_some());
+        assert!(rt.find("modal-local-proxy-copy-socks").is_some());
+        rt.update(|st, _| {
+            st.close_modal();
+            st.status.state = CoreState::Running;
+            st.settings.system_proxy_enabled = true;
+        });
+        rt.frame(0.0);
+        click_key(&mut rt, "dash-toggle-sysproxy");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert_eq!(rt.state.status.state, CoreState::Running);
+        assert!(rx.try_iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::SetSystemProxy {
+                enabled: false,
+                disconnect_if_last: false,
+                ..
+            }
+        )));
         rt.update(|st, _| st.open_standalone_settings());
         rt.frame(0.0);
         assert!(rt.find("settings-macos-proxy-row").is_some());

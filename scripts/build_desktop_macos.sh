@@ -43,6 +43,26 @@ case "$ARCH" in
 esac
 
 export MACOSX_DEPLOYMENT_TARGET=13.0 HACBOX_APP_VERSION="$VERSION"
+# A release can link successfully but still require a newer macOS than
+# Info.plist advertises. Check every executable, including the CGO core.
+verify_target() {
+  lipo "$1" -verify_arch "$MACH_ARCH"
+  if ! otool -l "$1" | awk -v target="$MACOSX_DEPLOYMENT_TARGET" '
+      function version(s, parts) {
+        split(s, parts, /[.]/)
+        return parts[1] * 65536 + parts[2] * 256 + parts[3]
+      }
+      $1 == "minos" {
+        print "  minimum macOS " $2
+        found = 1
+        if (version($2) > version(target)) incompatible = 1
+      }
+      END { exit (!found || incompatible) }'; then
+    echo "Cannot verify support for macOS $MACOSX_DEPLOYMENT_TARGET in $1" >&2
+    exit 1
+  fi
+}
+
 TAGS="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
 SING_BOX_VERSION="$(awk '/github\.com\/sagernet\/sing-box / {sub(/^v/,"",$2); print $2; exit}' "$ROOT/core-daemon/go.mod")"
 CORE="$DESKTOP/resources/bin/hacbox-core"
@@ -58,7 +78,7 @@ mkdir -p "$(dirname "$CORE")"
     -ldflags "-s -w -X github.com/sagernet/sing-box/constant.Version=$SING_BOX_VERSION" \
     -o "$CORE" ./cmd/hacbox-core
 )
-lipo "$CORE" -verify_arch "$MACH_ARCH"
+verify_target "$CORE"
 if [[ "$CORE_ONLY" == 1 ]]; then
   exit 0
 fi
@@ -122,7 +142,8 @@ SIGN=(--force --sign "${HACBOX_MACOS_SIGN_IDENTITY:--}")
 if [[ -n "${HACBOX_MACOS_SIGN_IDENTITY:-}" ]]; then
   SIGN+=(--options runtime --timestamp)
 fi
-for exe in "$BIN"/*; do lipo "$exe" -verify_arch "$MACH_ARCH"; done
+verify_target "$BIN/HacBox"
+verify_target "$BIN/hacbox-cli"
 codesign "${SIGN[@]}" "$BIN/hacbox-core"
 codesign "${SIGN[@]}" "$BIN/hacbox-cli"
 codesign "${SIGN[@]}" --entitlements "$DESKTOP/installer/macos/HacBox.entitlements" "$APP"

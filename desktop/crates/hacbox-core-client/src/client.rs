@@ -906,6 +906,19 @@ impl CoreClient {
                 w.close_write();
             }
             if let Some(mut child) = tr.child.take() {
+                // After EOF the macOS core removes its local endpoints and
+                // flushes its state in a deferred Shutdown. Only an orderly
+                // quit should wait for this, never a reconnect or failed spawn.
+                if !should_reconnect && self.config.platform == PlatformKind::MacOS {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return false,
+                            Ok(None) => thread::sleep(Duration::from_millis(20)),
+                            Err(_) => break,
+                        }
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -1211,7 +1224,14 @@ impl CoreClient {
         if let Some(owner) = bg_owner {
             let _ = self.exit_background(owner);
         } else if has_transport {
-            let _ = self.send_raw_call::<Value>(rpc_method::CORE_STOP, json!({}), 3_000);
+            // Restoring the previous network preferences may need a macOS
+            // authorization dialog. Allow the same deadline as Disconnect.
+            let timeout = if has_stdio && self.config.platform == PlatformKind::MacOS {
+                default_timeout_ms(rpc_method::CORE_STOP)
+            } else {
+                3_000
+            };
+            let _ = self.send_raw_call::<Value>(rpc_method::CORE_STOP, json!({}), timeout);
         }
         self.disconnect_transport(true, CoreClientError::ShuttingDown);
     }
@@ -2029,7 +2049,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn stdio_handshake(behavior: &str) -> CoreResult<()> {
+    fn stdio_fixture(behavior: &str, platform: PlatformKind) -> (Arc<CoreClient>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_dir("stdio-ready");
@@ -2053,9 +2073,15 @@ while read -r line; do :; done
             data_dir: dir.clone(),
             ruleset_dir: dir.clone(),
             core_binary_path: core,
-            platform: PlatformKind::current(),
+            platform,
             auto_reconnect: false,
         });
+        (client, dir)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stdio_handshake(behavior: &str) -> CoreResult<()> {
+        let (client, dir) = stdio_fixture(behavior, PlatformKind::current());
         let result = client.spawn_stdio_core();
         assert!(client.state.lock().unwrap().pending.is_empty());
         if result.is_err() {
@@ -2064,6 +2090,30 @@ while read -r line; do :; done
         client.disconnect_transport(true, CoreClientError::NotConnected);
         std::fs::remove_dir_all(dir).unwrap();
         result
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn macos_quit_allows_proxy_restore_and_cleanup_after_eof() {
+        let (client, dir) = stdio_fixture(
+            r#"
+ready; pong
+read -r cancel || exit 5
+case "$cancel" in *core/cancelBackground*) ;; *) exit 6 ;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":true}'
+read -r stop || exit 7
+case "$stop" in *core/stop*) ;; *) exit 8 ;; esac
+sleep 5.3
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+while read -r line; do :; done
+: > "$3/cleaned"
+"#,
+            PlatformKind::MacOS,
+        );
+        client.spawn_stdio_core().unwrap();
+        client.shutdown();
+        assert!(dir.join("cleaned").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

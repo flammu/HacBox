@@ -1931,7 +1931,17 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: the PID is positive. Signal 0 only probes existence,
+        // including processes that the current user may not signal.
+        (unsafe { libc::kill(pid, 0) } == 0)
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
@@ -1992,6 +2002,14 @@ pub fn decode_backup_export_envelope(val: &Value) -> CoreResult<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_background_probe_uses_positive_macos_pids() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();

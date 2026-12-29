@@ -1205,6 +1205,22 @@ mod tests {
         assert!(rt.find("priv-install-btn").is_none());
         assert!(rt.find("settings-tun-stack-row").is_none());
         assert!(rt.find("settings-tun-mtu-row").is_none());
+        rt.update(|st, _| st.open_onboarding());
+        rt.frame(0.0);
+        click_key(&mut rt, "onboarding-next");
+        assert!(rt.find("onboarding-preset-2").is_none());
+        click_key(&mut rt, "onboarding-preset-1");
+        click_key(&mut rt, "onboarding-finish");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert!(!rt.state.settings.tun_enabled);
+        assert!(!rt.state.settings.win_bridge_enabled);
+        rt.update(|st, _| st.open_onboarding());
+        rt.frame(0.0);
+        click_key(&mut rt, "onboarding-next");
+        click_key(&mut rt, "onboarding-finish");
+        assert!(rt.state.settings.system_proxy_enabled);
+        assert!(!rt.state.settings.tun_enabled);
+        assert!(!rt.state.settings.win_bridge_enabled);
     }
 
     #[test]

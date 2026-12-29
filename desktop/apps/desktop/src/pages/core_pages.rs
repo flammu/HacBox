@@ -800,8 +800,11 @@ mod tests {
         ));
         rt.update(|s, _| s.close_modal());
 
-        // 4. AppProxy manual rule button opens PerAppManualRule modal.
-        rt.update(|s, _| s.page = NavPage::AppProxy);
+        // 4. Linux TUN manual rules open the PerAppManualRule modal.
+        rt.update(|s, _| {
+            s.platform = PlatformKind::Linux;
+            s.page = NavPage::AppProxy;
+        });
         rt.frame(0.0);
         let (am_x, am_y) = rt
             .find("app-proxy-add-manual")

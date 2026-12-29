@@ -31,7 +31,7 @@ pub type PlatformResult<T> = Result<T, PlatformError>;
 /// Canonical filesystem paths for the HacBox desktop application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPaths {
-    /// Core daemon data directory (`%APPDATA%/HacBox` on Windows, `$XDG_CONFIG_HOME/HacBox` on Linux).
+    /// Core daemon data directory (`%APPDATA%/HacBox`, `$XDG_CONFIG_HOME/HacBox` or `~/Library/Application Support/HacBox`).
     pub data_dir: PathBuf,
     /// Desktop UI user data directory (often same as `data_dir`).
     pub user_data_dir: PathBuf,

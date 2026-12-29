@@ -55,7 +55,7 @@ mkdir -p "$(dirname "$CORE")"
   cd "$ROOT/core-daemon"
   env -u GOOS -u GOARCH HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH="$GO_ARCH" CGO_ENABLED=1 \
     go run ../scripts/with_clash_names.go go build -trimpath -tags "$TAGS" \
-    -ldflags "-s -w -X runtime.godebugDefault=multipathtcp=0,tlssha1=1,tlsmlkem=0 -X github.com/sagernet/sing-box/constant.Version=$SING_BOX_VERSION" \
+    -ldflags "-s -w -X github.com/sagernet/sing-box/constant.Version=$SING_BOX_VERSION" \
     -o "$CORE" ./cmd/hacbox-core
 )
 lipo "$CORE" -verify_arch "$MACH_ARCH"

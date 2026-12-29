@@ -282,6 +282,13 @@ func main() {
 		os.Exit(1)
 	}
 	defer guard.Close()
+	if runtime.GOOS == "darwin" {
+		// A previous login or crash can leave a proxy with no listening core.
+		// A live detached core keeps ownership even when the UI is reopened.
+		if err := sysproxy.RecoverStaleProxy(context.Background(), resolvedDataDir, false); err != nil && !errors.Is(err, sysproxy.ErrProxyRecoveryDeferred) {
+			fmt.Fprintln(os.Stderr, "recover macOS proxy:", err)
+		}
+	}
 	srv, err := rpc.NewServer(resolvedDataDir, resolvedRulesetDir, *userSID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "init hacbox-core server failed:", err)

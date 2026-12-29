@@ -12,6 +12,7 @@ import { promisify } from 'node:util'
 
 const execute = promisify(execFile)
 
+assert.equal(process.platform, 'darwin', 'Run on macOS with a native HacBox.app')
 const contents = resolve(process.argv[2], 'Contents')
 const bin = name => join(contents, 'MacOS', name)
 for (const file of ['rulesets/geosite-cn.srs', 'sb-dashboard/index.html', 'HacBox.icns', 'licenses/LICENSE', 'licenses/NOTICE']) {
@@ -42,7 +43,7 @@ async function checkCore() {
       assert.ok(!done, 'core exited during ' + method)
       const response = JSON.parse(value)
       if (response.id !== id) continue
-      assert.equal(response.error, undefined, response.error?.message)
+      if (response.error) throw new Error(method + ' failed with ' + response.error.message)
       return response.result
     }
   }
@@ -58,6 +59,16 @@ async function checkCore() {
     const saved = await call('settings/update', {settings, fields: Object.keys(settings)})
     assert.equal(saved.settings.systemProxyEnabled, false)
     assert.equal(saved.settings.agentControl.permission, 'readonly')
+    for (const field of ['tunEnabled', 'winBridgeEnabled']) {
+      await assert.rejects(
+        call('settings/update', {settings: {[field]: true}, fields: [field]}),
+        /unavailable on macOS/
+      )
+    }
+    const current = (await call('state/get')).settings
+    assert.equal(current.tunEnabled, false)
+    assert.equal(current.winBridgeEnabled, false)
+    assert.equal(current.systemProxyEnabled, false)
     assert.equal((await call('core/start')).status.state, 'RUNNING')
     for (const protocol of ['http', 'socks5h']) {
       // Ignore shell proxy variables and curlrc. Even localhost must traverse

@@ -298,6 +298,7 @@ dependencies = [
 name = "hacbox-platform"
 version = "0.3.0"
 dependencies = [
+ "rune-shell",
  "serde",
  "serde_json",
  "thiserror",

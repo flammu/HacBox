@@ -79,6 +79,7 @@ impl LiveStatsHandles {
 /// `--renderer auto|gpu|cpu`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
+    pub login: bool,
     pub start_minimized: bool,
     pub force_show: bool,
     pub data_dir_override: Option<PathBuf>,
@@ -116,6 +117,7 @@ impl LaunchOptions {
             match a {
                 "--silent" | "--start-minimized" => opts.start_minimized = true,
                 "--show" => opts.force_show = true,
+                "--login" => opts.login = true,
                 "--data-dir" => {
                     if let Some(val) = iter.next() {
                         let p = val.as_ref().trim();

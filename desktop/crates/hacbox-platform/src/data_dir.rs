@@ -72,14 +72,9 @@ pub fn default_os_data_dir() -> PathBuf {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("HacBox"),
-        PlatformKind::MacOS => std::env::var_os("HOME")
-            .map(|h| {
-                PathBuf::from(h)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("HacBox")
-            })
-            .unwrap_or_else(|| PathBuf::from("/tmp/HacBox")),
+        PlatformKind::MacOS => std::env::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Library/Application Support/HacBox"),
     }
 }
 

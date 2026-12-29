@@ -1,12 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-/// Supported and reserved desktop operating systems.
+/// Supported desktop operating systems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlatformKind {
     Windows,
     Linux,
-    /// Reserved extension seam for future macOS support.
     MacOS,
 }
 
@@ -81,9 +80,7 @@ pub enum DesktopTarget {
     LinuxX64,
     /// Reserved for future Linux ARM64 packaging.
     LinuxArm64,
-    /// Reserved extension seam for future macOS Apple Silicon support.
     MacOsArm64,
-    /// Reserved extension seam for future macOS Intel support.
     MacOsX64,
 }
 
@@ -196,7 +193,7 @@ pub fn classify_desktop_asset_key(name: &str) -> Option<&'static str> {
         return Some("linux-arm64-tar.gz");
     }
 
-    // Reserved macOS extension seam
+    // macOS Apple Silicon and Intel
     if lower.ends_with("-macos-arm64.dmg") || lower.ends_with("-darwin-arm64.dmg") {
         return Some("darwin-arm64-dmg");
     }
@@ -218,7 +215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_windows_linux_and_reserved_macos_assets() {
+    fn classifies_windows_linux_and_macos_assets() {
         assert_eq!(
             classify_desktop_asset_key("HacBox-0.3.0-win-x64.zip"),
             Some("win32-x64-zip")

@@ -1,5 +1,4 @@
-//! HacBox Desktop — Pure-Rust / `anomalyco/rune` application shell for Windows & Linux
-//! (with clean `hacbox-platform` extension seam for future macOS support).
+//! HacBox Desktop — native Rune application shell for Windows, Linux, and macOS.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -765,6 +764,8 @@ fn view_titlebar(
         .sidebar_hidden(eff_mode.is_hidden())
         .show_back(show_back)
         .show_window_controls(!cfg!(target_os = "macos"))
+        .leading_inset((cx.chrome_insets().leading - eff_mode.width()).max(0.0))
+        .trailing_inset(cx.chrome_insets().trailing)
         .maximized(cx.is_maximized())
         .gutter_x(responsive_gutter(stage_w));
     if let Some(sub) = subtitle_owned.as_deref() {
@@ -963,6 +964,28 @@ fn on_app_active_trim(_st: &mut HacAppState, _tx: &mut Tx) -> bool {
     false
 }
 
+// The signed macOS LaunchAgent has fixed arguments. Only its --login launch
+// reads the preference, after resolving custom data directories and before App::new.
+fn apply_login_preference(launch: &mut LaunchOptions, data_dir: &std::path::Path) {
+    if !launch.login || launch.force_show || launch.start_minimized {
+        return;
+    }
+    #[derive(serde::Deserialize)]
+    struct LoginSettings {
+        #[serde(rename = "startMinimized")]
+        minimized: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Bootstrap {
+        settings: LoginSettings,
+    }
+    if let Ok(raw) = std::fs::read(data_dir.join("hacbox-state.json"))
+        && let Ok(state) = serde_json::from_slice::<Bootstrap>(&raw)
+    {
+        launch.start_minimized = state.settings.minimized;
+    }
+}
+
 fn main() {
     // OpenCode Windows handoff hygiene: shed PCA compat layers and leave install folder before
     // spawning any child processes or relaunches.
@@ -976,7 +999,7 @@ fn main() {
     memory_reclaim::init_startup();
     rune::task::on_idle(memory_reclaim::on_worker_idle);
 
-    let launch = LaunchOptions::from_env();
+    let mut launch = LaunchOptions::from_env();
 
     // Enforce single instance for normal launches; skip when `--data-dir` isolates a test run.
     if !launch.is_isolated_test_run() && !rune::single_instance(SINGLE_INSTANCE_ID) {
@@ -984,6 +1007,7 @@ fn main() {
     }
 
     let services = resolve_runtime_services(&launch);
+    apply_login_preference(&mut launch, &services.paths.data_dir);
     // Resolve launch renderer (RUNE_CPU_FIRST > --renderer > 1-byte `renderer-boot` + crash-safe
     // `renderer-gpu-probe`) BEFORE GPU prewarm and `App::new`.
     renderer::init(&services.paths.data_dir, launch.renderer_override, true);
@@ -992,7 +1016,7 @@ fn main() {
     // frame 1 (no-op on Windows and macOS; Windows keeps frame 1 strictly GPU-free for fast start).
     rune::text::prewarm_system_fonts();
 
-    // macOS seam: overlap Metal device/metallib prewarm with startup unless CPU-only mode.
+    // Overlap Metal device/metallib prewarm with startup unless CPU-only mode.
     #[cfg(target_os = "macos")]
     if renderer::effective_launch_renderer() != renderer::RendererMode::Cpu {
         rune::prewarm_gpu();
@@ -1038,7 +1062,7 @@ fn main() {
         .virtual_row_cold_budget(4 << 20, 2048)
         .titlebar(
             Titlebar::new(PRISM_TITLEBAR_HEIGHT)
-                .controls(false)
+                .controls(cfg!(target_os = "macos"))
                 .own_frame(true),
         )
         .keep_running()
@@ -1085,6 +1109,8 @@ fn main() {
             false
         })
         .on_quit(|st: &mut HacAppState, _| {
+            #[cfg(target_os = "macos")]
+            on_fast_exit_last();
             // Note: on Windows `on_quit` can run during WM_QUERYENDSESSION where another app
             // might still abort shutdown; destructive WinINet clear is handled by
             // `Win32SessionEndWatcher` on confirmed `WM_ENDSESSION` (`wParam != 0`) or explicit

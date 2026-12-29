@@ -1,7 +1,7 @@
 //! Off-thread background runtime owning `CoreClient`, `DesktopUpdater`, `TrayController`,
 //! and platform-specific reliability hosts (Windows `Win32SessionEndWatcher` +
 //! `UserSessionSysProxy` + `LightweightController`; Linux `XdgAutostartManager` +
-//! `LinuxUpdateApplier`; macOS `MacOsPlatformStub` seam).
+//! `LinuxUpdateApplier`; macOS `SMAppService`).
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
@@ -1146,7 +1146,7 @@ impl RuntimeController {
 
         // Start event-driven read-only OS system proxy watcher across all supported
         // platforms (Win32 RegNotifyChangeKeyValue, Linux gsettings/kioslaverc inotify,
-        // macOS extension stub). Always safe even in `--data-dir` preview mode because
+        // macOS snapshot verification). Always safe even in `--data-dir` preview mode because
         // checks are strictly read-only.
         {
             let ctrl_watch = Arc::clone(&controller);
@@ -4184,7 +4184,7 @@ impl RuntimeController {
     }
 
     fn run_qr_camera_worker(self: &Arc<Self>, group_id: i64, session: u64, stop: Arc<AtomicBool>) {
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = (group_id, stop);
             self.app_handle.update(move |st, _| {
@@ -4196,7 +4196,7 @@ impl RuntimeController {
             });
         }
 
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             if rune::Camera::devices().is_empty() {
                 self.app_handle.update(move |st, _| {
@@ -5061,9 +5061,7 @@ fn build_platform_applier() -> Option<Arc<dyn UpdateApplier>> {
         PlatformKind::Linux => Some(Arc::new(
             hacbox_linux_runtime::LinuxUpdateApplier::from_env(),
         )),
-        PlatformKind::MacOS => Some(Arc::new(
-            hacbox_platform::macos::MacOsPlatformStub::default(),
-        )),
+        PlatformKind::MacOS => Some(Arc::new(hacbox_platform::macos::MacOsHost)),
     }
 }
 

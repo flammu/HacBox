@@ -313,6 +313,7 @@ pub enum OnboardingPreset {
     #[default]
     SysAndBridge,
     SysOnly,
+    LocalOnly,
     TunOnly,
 }
 

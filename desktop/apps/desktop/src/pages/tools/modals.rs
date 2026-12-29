@@ -349,7 +349,9 @@ fn view_onboarding_modal(
             } else {
                 "浏览器与常规软件"
             },
-            if is_en {
+            if !state.tun_supported() {
+                s.macos_system_hint
+            } else if is_en {
                 "Routes browsers and proxy-aware desktop apps with zero driver overhead."
             } else {
                 "为浏览器及支持系统代理的软件配置本地端口，无需驱动、零额外开销。"
@@ -367,20 +369,29 @@ fn view_onboarding_modal(
                 },
             ));
         }
-        cards.push((
-            HacGlyph::Bolt,
-            s.tun_mode,
-            if is_en {
-                "Full-Device NIC"
-            } else {
-                "全机虚拟网卡"
-            },
-            if is_en {
-                "Creates a virtual network adapter to capture all system traffic including UDP."
-            } else {
-                "建立虚拟网卡接管整机流量（含未知子进程与 UDP），适合全机兜底场景。"
-            },
-        ));
+        if state.tun_supported() {
+            cards.push((
+                HacGlyph::Bolt,
+                s.tun_mode,
+                if is_en {
+                    "Full-Device NIC"
+                } else {
+                    "全机虚拟网卡"
+                },
+                if is_en {
+                    "Creates a virtual network adapter to capture all system traffic including UDP."
+                } else {
+                    "建立虚拟网卡接管整机流量（含未知子进程与 UDP），适合全机兜底场景。"
+                },
+            ));
+        } else {
+            cards.push((
+                HacGlyph::Connections,
+                s.local_proxy,
+                "HTTP / SOCKS",
+                s.macos_local_hint,
+            ));
+        }
 
         for (glyph, title, badge, desc) in cards {
             body.push(
@@ -474,36 +485,53 @@ fn view_onboarding_modal(
                 true,
             ));
         }
-        presets.push((
-            OnboardingPreset::SysOnly,
-            if is_en {
-                "System Proxy Only"
-            } else {
-                "仅系统代理"
-            },
-            s.onboarding_preset_no_uac,
-            if is_en {
-                "Lightweight browser & app proxy without installing any background service."
-            } else {
-                "零权限、零驱动开销，适合纯浏览器与常规桌面软件使用。"
-            },
-            false,
-        ));
-        presets.push((
-            OnboardingPreset::TunOnly,
-            if is_en {
-                "TUN Mode Only"
-            } else {
-                "仅 TUN 虚拟网卡"
-            },
-            s.onboarding_preset_whole_machine,
-            if is_en {
-                "Captures every process & UDP stream via a system virtual network interface."
-            } else {
-                "全机接管所有进程与 UDP 流量，适合外服游戏或复杂网络环境。"
-            },
-            true,
-        ));
+        if state.tun_supported() {
+            presets.push((
+                OnboardingPreset::SysOnly,
+                if is_en {
+                    "System Proxy Only"
+                } else {
+                    "仅系统代理"
+                },
+                s.onboarding_preset_no_uac,
+                if is_en {
+                    "Lightweight browser & app proxy without installing any background service."
+                } else {
+                    "零权限、零驱动开销，适合纯浏览器与常规桌面软件使用。"
+                },
+                false,
+            ));
+            presets.push((
+                OnboardingPreset::TunOnly,
+                if is_en {
+                    "TUN Mode Only"
+                } else {
+                    "仅 TUN 虚拟网卡"
+                },
+                s.onboarding_preset_whole_machine,
+                if is_en {
+                    "Captures every process & UDP stream via a system virtual network interface."
+                } else {
+                    "全机接管所有进程与 UDP 流量，适合外服游戏或复杂网络环境。"
+                },
+                true,
+            ));
+        } else {
+            presets.push((
+                OnboardingPreset::SysOnly,
+                s.system_proxy,
+                s.onboarding_preset_recommended,
+                s.macos_system_hint,
+                false,
+            ));
+            presets.push((
+                OnboardingPreset::LocalOnly,
+                s.local_proxy,
+                "HTTP / SOCKS",
+                s.macos_local_hint,
+                false,
+            ));
+        }
 
         let mut needs_elev = false;
         for (idx, (preset, title, tag, desc, elev)) in presets.into_iter().enumerate() {
@@ -643,10 +671,11 @@ fn view_onboarding_modal(
                             st.settings.win_bridge_enabled = false;
                             st.settings.tun_enabled = false;
                         }
-                        OnboardingPreset::TunOnly => {
+                        OnboardingPreset::LocalOnly | OnboardingPreset::TunOnly => {
                             st.settings.system_proxy_enabled = false;
                             st.settings.win_bridge_enabled = false;
-                            st.settings.tun_enabled = true;
+                            st.settings.tun_enabled =
+                                chosen == OnboardingPreset::TunOnly && st.tun_supported();
                         }
                     }
                     st.dispatch(AppCommand::SaveSettings {
@@ -935,6 +964,18 @@ fn view_mode_guide_modal(
     let is_windows = state.platform == PlatformKind::Windows;
 
     let (modes, combo_label, combo_body, tip_label, tip_body, rerun_label) = match s.locale {
+        _ if !state.tun_supported() => (
+            Vec::new(),
+            s.system_proxy,
+            s.macos_system_hint,
+            s.local_proxy,
+            s.macos_local_hint,
+            match s.locale {
+                ResolvedLocale::En => "Run setup again",
+                ResolvedLocale::ZhTw => "重新設定引導",
+                ResolvedLocale::ZhCn => "重新配置引导",
+            },
+        ),
         ResolvedLocale::En => {
             let mut m = vec![GuideModeItem {
                 glyph: HacGlyph::LocalProxy,
@@ -1219,6 +1260,9 @@ fn view_privilege_prompt_modal(
     layer: &mut Vec<El>,
 ) {
     let is_linux = state.platform == PlatformKind::Linux;
+    if !state.tun_supported() && !state.bridge_supported() {
+        return view_mode_guide_modal(state, theme, s, layer);
+    }
     let retry = matches!(state.modal, ActiveModal::ServiceRecovery);
     let desc = if retry {
         s.service_retry_body

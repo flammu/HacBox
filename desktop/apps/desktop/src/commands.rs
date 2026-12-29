@@ -217,6 +217,7 @@ pub enum AppCommand {
     ResetTrafficStats {
         include_profiles: bool,
     },
+    ConnectionsVisibilityChanged(bool),
     RefreshConnections,
     CloseConnection(String),
     CloseAllConnections,

@@ -17,6 +17,7 @@ import (
 type agentImport struct {
 	group          model.ProxyGroup
 	nodes          []model.ProxyProfile
+	detours        map[int]int
 	appendOnly     bool
 	appliedGroupID int64
 	bundle         *subscription.ParsedBundle
@@ -124,20 +125,14 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 			return nil, 0, agent.ErrConfig
 		}
 		item.group = g
-		hasCustom := false
-		for _, node := range nodes {
-			if node.Config.Protocol == model.ProtocolCustom {
-				hasCustom = true
-				break
-			}
-			item.nodes = append(item.nodes, model.ProxyProfile{Name: node.Name, Protocol: node.Config.Protocol, Config: node.Config})
-		}
+		hasCustom := slices.ContainsFunc(nodes, func(node parser.ParsedProxy) bool { return node.Config.Protocol == model.ProtocolCustom })
 		if hasCustom {
 			if recordFailure(agent.ErrConfig) {
 				continue
 			}
 			return nil, 0, agent.ErrConfig
 		}
+		item.nodes, item.detours = importedNodes(nodes)
 		prepared = append(prepared, item)
 	}
 	if len(prepared) == 0 {
@@ -236,12 +231,12 @@ func (s *Server) applyAgentImports(view *store.Store, imports []agentImport) err
 		}
 		var added []model.ProxyProfile
 		if item.appendOnly {
-			added, err = view.AddProfiles(g.ID, item.nodes)
+			added, err = view.AddProfilesWithDetours(g.ID, item.nodes, item.detours)
 		} else {
-			if profilesContentEqual(groupProfilesFrom(view, g.ID), item.nodes) {
+			if importedNodesEqual(groupProfilesFrom(view, g.ID), item.nodes, item.detours) {
 				continue
 			}
-			added, err = view.ReplaceGroupProfiles(g.ID, item.nodes)
+			added, _, err = view.ReplaceGroupProfilesWithDetours(g.ID, item.nodes, item.detours)
 			if err == nil && s.repairPolicySelections(view, 0, nil) != nil {
 				return agent.ErrConfig
 			}

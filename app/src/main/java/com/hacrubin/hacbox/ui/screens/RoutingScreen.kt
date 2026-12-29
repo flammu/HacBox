@@ -83,6 +83,22 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.flow.StateFlow
 
+private fun ruleSummary(rule: RoutingRuleEntity, isEnglish: Boolean): String = buildList {
+    if (rule.invert) add(if (isEnglish) "NOT" else "反选")
+    if (rule.sourceIpCidrs.isNotBlank()) add("source: ${rule.sourceIpCidrs}")
+    if (rule.domainRegexes.isNotBlank()) add("regex: ${rule.domainRegexes}")
+    if (rule.processNames.isNotBlank() || rule.processPaths.isNotBlank() || rule.processPathRegexes.isNotBlank()) add(if (isEnglish) "Desktop only" else "仅桌面端")
+    if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
+    if (rule.domainSuffixes.isNotBlank()) add("suffix: ${rule.domainSuffixes}")
+    if (rule.domains.isNotBlank()) add("domain: ${rule.domains}")
+    if (rule.domainKeywords.isNotBlank()) add("keyword: ${rule.domainKeywords}")
+    if (rule.ipCidrs.isNotBlank()) add("cidr: ${rule.ipCidrs}")
+    if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
+    if (rule.protocols.isNotBlank()) add("protocol: ${rule.protocols}")
+    if (rule.network.isNotBlank()) add("net: ${rule.network}")
+    if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
+}.joinToString(", ")
+
 @Composable
 fun RoutingScreen(
     rulesFlow: StateFlow<List<RoutingRuleEntity>>,
@@ -134,9 +150,7 @@ fun RoutingScreen(
             ?: effectiveProfiles.firstOrNull { it.id == RoutingProfileEntity.DEFAULT_ID }
             ?: effectiveProfiles.first()
     }
-    val isFullSubOwned = remember(allRules, activeOriginGroupId) {
-        activeOriginGroupId > 0L && allRules.any { it.originGroupId == activeOriginGroupId }
-    }
+    val isFullSubOwned = activeOriginGroupId > 0L
     val rules = remember(allRules, activeOriginGroupId, isFullSubOwned, currentProfile.id) {
         if (isFullSubOwned) {
             allRules.filter { it.originGroupId == activeOriginGroupId }
@@ -332,18 +346,7 @@ fun RoutingScreen(
                         }
                         else -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(rule.outbound, stripGroupEmojis)
                     }
-                    val summary = remember(rule) {
-                        buildList {
-                            if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
-                            if (rule.domainSuffixes.isNotBlank()) add("suffix: ${rule.domainSuffixes}")
-                            if (rule.domains.isNotBlank()) add("domain: ${rule.domains}")
-                            if (rule.domainKeywords.isNotBlank()) add("keyword: ${rule.domainKeywords}")
-                            if (rule.ipCidrs.isNotBlank()) add("cidr: ${rule.ipCidrs}")
-                            if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
-                            if (rule.network.isNotBlank()) add("net: ${rule.network}")
-                            if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
-                        }.joinToString(", ")
-                    }
+                    val summary = remember(rule, isEnglish) { ruleSummary(rule, isEnglish) }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -497,16 +500,7 @@ fun RoutingScreen(
                                         softWrap = false,
                                     )
                                 }
-                                val summary = buildList {
-                                    if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
-                                    if (rule.domainSuffixes.isNotBlank()) add("suffix: ${rule.domainSuffixes}")
-                                    if (rule.domains.isNotBlank()) add("domain: ${rule.domains}")
-                                    if (rule.domainKeywords.isNotBlank()) add("keyword: ${rule.domainKeywords}")
-                                    if (rule.ipCidrs.isNotBlank()) add("cidr: ${rule.ipCidrs}")
-                                    if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
-                                    if (rule.network.isNotBlank()) add("net: ${rule.network}")
-                                    if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
-                                }.joinToString(", ")
+                                val summary = ruleSummary(rule, isEnglish)
                                 if (summary.isNotBlank()) {
                                     Spacer(Modifier.height(4.dp))
                                     Text(
@@ -721,16 +715,7 @@ fun RoutingScreen(
             }
             else -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(target.outbound, stripGroupEmojis)
         }
-        val targetSummary = buildList {
-            if (target.ruleSets.isNotBlank()) add("ruleset: ${target.ruleSets}")
-            if (target.domainSuffixes.isNotBlank()) add("suffix: ${target.domainSuffixes}")
-            if (target.domains.isNotBlank()) add("domain: ${target.domains}")
-            if (target.domainKeywords.isNotBlank()) add("keyword: ${target.domainKeywords}")
-            if (target.ipCidrs.isNotBlank()) add("cidr: ${target.ipCidrs}")
-            if (target.ports.isNotBlank()) add("port: ${target.ports}")
-            if (target.network.isNotBlank()) add("net: ${target.network}")
-            if (target.packages.isNotBlank()) add("pkg: ${target.packages}")
-        }.joinToString(", ")
+        val targetSummary = ruleSummary(target, isEnglish)
 
         PrismConfirmDialog(
             title = strings.deleteRuleConfirmTitle,

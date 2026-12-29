@@ -1139,6 +1139,15 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 // ReplaceGroupProfilesWithRemap returns the same identity decisions used for
 // policy references. Staged callers publish them only after committing the view.
 func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, map[int64]int64, error) {
+	return s.ReplaceGroupProfilesWithDetours(groupID, profiles, nil)
+}
+
+// ReplaceGroupProfilesWithDetours binds batch-local dependencies under the
+// same lock as ID allocation, before default selection and identity remapping.
+func (s *Store) ReplaceGroupProfilesWithDetours(groupID int64, profiles []model.ProxyProfile, detours map[int]int) ([]model.ProxyProfile, map[int64]int64, error) {
+	if err := validateDetours(profiles, detours); err != nil {
+		return nil, nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
@@ -1163,7 +1172,11 @@ func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.Pr
 	}
 	added := make([]model.ProxyProfile, 0, len(profiles))
 	now := model.NowMs()
+	firstID := s.data.NextProfileID
 	for i, p := range profiles {
+		if target, ok := detours[i]; ok {
+			p.Config.DetourRef = fmt.Sprintf("node:%d", firstID+int64(target))
+		}
 		p.ID = s.data.NextProfileID
 		s.data.NextProfileID++
 		p.GroupID = groupID
@@ -1675,10 +1688,8 @@ func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]mod
 
 // AddProfilesWithDetours binds file-local indices only to IDs reserved by this append.
 func (s *Store) AddProfilesWithDetours(groupID int64, profiles []model.ProxyProfile, detours map[int]int) ([]model.ProxyProfile, error) {
-	for i, target := range detours {
-		if i < 0 || target < 0 || i >= len(profiles) || target >= len(profiles) || target == i {
-			return nil, errors.New("invalid upstream index")
-		}
+	if err := validateDetours(profiles, detours); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2198,9 +2209,10 @@ func PickDefaultProfile(profiles []model.ProxyProfile, preferredID int64) (model
 	}
 	// Keep incompatible rows available for inspection without automatically
 	// selecting one on first import. An explicit remembered choice wins above.
+	shells := ShadowTLSTransports(profiles)
 	selectable := make([]model.ProxyProfile, 0, len(profiles))
 	for _, p := range profiles {
-		if topology.CompatibilityError(p.Config.TopologyConfig()) == nil {
+		if !shells[p.ID] && topology.CompatibilityError(p.Config.TopologyConfig()) == nil {
 			selectable = append(selectable, p)
 		}
 	}
@@ -2384,6 +2396,7 @@ func (s *Store) rulesLocked() []model.RoutingRule {
 func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	r.Outbound = topology.CanonicalRuleTarget(r.Outbound)
 	prev := clonePersistedData(s.data)
 	if r.OriginGroupId == 0 && strings.TrimSpace(r.ProfileID) == "" {
 		r.ProfileID = model.DefaultRoutingProfileID
@@ -2401,6 +2414,7 @@ func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 				sameScope := s.data.Rules[i].OriginGroupId == r.OriginGroupId &&
 					(r.OriginGroupId > 0 || effectiveRuleProfileID(s.data.Rules[i]) == effectiveRuleProfileID(r))
 				if sameScope {
+					r.OrderIndex = min(r.OrderIndex, s.data.Rules[i].OrderIndex)
 					s.data.Rules[i].OrderIndex++
 				}
 			}
@@ -2410,6 +2424,7 @@ func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 		found := false
 		for i := range s.data.Rules {
 			if s.data.Rules[i].ID == r.ID {
+				r.UserManaged = s.data.Rules[i].UserManaged
 				s.data.Rules[i] = r
 				found = true
 				break
@@ -3770,4 +3785,31 @@ func DefaultRoutingRules() []model.RoutingRule {
 			Outbound:       "proxy",
 		},
 	}
+}
+
+func validateDetours(profiles []model.ProxyProfile, detours map[int]int) error {
+	for i, target := range detours {
+		if i < 0 || target < 0 || i >= len(profiles) || target >= len(profiles) || target == i {
+			return errors.New("invalid upstream index")
+		}
+	}
+	return nil
+}
+
+// ShadowTLSTransports identifies only referenced stream wrappers. Explicit
+// selections and hand-written chain members remain addressable.
+func ShadowTLSTransports(profiles []model.ProxyProfile) map[int64]bool {
+	refs := make(map[string]bool)
+	for _, p := range profiles {
+		if ref := strings.TrimSpace(p.Config.DetourRef); ref != "" {
+			refs[ref] = true
+		}
+	}
+	ids := make(map[int64]bool)
+	for _, p := range profiles {
+		if p.Config.Protocol == model.ProtocolShadowTLS && refs[fmt.Sprintf("node:%d", p.ID)] {
+			ids[p.ID] = true
+		}
+	}
+	return ids
 }

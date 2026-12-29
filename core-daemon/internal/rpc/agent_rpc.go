@@ -861,7 +861,7 @@ func (s *Server) checkAgentDesktopLocked(method string, next *store.Store) error
 			return nil
 		}
 	default:
-		if s.state != model.StateRunning || (!s.activeSysProxy && !st.SystemProxyEnabled) || s.canPreserveSysProxyOnReloadLocked(next, st) {
+		if s.state != model.StateRunning || (!s.activeSysProxy && !st.SystemProxyEnabled) || s.canPreserveSysProxyOnReloadLocked(st) {
 			return nil
 		}
 	}

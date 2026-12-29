@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"os"
@@ -43,6 +44,10 @@ func BuildRuntimeConfig(
 			}
 			if strings.EqualFold(strings.TrimSpace(r.Outbound), TailscaleEndpointTag) && !settings.Tailscale.Enabled {
 				continue
+			}
+			r = NormalizeRule(r)
+			if !validRuleFilters(r) {
+				return "", fmt.Errorf("invalid port or network in rule %q", r.Name)
 			}
 			enabledRules = append(enabledRules, r)
 		}
@@ -328,16 +333,23 @@ func BuildRuntimeConfig(
 		needDirectResolve := settings.EnableDnsRouting &&
 			!strings.EqualFold(strings.TrimSpace(settings.DirectDns), "local") &&
 			!(settings.ResolveDestination && !settings.EnableFakeDns)
+		localSuffixes := mixedLocalSuffixes(settings)
 		if strings.EqualFold(settings.OutboundMode, "RULE") {
 			for _, r := range enabledRules {
-				routeRules = append(routeRules, buildRouteRulesWithDirectResolve(r, activeRuleSetTags, directStrat, needDirectResolve)...)
+				routeRules = append(routeRules, buildRouteRulesWithDirectResolve(r, activeRuleSetTags, directStrat, needDirectResolve, localSuffixes)...)
+			}
+			if strings.EqualFold(settings.ResolvedDefaultOutbound, "direct") && len(localSuffixes) > 0 {
+				routeRules = append(routeRules, localResolve(localSuffixes))
 			}
 		} else if isDirectOnly && needDirectResolve && settings.BypassLanInCore {
+			// The DNS router already sends local suffixes to dns-local.
 			resolveRule := map[string]any{"action": "resolve"}
 			if directStrat != "" {
 				resolveRule["strategy"] = directStrat
 			}
 			routeRules = append(routeRules, resolveRule)
+		} else if isDirectOnly && len(localSuffixes) > 0 {
+			routeRules = append(routeRules, localResolve(localSuffixes))
 		}
 	}
 
@@ -919,13 +931,12 @@ func buildDnsObjectWithTailscaleTags(
 		isRuleMode := settings.EnableDnsRouting && strings.EqualFold(settings.OutboundMode, "RULE")
 		if isRuleMode {
 			for _, r := range rules {
-				if !r.Enabled || isAndroidOnlyPackageRule(r) {
+				// DNS lacks socket metadata. Preserve the order of the remaining DNS rules.
+				if !r.Enabled || scopedRoute(r) {
 					continue
 				}
 				isBlock := strings.EqualFold(r.Outbound, "block")
 				isDirect := strings.EqualFold(r.Outbound, "direct")
-				netLow := strings.ToLower(strings.TrimSpace(r.Network))
-				hasPortOrNet := len(SplitTokens(r.Ports)) > 0 || netLow == "tcp" || netLow == "udp"
 
 				var domainRuleSets []string
 				for _, rawTag := range SplitTokens(r.RuleSets) {
@@ -937,36 +948,34 @@ func buildDnsObjectWithTailscaleTags(
 				d := SplitTokens(r.Domains)
 				s := SplitTokens(r.DomainSuffixes)
 				k := SplitTokens(r.DomainKeywords)
-				rx := SplitTokens(r.DomainRegexes)
+				rx := RuleExpressions(r.DomainRegexes)
 
 				if isBlock {
-					if !hasPortOrNet {
-						if len(domainRuleSets) > 0 {
-							dnsRules = append(dnsRules, map[string]any{
-								"rule_set": domainRuleSets,
-								"action":   "predefined",
-								"rcode":    "NOERROR",
-							})
+					if len(domainRuleSets) > 0 {
+						dnsRules = append(dnsRules, map[string]any{
+							"rule_set": domainRuleSets,
+							"action":   "predefined",
+							"rcode":    "NOERROR",
+						})
+					}
+					if len(d) > 0 || len(s) > 0 || len(k) > 0 || len(rx) > 0 {
+						item := map[string]any{
+							"action": "predefined",
+							"rcode":  "NOERROR",
 						}
-						if len(d) > 0 || len(s) > 0 || len(k) > 0 || len(rx) > 0 {
-							item := map[string]any{
-								"action": "predefined",
-								"rcode":  "NOERROR",
-							}
-							if len(d) > 0 {
-								item["domain"] = d
-							}
-							if len(s) > 0 {
-								item["domain_suffix"] = s
-							}
-							if len(k) > 0 {
-								item["domain_keyword"] = k
-							}
-							if len(rx) > 0 {
-								item["domain_regex"] = rx
-							}
-							dnsRules = append(dnsRules, item)
+						if len(d) > 0 {
+							item["domain"] = d
 						}
+						if len(s) > 0 {
+							item["domain_suffix"] = s
+						}
+						if len(k) > 0 {
+							item["domain_keyword"] = k
+						}
+						if len(rx) > 0 {
+							item["domain_regex"] = rx
+						}
+						dnsRules = append(dnsRules, item)
 					}
 					continue
 				}
@@ -979,8 +988,7 @@ func buildDnsObjectWithTailscaleTags(
 				}
 				isUserManualDirect := isDirect &&
 					r.OriginGroupId == 0 &&
-					len(SplitTokens(r.RuleSets)) == 0 &&
-					!hasPortOrNet
+					len(SplitTokens(r.RuleSets)) == 0
 
 				if len(domainRuleSets) > 0 {
 					if !isDirect && suppressHttpsSvcb {
@@ -1276,26 +1284,25 @@ func buildProxyOutbound(c model.ProxyConfig, tag, domainResolverTag, domainResol
 
 // BuildRouteRules returns terminal route actions, excluding any DNS pre-resolution steps.
 func BuildRouteRules(r model.RoutingRule, availableRuleSets map[string]bool) []any {
-	return buildRouteRulesWithDirectResolve(r, availableRuleSets, "", false)
+	return buildRouteRulesWithDirectResolve(NormalizeRule(r), availableRuleSets, "", false, nil)
 }
 
-// buildRouteRulesWithDirectResolve emits route rules for r, interleaving a pre-route `resolve`
-// action (without a hardcoded `server`) immediately before each direct-bound domain/rule-set route
-// rule so connections arriving as hostnames (e.g. HTTP/SOCKS5 mixed-in System Proxy) run through
-// `dns.rules` (enabling local split-horizon DNS for campus/intranet hosts) once and only once.
+// Resolve matching direct domains before the terminal route so mixed-in can
+// use DNS rules. With DNS routing disabled, resolve only explicit local suffixes.
 func buildRouteRulesWithDirectResolve(
 	r model.RoutingRule,
 	availableRuleSets map[string]bool,
 	directStrategy string,
 	emitDirectResolve bool,
+	localSuffixes []string,
 ) []any {
-	if isAndroidOnlyPackageRule(r) {
+	if isAndroidOnlyPackageRule(r) || !validRuleFilters(r) {
 		return nil
 	}
 	domains := SplitTokens(r.Domains)
 	suffixes := SplitTokens(r.DomainSuffixes)
 	keywords := SplitTokens(r.DomainKeywords)
-	domainRegexes := SplitTokens(r.DomainRegexes)
+	domainRegexes := RuleExpressions(r.DomainRegexes)
 	cidrs := SplitTokens(r.IpCidrs)
 	requestedRuleSets := SplitTokens(r.RuleSets)
 	var ruleSets []string
@@ -1312,13 +1319,16 @@ func buildRouteRulesWithDirectResolve(
 	ports, portRanges := ParseRulePorts(r.Ports)
 	procNames := SplitTokens(r.ProcessNames)
 	procPaths := SplitTokens(r.ProcessPaths)
-	procRegexes := SplitTokens(r.ProcessPathRegexes)
+	procRegexes := RuleExpressions(r.ProcessPathRegexes)
 	netType := strings.ToLower(strings.TrimSpace(r.Network))
 
 	hasManualDomains := len(domains) > 0 || len(suffixes) > 0 || len(keywords) > 0 || len(domainRegexes) > 0
 	hasManual := hasManualDomains || len(cidrs) > 0
 	hasRS := len(ruleSets) > 0
-	hasFilters := len(ports) > 0 || len(portRanges) > 0 || len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 || netType == "tcp" || netType == "udp"
+	if r.Invert && len(requestedRuleSets) != len(ruleSets) {
+		return nil
+	}
+	hasFilters := len(ports) > 0 || len(portRanges) > 0 || len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 || netType != "" || len(SplitTokens(r.SourceIpCidrs)) > 0 || len(SplitTokens(r.Protocols)) > 0
 	if !hasManual && !hasRS && !hasFilters {
 		return nil
 	}
@@ -1331,11 +1341,13 @@ func buildRouteRulesWithDirectResolve(
 		if len(portRanges) > 0 {
 			obj["port_range"] = portRanges
 		}
-		if runtime.GOOS == "windows" {
+		// Different process fields are ANDed by sing-box. Only convert a
+		// single field to an OR list of case-insensitive Windows patterns.
+		if runtime.GOOS == "windows" && len(procRegexes) == 0 && (len(procNames) == 0 || len(procPaths) == 0) {
 			// sing-box process_name and process_path matching are case-sensitive on Windows.
 			// Compile process_name and process_path into case-insensitive process_path_regex
 			// entries so GUI routing rules match reliably regardless of NTFS or user casing.
-			if len(procNames) > 0 || len(procPaths) > 0 || len(procRegexes) > 0 {
+			if len(procNames) > 0 || len(procPaths) > 0 {
 				var mergedRx []string
 				seenRx := make(map[string]bool, len(procNames)+len(procPaths)+len(procRegexes))
 				addRx := func(pat string) {
@@ -1349,9 +1361,6 @@ func buildRouteRulesWithDirectResolve(
 				}
 				for _, p := range procPaths {
 					addRx(`(?i)^` + regexp.QuoteMeta(p) + `$`)
-				}
-				for _, rx := range procRegexes {
-					addRx(rx)
 				}
 				if len(mergedRx) > 0 {
 					obj["process_path_regex"] = mergedRx
@@ -1368,61 +1377,58 @@ func buildRouteRulesWithDirectResolve(
 				obj["process_path_regex"] = procRegexes
 			}
 		}
-		if netType == "tcp" || netType == "udp" {
-			obj["network"] = netType
+		if nets := SplitTokens(netType); len(nets) > 1 {
+			obj["network"] = nets
+		} else if len(nets) == 1 {
+			obj["network"] = nets[0]
+		}
+		if r.Invert {
+			obj["invert"] = true
+		}
+		if protocols := SplitTokens(r.Protocols); len(protocols) > 0 {
+			obj["protocol"] = protocols
+		}
+		if src := SplitTokens(r.SourceIpCidrs); len(src) > 0 {
+			obj["source_ip_cidr"] = src
 		}
 	}
 	applyCommon := func(obj map[string]any) {
 		applyFilters(obj)
-		if strings.EqualFold(r.Outbound, "block") {
+		if strings.EqualFold(r.Outbound, "block") || strings.TrimSpace(r.Outbound) == "" {
 			obj["action"] = "reject"
 			obj["no_drop"] = true
 		} else {
 			obj["action"] = "route"
-			ob := strings.TrimSpace(r.Outbound)
-			if ob == "" {
-				ob = "direct"
-			}
-			obj["outbound"] = ob
+			obj["outbound"] = strings.TrimSpace(r.Outbound)
 		}
 	}
-	applyResolve := func(obj map[string]any) {
-		applyFilters(obj)
-		obj["action"] = "resolve"
-		if directStrategy != "" {
-			obj["strategy"] = directStrategy
-		}
-	}
-
+	// A scoped direct rule resolves via its explicit direct resolver. Only
+	// local suffixes need a separate DNS action, guarded by the same match.
+	emitDirectResolve = emitDirectResolve && !scopedRoute(r)
 	var out []any
-	if hasRS {
-		if emitDirectResolve && isDirect && len(domainRuleSets) > 0 {
-			resObj := map[string]any{"rule_set": domainRuleSets}
-			applyResolve(resObj)
-			out = append(out, resObj)
-		}
-		obj := map[string]any{"rule_set": ruleSets}
+	add := func(obj map[string]any, domain bool) {
 		applyCommon(obj)
+		if isDirect && (emitDirectResolve && domain || len(localSuffixes) > 0) {
+			match := maps.Clone(obj)
+			delete(match, "action")
+			delete(match, "outbound")
+			if !emitDirectResolve || !domain {
+				match = map[string]any{"type": "logical", "mode": "and", "rules": []any{
+					match, map[string]any{"inbound": "mixed-in", "domain_suffix": localSuffixes},
+				}, "server": "dns-local"}
+			}
+			match["action"] = "resolve"
+			if directStrategy != "" {
+				match["strategy"] = directStrategy
+			}
+			out = append(out, match)
+		}
 		out = append(out, obj)
 	}
+	if hasRS && !(r.Invert && hasManual) {
+		add(map[string]any{"rule_set": ruleSets}, len(domainRuleSets) > 0)
+	}
 	if hasManual {
-		if emitDirectResolve && isDirect && hasManualDomains {
-			resObj := map[string]any{}
-			if len(domains) > 0 {
-				resObj["domain"] = domains
-			}
-			if len(suffixes) > 0 {
-				resObj["domain_suffix"] = suffixes
-			}
-			if len(keywords) > 0 {
-				resObj["domain_keyword"] = keywords
-			}
-			if len(domainRegexes) > 0 {
-				resObj["domain_regex"] = domainRegexes
-			}
-			applyResolve(resObj)
-			out = append(out, resObj)
-		}
 		obj := map[string]any{}
 		if len(domains) > 0 {
 			obj["domain"] = domains
@@ -1439,15 +1445,15 @@ func buildRouteRulesWithDirectResolve(
 		if len(cidrs) > 0 {
 			obj["ip_cidr"] = cidrs
 		}
-		applyCommon(obj)
-		out = append(out, obj)
+		if hasRS && r.Invert {
+			obj["rule_set"] = ruleSets
+		}
+		add(obj, hasManualDomains)
 	}
 	// Never silently drop missing rule_set constraints and emit a broadened filters-only rule
 	// (e.g. process_name + missing rule_set must NOT become process_name-only direct).
 	if len(requestedRuleSets) == 0 && !hasRS && !hasManual && hasFilters {
-		obj := map[string]any{}
-		applyCommon(obj)
-		out = append(out, obj)
+		add(map[string]any{}, false)
 	}
 	return out
 }
@@ -1478,20 +1484,20 @@ func resolveEffectiveRuleOutbound(rawOutbound string, outboundMap map[string]str
 // ensuring app-specific, process-specific, domain-specific, or IP-specific UDP:443 block rules
 // are never widened into a global QUIC block in GLOBAL mode.
 func isGlobalQuicBlockRule(r model.RoutingRule) bool {
-	return r.Enabled &&
+	return r.Enabled && !r.Invert && r.Protocols == "" && r.SourceIpCidrs == "" &&
 		strings.EqualFold(r.Outbound, "block") &&
 		strings.EqualFold(strings.TrimSpace(r.Network), "udp") &&
 		containsToken(SplitTokens(r.Ports), "443") &&
 		len(SplitTokens(r.Domains)) == 0 &&
 		len(SplitTokens(r.DomainSuffixes)) == 0 &&
 		len(SplitTokens(r.DomainKeywords)) == 0 &&
-		len(SplitTokens(r.DomainRegexes)) == 0 &&
+		len(RuleExpressions(r.DomainRegexes)) == 0 &&
 		len(SplitTokens(r.IpCidrs)) == 0 &&
 		len(SplitTokens(r.RuleSets)) == 0 &&
 		len(SplitTokens(r.Packages)) == 0 &&
 		len(SplitTokens(r.ProcessNames)) == 0 &&
 		len(SplitTokens(r.ProcessPaths)) == 0 &&
-		len(SplitTokens(r.ProcessPathRegexes)) == 0
+		len(RuleExpressions(r.ProcessPathRegexes)) == 0
 }
 
 // ParseRulePorts splits a rule's Ports string into single TCP/UDP ports (1..65535)
@@ -1507,9 +1513,15 @@ func ParseRulePorts(raw string) (ports []int, portRanges []string) {
 			sep = ":"
 		}
 		if loStr, hiStr, ok := strings.Cut(tok, sep); ok {
+			if sep == ":" && loStr == "" {
+				loStr = "0"
+			}
+			if sep == ":" && hiStr == "" {
+				hiStr = "65535"
+			}
 			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
 			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
-			if err1 == nil && err2 == nil && lo > 0 && hi <= 65535 && lo <= hi {
+			if err1 == nil && err2 == nil && lo >= 0 && hi <= 65535 && lo <= hi && (lo > 0 || sep == ":") {
 				if lo == hi {
 					ports = append(ports, lo)
 				} else {
@@ -1528,7 +1540,7 @@ func isAndroidOnlyPackageRule(r model.RoutingRule) bool {
 	return len(SplitTokens(r.Packages)) > 0 &&
 		len(SplitTokens(r.ProcessNames)) == 0 &&
 		len(SplitTokens(r.ProcessPaths)) == 0 &&
-		len(SplitTokens(r.ProcessPathRegexes)) == 0
+		len(RuleExpressions(r.ProcessPathRegexes)) == 0
 }
 
 func parsedPortIntervals(raw string) [][2]int {
@@ -1588,6 +1600,9 @@ func setsIntersect[T comparable](a, b map[T]struct{}) bool {
 // Provably disjoint constraints (mutually exclusive TCP vs UDP, disjoint explicit port sets, or
 // disjoint explicit process-name sets) return false; all other cases conservatively return true.
 func rulesCanOverlap(a, b model.RoutingRule) bool {
+	if a.Invert || b.Invert {
+		return true
+	}
 	netA := strings.ToLower(strings.TrimSpace(a.Network))
 	netB := strings.ToLower(strings.TrimSpace(b.Network))
 	if (netA == "tcp" || netA == "udp") && (netB == "tcp" || netB == "udp") && netA != netB {
@@ -1796,4 +1811,15 @@ func extraBypassCIDRs(settings model.AppSettings, v6 bool) []string {
 		}
 	}
 	return out
+}
+
+func localResolve(suffixes []string) map[string]any {
+	return map[string]any{"inbound": "mixed-in", "domain_suffix": suffixes, "action": "resolve", "server": "dns-local"}
+}
+
+func mixedLocalSuffixes(s model.AppSettings) []string {
+	if (s.ResolveDestination && !s.EnableFakeDns) || strings.EqualFold(s.DirectDns, "local") {
+		return nil
+	}
+	return SplitTokens(s.LocalDnsDomainSuffixes)
 }

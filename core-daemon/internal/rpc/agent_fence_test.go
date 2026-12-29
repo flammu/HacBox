@@ -13,6 +13,7 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/agent"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
 
@@ -147,7 +148,7 @@ func TestAgentDetachedServiceProxy(t *testing.T) {
 	s.state = model.StateRunning
 	s.activeSysProxy = true
 	s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
-	s.activeSysProxyBypass = s.effectiveSysProxyBypassDomains(settings)
+	s.activeSysProxyBypass = sysproxy.DefaultBypassDomains
 	if err := s.checkAgentDesktopLocked("agent/core/reload", s.store); err != nil {
 		t.Fatal(err)
 	}

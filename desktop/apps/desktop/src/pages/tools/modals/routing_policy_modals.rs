@@ -946,8 +946,12 @@ pub(super) fn view_overrides_modal(
 fn append_policy_options(opts: &mut Vec<(String, String)>, state: &HacAppState) {
     if state.settings.policy_groups_enabled.unwrap_or(false) {
         let mut seen = HashSet::new();
+        let origin = state
+            .routing_origin()
+            .or_else(|| state.policy_origin_for_group(state.active_outbound_group_id()))
+            .unwrap_or(0);
         for pg in &state.policy_groups {
-            if seen.insert(&pg.tag) {
+            if pg.origin_group_id.unwrap_or(0) == origin && seen.insert(&pg.tag) {
                 opts.push((format!("pg:{}", pg.tag), pg.tag.clone()));
             }
         }
@@ -2233,14 +2237,14 @@ pub(super) fn view_routing_rule_modal(
 
     // Main Form
     let active_outbound = if draft.outbound.trim().is_empty() {
-        "PROXY"
+        "proxy"
     } else {
         draft.outbound.as_str()
     };
     let mut outbound_opts: Vec<(String, String)> = vec![
-        ("PROXY".to_string(), s.outbound_proxy.to_string()),
-        ("DIRECT".to_string(), s.outbound_direct.to_string()),
-        ("BLOCK".to_string(), s.outbound_block.to_string()),
+        ("proxy".to_string(), s.outbound_proxy.to_string()),
+        ("direct".to_string(), s.outbound_direct.to_string()),
+        ("block".to_string(), s.outbound_block.to_string()),
     ];
     if state
         .settings
@@ -2248,12 +2252,12 @@ pub(super) fn view_routing_rule_modal(
         .as_ref()
         .is_some_and(|ts| ts.enabled)
     {
-        outbound_opts.push(("TAILSCALE".to_string(), "Tailscale".to_string()));
+        outbound_opts.push(("tailscale".to_string(), "Tailscale".to_string()));
     }
     append_policy_options(&mut outbound_opts, state);
     for p in &state.profiles {
         if p.protocol.eq_ignore_ascii_case("CHAIN") {
-            outbound_opts.push((format!("chain:{}", p.id), format!("[CHAIN] {}", p.name)));
+            outbound_opts.push((format!("node:{}", p.id), format!("[CHAIN] {}", p.name)));
         }
     }
 
@@ -2517,7 +2521,7 @@ pub(super) fn view_routing_rule_modal(
             Some(HacGlyph::Check),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            false,
+            draft.saving,
             |st: &mut HacAppState| {
                 let ActiveModal::RoutingRuleEditor(d) = st.modal.clone() else {
                     return;
@@ -2547,7 +2551,7 @@ pub(super) fn view_routing_rule_modal(
                         st.settings.active_routing_profile_id.clone()
                     };
                     RoutingRule {
-                        order_index: st.rules.len() as i64,
+                        origin_group_id: d.origin_group_id,
                         profile_id: pid,
                         ..Default::default()
                     }
@@ -2556,7 +2560,7 @@ pub(super) fn view_routing_rule_modal(
                 rule.name = final_name;
                 rule.enabled = d.enabled;
                 rule.outbound = if d.outbound.trim().is_empty() {
-                    "PROXY".to_string()
+                    "proxy".to_string()
                 } else {
                     d.outbound
                 };
@@ -2572,8 +2576,10 @@ pub(super) fn view_routing_rule_modal(
                 rule.process_path_regexes =
                     st.modal_edits.rule_proc_regexes.text.trim().to_string();
 
+                if let ActiveModal::RoutingRuleEditor(draft) = &mut st.modal {
+                    draft.saving = true;
+                }
                 st.dispatch(AppCommand::SaveRoutingRule(Box::new(rule)));
-                st.close_modal();
             },
         ),
     ];
@@ -3837,7 +3843,7 @@ pub(super) fn view_quick_route_modal(
 ) {
     let t = &theme.tokens;
     let has_proc = !draft.process_name.trim().is_empty();
-    let has_dom = !draft.domain_suffix.trim().is_empty();
+    let has_dom = !draft.domain.trim().is_empty();
     let by_domain = if has_proc && has_dom {
         draft.mode_by_domain
     } else {
@@ -3845,7 +3851,7 @@ pub(super) fn view_quick_route_modal(
     };
 
     let matched_val = if by_domain {
-        draft.domain_suffix.as_str()
+        draft.domain.as_str()
     } else {
         draft.process_name.as_str()
     };
@@ -3890,9 +3896,9 @@ pub(super) fn view_quick_route_modal(
         draft.outbound.as_str()
     };
     let mut out_opts: Vec<(String, String)> = vec![
-        ("PROXY".to_string(), s.outbound_proxy.to_string()),
-        ("DIRECT".to_string(), s.outbound_direct.to_string()),
-        ("BLOCK".to_string(), s.outbound_block.to_string()),
+        ("proxy".to_string(), s.outbound_proxy.to_string()),
+        ("direct".to_string(), s.outbound_direct.to_string()),
+        ("block".to_string(), s.outbound_block.to_string()),
     ];
     append_policy_options(&mut out_opts, state);
     body.push(
@@ -3945,47 +3951,40 @@ pub(super) fn view_quick_route_modal(
             Some(HacGlyph::Check),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            matched_val.trim().is_empty(),
+            draft.saving || matched_val.trim().is_empty(),
             |st: &mut HacAppState| {
                 let ActiveModal::QuickRoute(d) = st.modal.clone() else {
                     return;
                 };
-                let by_dom =
-                    if !d.process_name.trim().is_empty() && !d.domain_suffix.trim().is_empty() {
-                        d.mode_by_domain
-                    } else {
-                        !d.domain_suffix.trim().is_empty()
-                    };
+                let by_dom = if !d.process_name.trim().is_empty() && !d.domain.trim().is_empty() {
+                    d.mode_by_domain
+                } else {
+                    !d.domain.trim().is_empty()
+                };
                 let outbound = if d.outbound.trim().is_empty() {
-                    "PROXY".to_string()
+                    "proxy".to_string()
                 } else {
                     d.outbound
                 };
-                let pid = if !d.profile_id.trim().is_empty() {
-                    Some(d.profile_id)
-                } else {
-                    st.settings.active_routing_profile_id.clone()
-                };
                 let mut rule = RoutingRule {
                     enabled: true,
-                    order_index: st.rules.len() as i64,
                     outbound: outbound.clone(),
-                    profile_id: pid,
+                    quick_group_id: Some(d.group_id),
                     ..Default::default()
                 };
                 if by_dom {
-                    let dom = d.domain_suffix.trim().to_string();
+                    let dom = d.domain.trim().to_string();
                     rule.name = format!("{dom} → {outbound}");
-                    rule.domain_suffixes = dom;
+                    rule.domains = dom;
                 } else {
                     let proc_name = d.process_name.trim().to_string();
                     rule.name = format!("{proc_name} → {outbound}");
                     rule.process_names = proc_name;
                 }
-                let toast_msg = rule.name.clone();
+                if let ActiveModal::QuickRoute(draft) = &mut st.modal {
+                    draft.saving = true;
+                }
                 st.dispatch(AppCommand::SaveRoutingRule(Box::new(rule)));
-                st.push_toast(ToastTone::Success, toast_msg);
-                st.close_modal();
             },
         ),
     ];

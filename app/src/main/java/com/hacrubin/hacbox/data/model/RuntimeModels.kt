@@ -49,6 +49,7 @@ data class ActiveConnection(
     val startTimeMs: Long = 0L,
     val upload: Long = 0L,
     val download: Long = 0L,
+    val isDirect: Boolean = false,
 ) {
     val displayHost: String
         get() = domain.ifBlank { destination }
@@ -241,6 +242,13 @@ data class ParsedFullRuleDto(
     val network: String = "",
     val ruleSets: String = "",
     val outbound: String = "proxy",
+    val domainRegexes: String = "",
+    val sourceIpCidrs: String = "",
+    val protocols: String = "",
+    val invert: Boolean = false,
+    val processPaths: String = "",
+    val processNames: String = "",
+    val processPathRegexes: String = "",
 )
 
 @Serializable

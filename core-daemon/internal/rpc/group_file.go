@@ -142,9 +142,7 @@ func (s *Server) importGroupFile(sender *clientConn, raw json.RawMessage) (any, 
 				}
 			}
 		} else {
-			for _, item := range parser.ParseSubscriptionContentWithOptions(p.Content, true) {
-				nodes = append(nodes, model.ProxyProfile{Name: item.Name, Protocol: item.Config.Protocol, Config: item.Config})
-			}
+			nodes, detours = importedNodes(parser.ParseSubscriptionContentWithOptions(p.Content, true))
 		}
 		if len(nodes) == 0 {
 			return nil, errors.New("no valid proxy nodes found in file")
@@ -291,8 +289,8 @@ func (s *Server) exportGroupFile(raw json.RawMessage) (any, error) {
 				req.Rules = append(req.Rules, subscription.ParsedRule{
 					Name: r.Name, Enabled: true, Domains: r.Domains,
 					DomainSuffixes: r.DomainSuffixes, DomainKeywords: r.DomainKeywords,
-					DomainRegexes: r.DomainRegexes,
-					IpCidrs:       r.IpCidrs, Ports: r.Ports, Packages: packages, Network: r.Network,
+					DomainRegexes: r.DomainRegexes, SourceIpCidrs: r.SourceIpCidrs, Protocols: r.Protocols, Invert: r.Invert,
+					IpCidrs: r.IpCidrs, Ports: r.Ports, Packages: packages, Network: r.Network,
 					RuleSets: r.RuleSets, Outbound: r.Outbound,
 				})
 			}

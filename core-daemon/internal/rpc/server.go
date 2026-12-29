@@ -1955,14 +1955,15 @@ func (s *Server) stateSnapshotLocked(priv model.PrivilegeStatus) model.StateSnap
 		tailscaleStatus = model.TailscaleStatusSnapshot{Peers: []model.TailscalePeerStatus{}}
 	}
 	return model.StateSnapshot{
-		SnapshotRevision:        status.StatusRevision,
-		ServerInstanceId:        instID,
-		Settings:                ss.Settings,
-		Groups:                  ss.Groups,
-		Profiles:                ss.Profiles,
-		Rules:                   ss.Rules,
-		RoutingProfiles:         ss.RoutingProfiles,
-		EffectiveSysProxyBypass: s.effectiveSysProxyBypassExtras(ss.Settings),
+		SnapshotRevision: status.StatusRevision,
+		ServerInstanceId: instID,
+		Settings:         ss.Settings,
+		Groups:           ss.Groups,
+		Profiles:         ss.Profiles,
+		Rules:            ss.Rules,
+		RoutingProfiles:  ss.RoutingProfiles,
+		// Manual DIRECT rules need mixed-in for DNS, route matching and accounting.
+		EffectiveSysProxyBypass: []string{},
 		PolicyGroups:            ss.PolicyGroups,
 		RuntimeGroups:           runtimeGroups,
 		Status:                  status,
@@ -1996,31 +1997,6 @@ func (s *Server) activeRoutingGroupIDFromStore(source *store.Store, settings mod
 		return groups[0].ID
 	}
 	return 0
-}
-
-func (s *Server) effectiveSysProxyBypassExtrasFromStore(source *store.Store, settings model.AppSettings) []string {
-	if source == nil || !strings.EqualFold(strings.TrimSpace(settings.OutboundMode), "RULE") {
-		return []string{}
-	}
-	activeGroupID := s.activeRoutingGroupIDFromStore(source, settings)
-	effectiveRules, _ := source.EffectiveRoutingForGroup(activeGroupID, settings.PolicyGroupsEnabled, settings.ActiveRoutingProfileID)
-	extras := sysproxy.ExtractManualDirectBypassDomains(effectiveRules)
-	if extras == nil {
-		return []string{}
-	}
-	return extras
-}
-
-func (s *Server) effectiveSysProxyBypassExtras(settings model.AppSettings) []string {
-	return s.effectiveSysProxyBypassExtrasFromStore(s.store, settings)
-}
-
-func (s *Server) effectiveSysProxyBypassDomainsFromStore(source *store.Store, settings model.AppSettings) []string {
-	return sysproxy.MergeBypassDomains(s.effectiveSysProxyBypassExtrasFromStore(source, settings))
-}
-
-func (s *Server) effectiveSysProxyBypassDomains(settings model.AppSettings) []string {
-	return s.effectiveSysProxyBypassDomainsFromStore(s.store, settings)
 }
 
 type coreStartRequest struct {
@@ -2287,7 +2263,7 @@ func (s *Server) startCoreLocked() error {
 // system proxy endpoint and bypass list as the target reload settings. Skipping disable+enable
 // across hot reloads prevents Windows from repeatedly broadcasting proxy-change notifications and
 // disrupting active browser sockets.
-func (s *Server) canPreserveSysProxyOnReloadLocked(srcStore *store.Store, settings model.AppSettings) bool {
+func (s *Server) canPreserveSysProxyOnReloadLocked(settings model.AppSettings) bool {
 	if s.state != model.StateRunning || !s.activeSysProxy || !settings.SystemProxyEnabled || settings.MixedPort <= 0 {
 		return false
 	}
@@ -2295,10 +2271,7 @@ func (s *Server) canPreserveSysProxyOnReloadLocked(srcStore *store.Store, settin
 	if s.activeSysProxyTarget != target {
 		return false
 	}
-	if srcStore == nil {
-		srcStore = s.store
-	}
-	return slices.Equal(s.activeSysProxyBypass, s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings))
+	return slices.Equal(s.activeSysProxyBypass, sysproxy.DefaultBypassDomains)
 }
 
 func (s *Server) clearPreservedSysProxyOnStartFailureLocked(preserved bool) {
@@ -2600,7 +2573,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	s.activeSysProxy = settings.SystemProxyEnabled
 	if settings.SystemProxyEnabled && settings.MixedPort > 0 {
 		s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
-		effectiveBypass = s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings)
+		effectiveBypass = sysproxy.DefaultBypassDomains
 		s.activeSysProxyBypass = slices.Clone(effectiveBypass)
 	} else {
 		s.activeSysProxyTarget = ""
@@ -2761,7 +2734,7 @@ func (s *Server) reloadCoreIfRunningLocked() error {
 	settings := s.store.Settings()
 	return s.startCoreWithOptionsLocked(nil, startCoreOptions{
 		allowControllerFallback: true,
-		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, settings),
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(settings),
 	})
 }
 
@@ -2911,7 +2884,7 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 		}
 		stagedUseWinBridge := winbridge.Supported() && stagedSettings.WinBridgeEnabled && !stagedSettings.TunEnabled && !stagedDirect
 		stagedSysProxySame := stagedSettings.SystemProxyEnabled == s.activeSysProxy &&
-			(!stagedSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(staged, stagedSettings))
+			(!stagedSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(stagedSettings))
 		if opts.restoreFiles == nil && s.activeConfigJSON != "" &&
 			built.ConfigJSON == s.activeConfigJSON &&
 			reflect.DeepEqual(runtimeProfiles(staged, built, stagedActiveID, stagedSettings.ExternalController.Enabled), s.activeProfiles) &&
@@ -2941,7 +2914,7 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 		s.resetRecoveryCycleLocked()
 		if startErr := s.startCoreWithOptionsLocked(built, startCoreOptions{
 			allowControllerFallback: true,
-			preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(staged, stagedSettings),
+			preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(stagedSettings),
 			sourceStore:             staged,
 			builtPathsSeq:           builtPathsSeq,
 			hasBuiltPathsSeq:        true,
@@ -2996,7 +2969,7 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 				freshSettings := freshStaged.Settings()
 				if startErr := s.startCoreWithOptionsLocked(freshBuilt, startCoreOptions{
 					allowControllerFallback: true,
-					preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(freshStaged, freshSettings),
+					preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(freshSettings),
 					sourceStore:             freshStaged,
 					builtPathsSeq:           freshPathsSeq,
 					hasBuiltPathsSeq:        true,
@@ -3074,7 +3047,7 @@ func (s *Server) validateAndReloadWithRollback(reason string, rollback func() er
 	s.resetRecoveryCycleLocked()
 	if startErr := s.startCoreWithOptionsLocked(built, startCoreOptions{
 		allowControllerFallback: true,
-		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, settings),
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(settings),
 	}); startErr != nil {
 		var rbErr error
 		if rollback != nil {
@@ -3596,7 +3569,7 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	s.resetRecoveryCycleLocked()
 	startErr := s.startCoreWithOptionsLocked(nil, startCoreOptions{
 		allowControllerFallback: false,
-		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, next),
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(next),
 		keepClashDegraded:       keepClashDegraded,
 		keepNativeDegraded:      keepNativeDegraded,
 		preservedWarning:        preservedWarning,
@@ -3722,7 +3695,7 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 	}
 	if err := s.startCoreWithOptionsLocked(built, startCoreOptions{
 		allowControllerFallback: true,
-		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(s.store, settings),
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(settings),
 	}); err != nil {
 		return false, err
 	}
@@ -3763,7 +3736,7 @@ func (s *Server) applyPolicyTemplate(language string) error {
 	s.resetRecoveryCycleLocked()
 	err = s.startCoreWithOptionsLocked(built, startCoreOptions{
 		allowControllerFallback: true,
-		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(view, candidate),
+		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(candidate),
 		sourceStore:             view,
 		builtPathsSeq:           builtPathsSeq,
 		hasBuiltPathsSeq:        true,
@@ -3942,7 +3915,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		var applyErr error
 		if running && s.manageSysProxyInCore() && settings.MixedPort > 0 {
-			bypass := s.effectiveSysProxyBypassDomains(settings)
+			bypass := sysproxy.DefaultBypassDomains
 			if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, bypass, s.userSID); err != nil {
 				s.lastError = err.Error()
 				applyErr = err
@@ -4303,7 +4276,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			running := s.engine.IsRunning()
 			if running && s.manageSysProxyInCore() {
 				if updated.SystemProxyEnabled {
-					err = s.sysProxyOps().enable("127.0.0.1", updated.MixedPort, s.effectiveSysProxyBypassDomains(updated), s.userSID)
+					err = s.sysProxyOps().enable("127.0.0.1", updated.MixedPort, sysproxy.DefaultBypassDomains, s.userSID)
 				} else {
 					err = s.sysProxyOps().disable(s.userSID)
 				}
@@ -4319,7 +4292,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				s.activeSysProxy = updated.SystemProxyEnabled
 				if updated.SystemProxyEnabled && updated.MixedPort > 0 {
 					s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", updated.MixedPort)
-					s.activeSysProxyBypass = slices.Clone(s.effectiveSysProxyBypassDomains(updated))
+					s.activeSysProxyBypass = slices.Clone(sysproxy.DefaultBypassDomains)
 				} else {
 					s.activeSysProxyTarget = ""
 					s.activeSysProxyBypass = nil
@@ -4896,16 +4869,8 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		} else if gid <= 0 {
 			gid = s.store.Settings().SelectedGroupId
 		}
-		toAdd := make([]model.ProxyProfile, 0, len(parsed))
-		for _, item := range parsed {
-			toAdd = append(toAdd, model.ProxyProfile{
-				GroupID:  gid,
-				Name:     item.Name,
-				Protocol: item.Config.Protocol,
-				Config:   item.Config,
-			})
-		}
-		added, err := s.store.AddProfiles(gid, toAdd)
+		toAdd, detours := importedNodes(parsed)
+		added, err := s.store.AddProfilesWithDetours(gid, toAdd, detours)
 		if err != nil {
 			return nil, err
 		}
@@ -5017,12 +4982,53 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		return snap, nil
 
 	case "rule/save":
-		var p model.RoutingRule
-		if err := json.Unmarshal(rawParams, &p); err != nil {
+		var request struct {
+			ID           int64  `json:"id"`
+			QuickGroupID *int64 `json:"quickGroupId"`
+		}
+		if err := json.Unmarshal(rawParams, &request); err != nil {
 			return nil, err
 		}
 		if err := s.applyStagedRuntimeMutation("routing rule save", func(staged *store.Store) (bool, error) {
-			_, err := staged.SaveRule(p)
+			var rule model.RoutingRule
+			if request.ID > 0 {
+				// Older clients may omit matchers they cannot edit.
+				for _, old := range staged.Rules() {
+					if old.ID == request.ID {
+						rule = old
+						break
+					}
+				}
+			}
+			if err := json.Unmarshal(rawParams, &rule); err != nil {
+				return false, err
+			}
+			rule = config.NormalizeRule(rule)
+			if rule.Enabled {
+				if err := config.ValidateRule(rule); err != nil {
+					return false, err
+				}
+			}
+			if request.QuickGroupID != nil {
+				settings := staged.Settings()
+				groupID := s.activeRoutingGroupIDFromStore(staged, settings)
+				if rule.ID != 0 || *request.QuickGroupID != groupID || !strings.EqualFold(settings.OutboundMode, "RULE") {
+					return false, errors.New("quick routing requires the current group in rule mode")
+				}
+				group, _ := staged.GetGroup(groupID)
+				_, scope := store.ResolveRouting(group, staged.Rules(), staged.RoutingProfiles(), settings.PolicyGroupsEnabled, settings.ActiveRoutingProfileID)
+				rule.ProfileID, rule.OriginGroupId, rule.OrderIndex = scope.ID, scope.OriginGroupId, 0
+				if scope.OriginGroupId > 0 {
+					rule.ProfileID = "__user__"
+				}
+				if tag, ok := strings.CutPrefix(rule.Outbound, "pg:"); ok {
+					groups, owned := staged.EffectivePolicyGroupsForSub(groupID)
+					if !settings.PolicyGroupsEnabled || (scope.OriginGroupId > 0 && !owned) || !slices.ContainsFunc(groups, func(g model.PolicyGroup) bool { return g.Tag == tag }) {
+						return false, errors.New("policy group is not active")
+					}
+				}
+			}
+			_, err := staged.SaveRule(rule)
 			return true, err
 		}); err != nil {
 			return nil, err
@@ -5038,11 +5044,24 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			return nil, err
 		}
 		if err := s.applyStagedRuntimeMutation("routing rule reorder", func(staged *store.Store) (bool, error) {
-			if _, err := staged.SaveRule(p.RuleA); err != nil {
-				return false, err
+			// Reordering must not replace rule contents with an old UI snapshot.
+			changed := 0
+			for _, rule := range staged.Rules() {
+				switch rule.ID {
+				case p.RuleA.ID:
+					rule.OrderIndex = p.RuleA.OrderIndex
+				case p.RuleB.ID:
+					rule.OrderIndex = p.RuleB.OrderIndex
+				default:
+					continue
+				}
+				if _, err := staged.SaveRule(rule); err != nil {
+					return false, err
+				}
+				changed++
 			}
-			if _, err := staged.SaveRule(p.RuleB); err != nil {
-				return false, err
+			if changed != 2 {
+				return false, errors.New("rule not found")
 			}
 			return true, nil
 		}); err != nil {
@@ -6530,16 +6549,8 @@ func (s *Server) importSubscriptionURLWithOptions(
 		return nil, fmt.Errorf("no valid proxy nodes found in subscription")
 	}
 
-	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
-	for _, p := range res.Proxies {
-		profiles = append(profiles, model.ProxyProfile{
-			GroupID:  grp.ID,
-			Name:     p.Name,
-			Protocol: p.Config.Protocol,
-			Config:   p.Config,
-		})
-	}
-	added, err := s.store.ReplaceGroupProfiles(grp.ID, profiles)
+	profiles, detours := importedNodes(res.Proxies)
+	added, err := s.store.AddProfilesWithDetours(grp.ID, profiles, detours)
 	if err != nil {
 		_ = s.store.DeleteGroup(grp.ID)
 		return nil, err
@@ -6655,23 +6666,15 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 		return nil, fmt.Errorf("no valid proxy nodes found in subscription")
 	}
 
-	profiles := make([]model.ProxyProfile, 0, len(res.Proxies))
-	for _, p := range res.Proxies {
-		profiles = append(profiles, model.ProxyProfile{
-			GroupID:  latest.ID,
-			Name:     p.Name,
-			Protocol: p.Config.Protocol,
-			Config:   p.Config,
-		})
-	}
+	profiles, detours := importedNodes(res.Proxies)
 	existingProfiles := s.groupProfiles(latest.ID)
 	count := len(existingProfiles)
-	if !profilesContentEqual(existingProfiles, profiles) {
+	if !importedNodesEqual(existingProfiles, profiles, detours) {
 		candidate, commit := s.store.PrepareSubscription()
 		if _, err := verifyGroupUnchanged(); err != nil {
 			return nil, err
 		}
-		added, remap, err := candidate.ReplaceGroupProfilesWithRemap(latest.ID, profiles)
+		added, remap, err := candidate.ReplaceGroupProfilesWithDetours(latest.ID, profiles, detours)
 		if err != nil {
 			return nil, err
 		}
@@ -6827,7 +6830,16 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 	targets := make([]model.ProxyProfile, 0, len(profileIDs))
 	byTag := make(map[string]*model.ProxyProfile)
 	var tags []string
+	var shells map[int64]bool
+	var profiles []model.ProxyProfile
+	if len(profileIDs) > 1 {
+		profiles = s.store.Profiles()
+		shells = store.ShadowTLSTransports(profiles)
+	}
 	for _, id := range profileIDs {
+		if shells[id] {
+			continue
+		}
 		if prof, ok := s.store.GetProfile(id); ok && prof.Config.Protocol != model.ProtocolCustom {
 			targets = append(targets, prof)
 			tag := fmt.Sprintf("node-%d", prof.ID)
@@ -6873,7 +6885,10 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		}
 	}
 
-	profiles, groups := s.store.Profiles(), s.store.AllEffectivePolicyGroups()
+	if profiles == nil {
+		profiles = s.store.Profiles()
+	}
+	groups := s.store.AllEffectivePolicyGroups()
 	cfgJson, compileErrors, err := config.BuildBatchUrlTestConfigWithTopologyDetailed(targets, profiles, groups, settings)
 
 	results := make(map[int64]int)
@@ -7465,4 +7480,29 @@ func (s *Server) parseScopedGroupParam(rawParams json.RawMessage) (int64, error)
 		}
 	}
 	return 0, fmt.Errorf("group %d not found", targetID)
+}
+
+func importedNodes(parsed []parser.ParsedProxy) ([]model.ProxyProfile, map[int]int) {
+	nodes := make([]model.ProxyProfile, len(parsed))
+	detours := make(map[int]int)
+	for i, item := range parsed {
+		nodes[i] = model.ProxyProfile{Name: item.Name, Protocol: item.Config.Protocol, Config: item.Config}
+		if item.DialerProxyIndex != nil {
+			detours[i] = *item.DialerProxyIndex
+		}
+	}
+	return nodes, detours
+}
+
+func importedNodesEqual(existing, incoming []model.ProxyProfile, detours map[int]int) bool {
+	if len(existing) != len(incoming) {
+		return false
+	}
+	if len(detours) > 0 {
+		incoming = slices.Clone(incoming)
+		for i, target := range detours {
+			incoming[i].Config.DetourRef = fmt.Sprintf("node:%d", existing[target].ID)
+		}
+	}
+	return profilesContentEqual(existing, incoming)
 }

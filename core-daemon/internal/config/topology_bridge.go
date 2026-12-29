@@ -283,6 +283,10 @@ func BuildRuntimeConfigWithScopedTopology(
 			if strings.EqualFold(strings.TrimSpace(r.Outbound), TailscaleEndpointTag) && !settings.Tailscale.Enabled {
 				continue
 			}
+			r = NormalizeRule(r)
+			if !validRuleFilters(r) {
+				return nil, fmt.Errorf("invalid port or network in rule %q", r.Name)
+			}
 			enabledRules = append(enabledRules, r)
 			ruleOutbounds = append(ruleOutbounds, r.Outbound)
 		}
@@ -615,6 +619,7 @@ func BuildRuntimeConfigWithScopedTopology(
 		needDirectResolve := settings.EnableDnsRouting &&
 			!strings.EqualFold(strings.TrimSpace(settings.DirectDns), "local") &&
 			!(settings.ResolveDestination && !settings.EnableFakeDns)
+		localSuffixes := mixedLocalSuffixes(settings)
 		if strings.EqualFold(settings.OutboundMode, "RULE") {
 			for _, r := range enabledRules {
 				mapped := r
@@ -625,14 +630,20 @@ func BuildRuntimeConfigWithScopedTopology(
 				} else if strings.EqualFold(strings.TrimSpace(r.Outbound), "proxy") {
 					mapped.Outbound = compiled.PrimaryTag
 				}
-				routeRules = append(routeRules, buildRouteRulesWithDirectResolve(mapped, activeRuleSetTags, directStrat, needDirectResolve)...)
+				routeRules = append(routeRules, buildRouteRulesWithDirectResolve(mapped, activeRuleSetTags, directStrat, needDirectResolve, localSuffixes)...)
+			}
+			if strings.EqualFold(settings.ResolvedDefaultOutbound, "direct") && len(localSuffixes) > 0 {
+				routeRules = append(routeRules, localResolve(localSuffixes))
 			}
 		} else if isDirectOnly && needDirectResolve && settings.BypassLanInCore {
+			// The DNS router already sends local suffixes to dns-local.
 			resolveRule := map[string]any{"action": "resolve"}
 			if directStrat != "" {
 				resolveRule["strategy"] = directStrat
 			}
 			routeRules = append(routeRules, resolveRule)
+		} else if isDirectOnly && len(localSuffixes) > 0 {
+			routeRules = append(routeRules, localResolve(localSuffixes))
 		}
 	}
 

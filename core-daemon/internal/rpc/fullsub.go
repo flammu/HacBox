@@ -113,45 +113,12 @@ func fullConfigArtifactsEqual(
 			return false
 		}
 	}
-	type ruleCmp struct {
-		Name               string `json:"name"`
-		Enabled            bool   `json:"enabled"`
-		Domains            string `json:"domains"`
-		DomainSuffixes     string `json:"domainSuffixes"`
-		DomainKeywords     string `json:"domainKeywords"`
-		DomainRegexes      string `json:"domainRegexes"`
-		IpCidrs            string `json:"ipCidrs"`
-		Ports              string `json:"ports"`
-		ProcessNames       string `json:"processNames"`
-		ProcessPaths       string `json:"processPaths"`
-		ProcessPathRegexes string `json:"processPathRegexes"`
-		Packages           string `json:"packages"`
-		Network            string `json:"network"`
-		RuleSets           string `json:"ruleSets"`
-		Outbound           string `json:"outbound"`
-	}
-	for i := range existingRules {
-		a, errA := json.Marshal(ruleCmp{
-			Name: existingRules[i].Name, Enabled: existingRules[i].Enabled,
-			Domains: existingRules[i].Domains, DomainSuffixes: existingRules[i].DomainSuffixes,
-			DomainKeywords: existingRules[i].DomainKeywords, DomainRegexes: existingRules[i].DomainRegexes,
-			IpCidrs: existingRules[i].IpCidrs, Ports: existingRules[i].Ports,
-			ProcessNames: existingRules[i].ProcessNames, ProcessPaths: existingRules[i].ProcessPaths,
-			ProcessPathRegexes: existingRules[i].ProcessPathRegexes, Packages: existingRules[i].Packages,
-			Network: existingRules[i].Network, RuleSets: existingRules[i].RuleSets,
-			Outbound: existingRules[i].Outbound,
-		})
-		b, errB := json.Marshal(ruleCmp{
-			Name: incomingRules[i].Name, Enabled: incomingRules[i].Enabled,
-			Domains: incomingRules[i].Domains, DomainSuffixes: incomingRules[i].DomainSuffixes,
-			DomainKeywords: incomingRules[i].DomainKeywords, DomainRegexes: incomingRules[i].DomainRegexes,
-			IpCidrs: incomingRules[i].IpCidrs, Ports: incomingRules[i].Ports,
-			ProcessNames: incomingRules[i].ProcessNames, ProcessPaths: incomingRules[i].ProcessPaths,
-			ProcessPathRegexes: incomingRules[i].ProcessPathRegexes, Packages: incomingRules[i].Packages,
-			Network: incomingRules[i].Network, RuleSets: incomingRules[i].RuleSets,
-			Outbound: incomingRules[i].Outbound,
-		})
-		if errA != nil || errB != nil || string(a) != string(b) {
+	// Compare every match condition, including new ones. IDs and scope are local.
+	for i, a := range existingRules {
+		b := incomingRules[i]
+		a.ID, a.OrderIndex, a.OriginGroupId, a.ProfileID, a.UserManaged = 0, 0, 0, "", false
+		b.ID, b.OrderIndex, b.OriginGroupId, b.ProfileID, b.UserManaged = 0, 0, 0, "", false
+		if a != b {
 			return false
 		}
 	}
@@ -313,7 +280,13 @@ func (s runtimeBuilder) applyFullBundle(
 			return 0, 0, 0, bundle.Warnings, true, err
 		}
 	}
-	added, remap, err := candidate.ReplaceGroupProfilesWithRemap(grp.ID, profiles)
+	detours := make(map[int]int)
+	for i, node := range bundle.Proxies {
+		if node.DialerProxyIndex != nil {
+			detours[i] = *node.DialerProxyIndex
+		}
+	}
+	added, remap, err := candidate.ReplaceGroupProfilesWithDetours(grp.ID, profiles, detours)
 	if err != nil {
 		return 0, 0, 0, bundle.Warnings, true, err
 	}
@@ -327,15 +300,10 @@ func (s runtimeBuilder) applyFullBundle(
 
 	// Resolve dialer-proxy / detour names to canonical node:<id> or pg:<tag> refs
 	for i, bp := range bundle.Proxies {
-		if bp.DialerProxyName == "" || i >= len(added) {
+		if bp.DialerProxyName == "" || bp.DialerProxyIndex != nil {
 			continue
 		}
-		var ref string
-		if bp.DialerProxyIndex != nil && *bp.DialerProxyIndex >= 0 && *bp.DialerProxyIndex < len(added) {
-			ref = fmt.Sprintf("node:%d", added[*bp.DialerProxyIndex].ID)
-		} else {
-			ref = subscription.NormalizeTargetRef(bp.DialerProxyName, groupTags, nameToID)
-		}
+		ref := subscription.NormalizeTargetRef(bp.DialerProxyName, groupTags, nameToID)
 		if ref != "proxy" && ref != "direct" && ref != "block" {
 			prof := added[i]
 			prof.Config.DetourRef = ref
@@ -745,9 +713,12 @@ func buildImportedRules(
 			DomainSuffixes:     r.DomainSuffixes,
 			DomainKeywords:     r.DomainKeywords,
 			DomainRegexes:      r.DomainRegexes,
+			SourceIpCidrs:      r.SourceIpCidrs,
+			Protocols:          r.Protocols,
+			Invert:             r.Invert,
 			IpCidrs:            r.IpCidrs,
 			Ports:              r.Ports,
-			ProcessNames:       r.Packages,
+			ProcessNames:       r.ProcessNames,
 			ProcessPaths:       r.ProcessPaths,
 			ProcessPathRegexes: r.ProcessPathRegexes,
 			Packages:           r.Packages,

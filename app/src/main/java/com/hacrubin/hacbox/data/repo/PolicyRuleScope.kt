@@ -5,6 +5,7 @@ import com.hacrubin.hacbox.data.db.RoutingProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.OutboundMode
+import com.hacrubin.hacbox.data.model.ParsedFullRuleDto
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.parser.MissingRuleSetsException
@@ -27,8 +28,12 @@ internal fun RoutingRuleEntity.belongsToPolicyScope(originId: Long, profileId: S
     originGroupId == originId &&
         (originId > 0L || this.profileId.ifBlank { RoutingProfileEntity.DEFAULT_ID } == profileId)
 
+internal fun List<RoutingRuleEntity>.nextRuleOrder(origin: Long, profile: String): Int =
+    (filter { it.belongsToPolicyScope(origin, profile) }.minOfOrNull { it.orderIndex } ?: 1) - 1
+
 internal fun String.isTopologyTarget(): Boolean =
-    trim().startsWith("pg:", ignoreCase = true) || trim().startsWith("node:", ignoreCase = true)
+    trim().startsWith("pg:", ignoreCase = true) || trim().startsWith("node:", ignoreCase = true) ||
+        trim().startsWith("chain:", ignoreCase = true)
 
 // Preview and runtime must compile the final target even in a MATCH-only document.
 internal fun routingTargets(
@@ -37,7 +42,7 @@ internal fun routingTargets(
     mode: OutboundMode,
     overrideJson: String = "",
 ): List<String> = buildList {
-    rules.forEach { add(it.outbound) }
+    rules.forEach { add(com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.canonicalTarget(it.outbound)) }
     if (mode == OutboundMode.RULE && finalOutbound.isTopologyTarget()) add(finalOutbound)
     if (mode == OutboundMode.RULE && overrideJson.isNotBlank()) {
         val root = overrideObject(overrideJson)
@@ -167,6 +172,31 @@ internal fun injectedNodeIds(raw: String, tag: String, type: String): Set<Long> 
         }
     }
 }
+
+internal fun ParsedFullRuleDto.toImportedRule(groupId: Long, idx: Int, target: String): RoutingRuleEntity =
+    RoutingRuleEntity(
+        name = this.name.ifBlank { "Rule ${idx + 1}" },
+        enabled = this.enabled,
+        orderIndex = idx,
+        domains = this.domains,
+        domainSuffixes = this.domainSuffixes,
+        domainKeywords = this.domainKeywords,
+        domainRegexes = this.domainRegexes,
+        sourceIpCidrs = this.sourceIpCidrs,
+        protocols = this.protocols,
+        invert = this.invert,
+        processNames = this.processNames.takeUnless { it == this.packages }.orEmpty(),
+        processPaths = this.processPaths,
+        processPathRegexes = this.processPathRegexes,
+        ipCidrs = this.ipCidrs,
+        ports = this.ports,
+        packages = this.packages,
+        network = this.network,
+        outbound = target,
+        ruleSets = this.ruleSets,
+        originGroupId = groupId,
+        profileId = RoutingProfileEntity.DEFAULT_ID,
+    )
 
 // Match subscription rules by semantic content and occurrence, not database ID.
 // Reinsert local rules at their previous anchors, never blindly promote to the top.

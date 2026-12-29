@@ -42,21 +42,17 @@ func (s *Server) restoreBackgroundProxy(gen, epoch uint64, clear bool) {
 	}
 }
 
-func (s *Server) beginBackgroundProxyLocked(clear bool) (context.Context, context.CancelFunc, string, []string) {
+func (s *Server) beginBackgroundProxyLocked() (context.Context, context.CancelFunc, string) {
 	settings := s.store.Settings()
 	if !s.activeSysProxy || !settings.SystemProxyEnabled || !settings.AutoLightweight || settings.LightweightMode != "CORE" {
-		return nil, nil, "", nil
+		return nil, nil, ""
 	}
 	target := fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
-	var extra []string
-	if !clear {
-		extra = s.effectiveSysProxyBypassExtras(settings)
-	}
 	s.clientsMu.Lock()
 	defer s.clientsMu.Unlock()
 	for client := range s.clients {
 		if client.authed {
-			return nil, nil, "", nil
+			return nil, nil, ""
 		}
 	}
 	if s.proxyCancel != nil {
@@ -64,7 +60,7 @@ func (s *Server) beginBackgroundProxyLocked(clear bool) (context.Context, contex
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	s.proxyCancel = cancel
-	return ctx, cancel, target, extra
+	return ctx, cancel, target
 }
 
 type proxySyncFunc func(context.Context, string, []string, bool) error
@@ -86,7 +82,7 @@ func (s *Server) syncBackgroundProxy(gen, epoch uint64, clear bool, syncProxy pr
 		s.opMu.Unlock()
 		return nil
 	}
-	ctx, cancel, target, extra := s.beginBackgroundProxyLocked(clear)
+	ctx, cancel, target := s.beginBackgroundProxyLocked()
 	s.opMu.Unlock()
 	if ctx == nil {
 		return nil
@@ -100,7 +96,7 @@ func (s *Server) syncBackgroundProxy(gen, epoch uint64, clear bool, syncProxy pr
 		case <-ctx.Done():
 		}
 	}()
-	err := syncProxy(ctx, target, extra, clear)
+	err := syncProxy(ctx, target, nil, clear)
 	if clear && err == nil {
 		s.opMu.Lock()
 		if ctx.Err() == nil && s.runtimeGen == gen && s.powerEpoch == epoch && s.state == model.StateStopped {

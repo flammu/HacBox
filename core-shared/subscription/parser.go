@@ -79,10 +79,14 @@ type ParsedRule struct {
 	Domains            string `json:"domains,omitempty"`
 	DomainSuffixes     string `json:"domainSuffixes,omitempty"`
 	DomainKeywords     string `json:"domainKeywords,omitempty"`
+	SourceIpCidrs      string `json:"sourceIpCidrs,omitempty"`
+	Protocols          string `json:"protocols,omitempty"`
+	Invert             bool   `json:"invert,omitempty"`
 	DomainRegexes      string `json:"domainRegexes,omitempty"`
 	IpCidrs            string `json:"ipCidrs,omitempty"`
 	Ports              string `json:"ports,omitempty"`
 	Packages           string `json:"packages,omitempty"`
+	ProcessNames       string `json:"processNames,omitempty"`
 	ProcessPaths       string `json:"processPaths,omitempty"`
 	ProcessPathRegexes string `json:"processPathRegexes,omitempty"`
 	Network            string `json:"network,omitempty"`
@@ -100,19 +104,20 @@ type ParsedRuleAtom struct {
 
 // ParsedBundle is the full structured subscription representation shared between Android (libcore) and Desktop (core-daemon).
 type ParsedBundle struct {
-	Format                string              `json:"format"` // "clash_yaml" | "singbox_json"
-	Proxies               []ParsedProxy       `json:"proxies"`
-	ProxyProviders        []ProxyProviderSpec `json:"proxyProviders,omitempty"`
-	PolicyGroups          []ParsedPolicyGroup `json:"policyGroups,omitempty"`
-	RuleProviders         []RuleProviderSpec  `json:"ruleProviders,omitempty"`
-	Rules                 []ParsedRule        `json:"rules,omitempty"`
-	Hosts                 map[string][]string `json:"hosts,omitempty"`
-	FinalOutbound         string              `json:"finalOutbound,omitempty"`
-	Warnings              []string            `json:"warnings,omitempty"`
-	ProviderFetchFailures []string            `json:"providerFetchFailures,omitempty"`
-	ValidatedByCore       bool                `json:"validatedByCore,omitempty"`
-	DependencyError       string              `json:"dependencyError,omitempty"`
-	dnsCfg                ClashDNSConfig
+	Format                    string              `json:"format"` // "clash_yaml" | "singbox_json"
+	Proxies                   []ParsedProxy       `json:"proxies"`
+	ProxyProviders            []ProxyProviderSpec `json:"proxyProviders,omitempty"`
+	PolicyGroups              []ParsedPolicyGroup `json:"policyGroups,omitempty"`
+	RuleProviders             []RuleProviderSpec  `json:"ruleProviders,omitempty"`
+	Rules                     []ParsedRule        `json:"rules,omitempty"`
+	Hosts                     map[string][]string `json:"hosts,omitempty"`
+	FinalOutbound             string              `json:"finalOutbound,omitempty"`
+	Warnings                  []string            `json:"warnings,omitempty"`
+	ProviderFetchFailures     []string            `json:"providerFetchFailures,omitempty"`
+	ValidatedByCore           bool                `json:"validatedByCore,omitempty"`
+	DependencyError           string              `json:"dependencyError,omitempty"`
+	dnsCfg                    ClashDNSConfig
+	unsupportedRestrictedRule int // one-based native rule number, checked only for FULL_CONFIG
 }
 
 // HasFullConfig reports whether the parsed subscription actually carries policy groups, rules, hosts, or providers.
@@ -120,7 +125,9 @@ func (b *ParsedBundle) HasFullConfig() bool {
 	if b == nil {
 		return false
 	}
-	return len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0 || b.FinalOutbound != ""
+	// A document containing only an unsupported restrictive rule still
+	// needs full validation. Do not silently downgrade it to nodes-only.
+	return b.unsupportedRestrictedRule != 0 || len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0 || b.FinalOutbound != ""
 }
 
 // ErrNotFullConfig lets callers try a node list without hiding validation failures.
@@ -506,7 +513,7 @@ func resolveBundleDetours(bundle *ParsedBundle, invalid map[int]bool) error {
 		p.DialerProxyIndex = nil
 		if p.unresolved {
 			if invalid == nil {
-				return fmt.Errorf("unresolved cached detour for %q", p.Name)
+				return fmt.Errorf("unresolved detour for %q", p.Name)
 			}
 			invalid[i] = true
 			continue
@@ -1607,6 +1614,7 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 		for _, item := range rl {
 			line := strVal(item)
 			if rule, ok := parseCombinedRule(line); ok {
+				rule.ProcessNames = rule.Packages
 				flush()
 				bundle.Rules = append(bundle.Rules, rule)
 				continue
@@ -1779,12 +1787,13 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 			Domains:            strings.Join(uniqueStrings(a.domains), ","),
 			DomainSuffixes:     strings.Join(uniqueStrings(a.domainSuffixes), ","),
 			DomainKeywords:     strings.Join(uniqueStrings(a.domainKeywords), ","),
-			DomainRegexes:      strings.Join(uniqueStrings(a.domainRegexes), ","),
+			DomainRegexes:      nativeExpressions(uniqueStrings(a.domainRegexes)),
 			IpCidrs:            strings.Join(uniqueStrings(a.ipCidrs), ","),
 			Ports:              strings.Join(uniqueStrings(a.ports), ","),
 			Packages:           strings.Join(uniqueStrings(a.packages), ","),
+			ProcessNames:       strings.Join(uniqueStrings(a.packages), ","),
 			ProcessPaths:       strings.Join(uniqueStrings(a.processPaths), ","),
-			ProcessPathRegexes: strings.Join(uniqueStrings(a.processPathRegexes), ","),
+			ProcessPathRegexes: nativeExpressions(uniqueStrings(a.processPathRegexes)),
 			Network:            a.network,
 			RuleSets:           strings.Join(uniqueStrings(a.ruleSets), ","),
 			Outbound:           a.outbound,
@@ -1802,6 +1811,61 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		warnings = append(warnings, fmt.Sprintf("skipped %d unmapped Mihomo rule types/sets without local .srs (%s)", len(unsupported), strings.Join(names, ", ")))
 	}
 	return out, warnings
+}
+
+// Regex lists use newlines. Group imported expressions containing legacy
+// delimiters so older comma/semicolon lists remain unambiguous at runtime.
+func nativeExpressions(value any) string {
+	expressions := anyToStringSlice(value)
+	for i, expr := range expressions {
+		if strings.ContainsAny(expr, ",;") {
+			expressions[i] = "(?:" + expr + ")"
+		}
+	}
+	return strings.Join(expressions, "\n")
+}
+
+func onlyRouteCondition(rule map[string]any, condition string) bool {
+	for key := range rule {
+		switch key {
+		case "type", "action", "outbound", condition:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Only reachable targets after an omitted rule matter. Follow selector members
+// too, since their active selection can change without another import.
+func mayRouteDirect(bundle *ParsedBundle, next int) bool {
+	groups := make(map[string][]string)
+	for _, group := range bundle.PolicyGroups {
+		groups[group.Tag] = group.Members
+	}
+	final := bundle.FinalOutbound
+	if final == "" {
+		// Compilation prefers a named FINAL/MATCH selector over the first group.
+		policies := make([]topology.PolicyGroupInput, len(bundle.PolicyGroups))
+		for i, group := range bundle.PolicyGroups {
+			policies[i].Tag = group.Tag
+		}
+		final = topology.DefaultFinalTag(policies)
+	}
+	pending := []string{final}
+	for _, rule := range bundle.Rules[next:] {
+		pending = append(pending, rule.Outbound)
+	}
+	for len(pending) > 0 {
+		tag := pending[0]
+		pending = pending[1:]
+		if isBuiltinDetourTarget(tag) {
+			return true
+		}
+		pending = append(pending, groups[tag]...)
+		delete(groups, tag)
+	}
+	return false
 }
 
 func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
@@ -1868,6 +1932,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 	}
 
 	aliases := make(map[string]string)
+	dnsOutbounds := make(map[string]bool)
 	for _, item := range outbounds {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -1882,6 +1947,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 			}
 			continue
 		case "dns":
+			dnsOutbounds[tag] = true
 			continue
 		case "selector", "urltest", "fallback":
 			if tag == "" {
@@ -1911,6 +1977,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 	}
 
+	var omittedRule, nextRoute int
 	if route, ok := root["route"].(map[string]any); ok {
 		bundle.FinalOutbound = strings.TrimSpace(strVal(route["final"]))
 		if rules, ok := route["rules"].([]any); ok {
@@ -1930,6 +1997,34 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 				if ob == "" {
 					continue
 				}
+				// HacBox intercepts DNS itself. A legacy DNS outbound is never a proxy target.
+				if action == "" || action == "route" {
+					mode := strings.ToLower(strVal(rm["clash_mode"]))
+					modeSwitch := (mode == "global" || mode == "direct") && onlyRouteCondition(rm, "clash_mode")
+					if modeSwitch || dnsOutbounds[ob] {
+						continue
+					}
+				}
+				// Keep native list semantics. Never silently discard a qualifier
+				// and turn a scoped exception into a general route.
+				unsupported := rm["package_name"] != nil && (rm["process_name"] != nil || rm["process_path"] != nil || rm["process_path_regex"] != nil)
+				for key := range rm {
+					switch key {
+					case "type", "action", "outbound", "method", "no_drop", "domain", "domain_suffix", "domain_keyword", "domain_regex", "source_ip_cidr", "ip_cidr", "invert", "port", "port_range", "package_name", "process_name", "process_path", "process_path_regex", "network", "protocol", "rule_set":
+					default:
+						unsupported = true
+					}
+				}
+				if unsupported || (action != "" && action != "route" && action != "reject") {
+					// Omitting a direct exception narrows it. Omitting a reject or
+					// proxy rule can instead expose the flow to a later direct route.
+					if omittedRule == 0 && !isBuiltinDetourTarget(cmp.Or(aliases[ob], ob)) {
+						omittedRule, nextRoute = i+1, len(bundle.Rules)
+					}
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped unsupported route rule #%d", i+1))
+					continue
+				}
+				invert, _ := rm["invert"].(bool)
 				portVals := append(anyToStringSlice(rm["port"]), anyToStringSlice(rm["port_range"])...)
 				pr := ParsedRule{
 					Name:               fmt.Sprintf("%s #%d", ob, i+1),
@@ -1937,18 +2032,22 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 					Domains:            strings.Join(anyToStringSlice(rm["domain"]), ","),
 					DomainSuffixes:     strings.Join(anyToStringSlice(rm["domain_suffix"]), ","),
 					DomainKeywords:     strings.Join(anyToStringSlice(rm["domain_keyword"]), ","),
-					DomainRegexes:      strings.Join(anyToStringSlice(rm["domain_regex"]), ","),
+					DomainRegexes:      nativeExpressions(rm["domain_regex"]),
+					SourceIpCidrs:      strings.Join(anyToStringSlice(rm["source_ip_cidr"]), ","),
+					Protocols:          strings.Join(anyToStringSlice(rm["protocol"]), ","),
+					Invert:             invert,
 					IpCidrs:            strings.Join(anyToStringSlice(rm["ip_cidr"]), ","),
 					Ports:              strings.Join(portVals, ","),
-					Packages:           strings.Join(append(anyToStringSlice(rm["package_name"]), anyToStringSlice(rm["process_name"])...), ","),
+					Packages:           strings.Join(anyToStringSlice(rm["package_name"]), ","),
+					ProcessNames:       strings.Join(anyToStringSlice(rm["process_name"]), ","),
 					ProcessPaths:       strings.Join(anyToStringSlice(rm["process_path"]), ","),
-					ProcessPathRegexes: strings.Join(anyToStringSlice(rm["process_path_regex"]), ","),
-					Network:            strings.ToLower(strVal(rm["network"])),
+					ProcessPathRegexes: nativeExpressions(rm["process_path_regex"]),
+					Network:            strings.ToLower(strings.Join(anyToStringSlice(rm["network"]), ",")),
 					RuleSets:           strings.Join(anyToStringSlice(rm["rule_set"]), ","),
 					Outbound:           ob,
 				}
 				if pr.Domains == "" && pr.DomainSuffixes == "" && pr.DomainKeywords == "" && pr.DomainRegexes == "" &&
-					pr.IpCidrs == "" && pr.Ports == "" && pr.Packages == "" && pr.ProcessPaths == "" && pr.ProcessPathRegexes == "" &&
+					pr.Protocols == "" && pr.SourceIpCidrs == "" && pr.IpCidrs == "" && pr.Ports == "" && pr.Packages == "" && pr.ProcessNames == "" && pr.ProcessPaths == "" && pr.ProcessPathRegexes == "" &&
 					pr.RuleSets == "" && pr.Network == "" {
 					continue
 				}
@@ -1966,7 +2065,12 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 		resolve(&bundle.FinalOutbound)
 		for i := range bundle.Proxies {
-			resolve(&bundle.Proxies[i].DialerProxyName)
+			node := &bundle.Proxies[i]
+			resolve(&node.DialerProxyName)
+			// A named direct outbound cannot supply an omitted destination.
+			if node.Config.Server == "" && isBuiltinDetourTarget(node.DialerProxyName) {
+				node.unresolved = true
+			}
 		}
 		for i := range bundle.Rules {
 			resolve(&bundle.Rules[i].Outbound)
@@ -1976,6 +2080,12 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 				resolve(&pg.Members[i])
 			}
 		}
+	}
+	// Without a remaining route, final or selector, ResolveRouting falls
+	// back to the user's local policy, which may be direct.
+	if omittedRule != 0 && (len(bundle.Rules) == 0 && bundle.FinalOutbound == "" && len(bundle.PolicyGroups) == 0 ||
+		mayRouteDirect(bundle, nextRoute)) {
+		bundle.unsupportedRestrictedRule = omittedRule
 	}
 	if dnsObj, ok := root["dns"].(map[string]any); ok {
 		if servers, ok := dnsObj["servers"].([]any); ok {
@@ -2586,6 +2696,23 @@ func parseSingBoxOpenVPNEndpoint(ep map[string]any) (ParsedProxy, bool) {
 	}, true
 }
 
+// A stream dialer such as ShadowTLS supplies the connection itself. Only
+// accept an omitted address pair, never a bad explicit port or a direct dial.
+// The document resolver must still validate the dependency before insertion.
+func OmittedDetourAddress(ob map[string]any) bool {
+	target := strings.TrimSpace(strVal(ob["detour"]))
+	_, host := ob["server"]
+	_, port := ob["server_port"]
+	if host || port || target == "" || isBuiltinDetourTarget(target) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(strVal(ob["type"]))) {
+	case "shadowsocks", "vmess", "vless", "trojan", "socks", "http", "anytls", "shadowtls":
+		return true
+	}
+	return false
+}
+
 func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(ob["type"])))
 	server := strings.TrimSpace(strVal(ob["server"]))
@@ -2600,7 +2727,7 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	if port <= 0 && t == "mieru" {
 		port = parseFirstPort(strVal(ob["port_range"]))
 	}
-	if server == "" || port <= 0 {
+	if (server == "" || port <= 0) && !OmittedDetourAddress(ob) {
 		if t == "ssh" && server != "" {
 			port = 22
 		} else if t == "masque" && server != "" {
@@ -2609,7 +2736,13 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 			return ParsedProxy{}, false
 		}
 	}
-	tag := firstNonEmpty(strVal(ob["tag"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
+	tag := strings.TrimSpace(strVal(ob["tag"]))
+	if tag == "" {
+		tag = strings.ToUpper(t)
+		if server != "" {
+			tag += fmt.Sprintf(" %s:%d", server, port)
+		}
+	}
 	cfg := topology.ProxyConfig{
 		Server:            server,
 		ServerPort:        port,
@@ -3565,6 +3698,9 @@ func anyToStringSlice(v any) []string {
 	switch x := v.(type) {
 	case nil:
 		return nil
+	case int, int64, float64:
+		// A sing-box listable port may also be a single JSON number.
+		return []string{strVal(x)}
 	case string:
 		if s := strings.TrimSpace(x); s != "" {
 			return []string{s}

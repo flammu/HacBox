@@ -650,8 +650,8 @@ func TestSubscriptionsOnlyPullFingerprintGuardPreventsCollidingNodeHijack(t *tes
 	if pulled.Rules[1].Outbound != "node:88" {
 		t.Fatalf("expected moved node remapped 42->88, got %s", pulled.Rules[1].Outbound)
 	}
-	if pulled.Rules[2].Outbound != "proxy" {
-		t.Fatalf("expected deleted colliding node 55 fallback to proxy, got %s", pulled.Rules[2].Outbound)
+	if pulled.Rules[2].Outbound != "block" {
+		t.Fatalf("expected deleted colliding node 55 to be blocked, got %s", pulled.Rules[2].Outbound)
 	}
 	if pulled.Rules[3].Outbound != "direct" {
 		t.Fatalf("expected direct untouched, got %s", pulled.Rules[3].Outbound)
@@ -739,8 +739,8 @@ func TestRound3CrossAccountAndRoutingOnlyNodeReconciliation(t *testing.T) {
 		{ID: 20, GroupID: 1, Name: "B-Line", Protocol: model.ProtocolVLESS, Config: model.ProxyConfig{Server: "shared.example.test", ServerPort: 443, UUID: "22222222-2222-2222-2222-222222222222"}},
 	}
 	rec := buildPreservedNodeReconciliation(oldProfs, newProfs)
-	if rec.reconcileRuleOutbound("node:10") != "proxy" {
-		t.Fatalf("expected deleted A-Line to fail closed to proxy, got %s", rec.reconcileRuleOutbound("node:10"))
+	if rec.reconcileRuleOutbound("node:10") != "block" || rec.reconcileRuleOutbound("chain:10") != "block" {
+		t.Fatalf("expected deleted A-Line to be blocked, got %s", rec.reconcileRuleOutbound("node:10"))
 	}
 	if rec.reconcileRuleOutbound("node:20") != "node:20" {
 		t.Fatalf("expected B-Line preserved, got %s", rec.reconcileRuleOutbound("node:20"))
@@ -782,8 +782,8 @@ func TestRound3CrossAccountAndRoutingOnlyNodeReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("routing-only fail-closed pull: %v", err)
 	}
-	if len(pulledFailClosed.Rules) != 1 || pulledFailClosed.Rules[0].Outbound != "proxy" {
-		t.Fatalf("expected unverified node:42 sanitized to proxy, got %+v", pulledFailClosed.Rules)
+	if len(pulledFailClosed.Rules) != 1 || pulledFailClosed.Rules[0].Outbound != "block" {
+		t.Fatalf("expected unverified node:42 sanitized to block, got %+v", pulledFailClosed.Rules)
 	}
 }
 
@@ -2314,5 +2314,28 @@ func TestClashNaiveSubscriptionDigest(t *testing.T) {
 	state.Profiles[0].Config.Sni = "other.example"
 	if digest() == want {
 		t.Fatal("custom SNI did not change the digest")
+	}
+}
+
+func TestSubscriptionSyncPreservesServerlessDetour(t *testing.T) {
+	state := SyncState{Groups: []model.ProxyGroup{{ID: 3, Name: "test"}}, Profiles: []model.ProxyProfile{
+		{ID: 10, GroupID: 3, Name: "inner", Protocol: model.ProtocolShadowsocks, Config: model.ProxyConfig{Protocol: model.ProtocolShadowsocks, Method: "aes-128-gcm", Password: "test", DetourRef: "node:11"}},
+		{ID: 11, GroupID: 3, Name: "outer", Protocol: model.ProtocolShadowTLS, Config: model.ProxyConfig{Protocol: model.ProtocolShadowTLS, Server: "outer.example", ServerPort: 443, TlsEnabled: true}},
+	}}
+	module := subscriptionsModule{}
+	env, err := module.Export(state, "windows", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateModuleStructureForPlatform(ModuleSubscriptions, env, "android"); err != nil {
+		t.Fatal(err)
+	}
+	var restored SyncState
+	if ok, err := module.Apply(&restored, env, "android"); !ok || err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	c := restored.Profiles[0].Config
+	if c.Server != "" || c.ServerPort != 0 || c.DetourRef != "node:11" || module.LocalHash(restored, "android") != env.Hash {
+		t.Fatal("unstable serverless detour")
 	}
 }

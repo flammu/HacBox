@@ -2042,7 +2042,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "conn-filter-seg-1");
         assert_eq!(rt.state.tools.conn_outbound_filter, 1);
-        click_key(&mut rt, "conn-close-0");
+        click_key(&mut rt, "conn-close-c-1");
         click_key(&mut rt, "conn-filter-seg-0");
         assert_eq!(rt.state.tools.conn_outbound_filter, 0);
         click_key(&mut rt, "conn-close-all");
@@ -2056,8 +2056,64 @@ mod tests {
                 .any(|c| matches!(c, AppCommand::CloseAllConnections))
         );
 
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::ConnectionsVisibilityChanged(true)))
+        );
+        rt.update(|st, _| {
+            st.settings.outbound_mode = "RULE".into();
+            st.groups = vec![hacbox_core_client::ProxyGroup {
+                id: 1,
+                ..Default::default()
+            }];
+            st.connections[0].domain = "Demo.Github.IO.".into();
+            st.connections[0].process_name.clear();
+        });
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "conn-route-c-1");
+        click_key(&mut rt, "modal-quick-route-save");
+        let rule = drain_commands(&rx)
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::SaveRoutingRule(rule) => Some(rule),
+                _ => None,
+            })
+            .unwrap();
+        // Feed the exact rule/save body to the Go loopback regression when run together.
+        if let Some(dir) = std::env::var_os("HACBOX_ROUTING_FIXTURES") {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join("quick.json"),
+                serde_json::to_vec(&rule).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(rule.domains, "demo.github.io");
+        assert!(rule.domain_suffixes.is_empty());
+        assert_eq!(rule.outbound, "direct");
+        assert_eq!(
+            rule.quick_group_id,
+            Some(rt.state.active_outbound_group_id())
+        );
+        assert!(
+            matches!(&rt.state.modal, app_state::ActiveModal::QuickRoute(draft) if draft.saving)
+        );
+        rt.update(|st, _| st.finish_rule_save(&rule, Some("save failed")));
+        assert!(
+            matches!(&rt.state.modal, app_state::ActiveModal::QuickRoute(draft) if !draft.saving)
+        );
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-quick-route-save");
+        rt.update(|st, _| st.finish_rule_save(&rule, None));
+        assert!(matches!(rt.state.modal, app_state::ActiveModal::None));
+
         // 3. Logs: level segmented filter + non-destructive pause toggle + clear
         rt.update(|st, _| st.navigate(NavPage::Logs));
+        assert!(rt.state.connections.is_empty());
+        assert!(
+            drain_commands(&rx)
+                .iter()
+                .any(|c| matches!(c, AppCommand::ConnectionsVisibilityChanged(false)))
+        );
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "logs-level-seg-3");
         assert_eq!(rt.state.log_level_filter, Some(2));
@@ -2316,6 +2372,8 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-rule-save");
+        assert!(matches!(&rt.state.modal, ActiveModal::RoutingRuleEditor(draft) if draft.saving));
+        rt.update(|st, _| st.finish_rule_save(&Default::default(), None));
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
         // (7) RuleSetsDialog (unified 672pt sheet)
@@ -2358,10 +2416,11 @@ mod tests {
         rt.update(|st, _| {
             st.open_quick_route(app_state::QuickRouteDraft {
                 process_name: "git.exe".into(),
-                domain_suffix: "github.com".into(),
+                domain: "github.com".into(),
                 mode_by_domain: false,
-                outbound: "PROXY".into(),
-                profile_id: "default".into(),
+                outbound: "direct".into(),
+                group_id: st.active_outbound_group_id(),
+                saving: false,
             });
         });
         rt.frame(1.0 / 60.0);

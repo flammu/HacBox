@@ -270,3 +270,51 @@ proxies:
 		t.Fatalf("expected merged XhttpExtra preserving sibling fields + headers, got %q", ex)
 	}
 }
+
+func TestSingBoxNodesOnlyNamedDirectDetourAliases(t *testing.T) {
+	doc := `{
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-direct",
+      "address": ["10.0.0.2/32"],
+      "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "peers": [{"address": "198.51.100.10", "port": 51820, "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="}],
+      "detour": "直连"
+    }
+  ],
+  "outbounds": [
+    {"type": "direct", "tag": "直连"},
+    {"type": "block", "tag": "拦截"},
+    {"type": "shadowtls", "tag": "outer", "server": "edge.example", "server_port": 443, "version": 3, "password": "pw", "tls": {"enabled": true, "server_name": "edge.example"}, "detour": "直连"},
+    {"type": "shadowsocks", "tag": "inner", "method": "aes-128-gcm", "password": "pw", "detour": "outer"},
+    {"type": "socks", "tag": "bad-block-detour", "server": "198.51.100.20", "server_port": 1080, "detour": "拦截"}
+  ]
+}`
+	nodes := ParseSubscriptionContentWithOptions(doc, true)
+	if len(nodes) != 3 {
+		t.Fatalf("expected 3 nodes (wg-direct, outer, inner), got %d: %+v", len(nodes), nodes)
+	}
+	if nodes[0].Name != "wg-direct" || nodes[0].DialerProxyName != "" || nodes[0].DialerProxyIndex != nil {
+		t.Fatalf("unexpected wg-direct node: %+v", nodes[0])
+	}
+	if nodes[1].Name != "outer" || nodes[1].DialerProxyName != "" || nodes[1].DialerProxyIndex != nil {
+		t.Fatalf("unexpected outer node: %+v", nodes[1])
+	}
+	if nodes[2].Name != "inner" || nodes[2].DialerProxyIndex == nil || *nodes[2].DialerProxyIndex != 1 {
+		t.Fatalf("expected inner detour index 1 (outer), got %+v", nodes[2])
+	}
+
+	omittedToDirect := `{
+  "outbounds": [
+    {"type": "direct", "tag": "直连"},
+    {"type": "shadowsocks", "tag": "bad-omitted", "method": "aes-128-gcm", "password": "pw", "detour": "直连"}
+  ]
+}`
+	if got := ParseSubscriptionContentWithOptions(omittedToDirect, true); len(got) != 0 {
+		t.Fatalf("omitted-address node targeting named direct outbound must be rejected, got %+v", got)
+	}
+	if !IsRejectedOnlySingBoxJSON(omittedToDirect) {
+		t.Fatal("expected IsRejectedOnlySingBoxJSON to report omitted-address direct detour as rejected")
+	}
+}

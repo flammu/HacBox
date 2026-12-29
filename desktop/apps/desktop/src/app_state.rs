@@ -811,6 +811,8 @@ impl PolicyGroupDraft {
 
 #[derive(Debug, Clone, Default)]
 pub struct RoutingRuleDraft {
+    pub origin_group_id: Option<i64>,
+    pub saving: bool,
     pub id: i64,
     pub name: String,
     pub enabled: bool,
@@ -833,6 +835,8 @@ pub struct RoutingRuleDraft {
 impl RoutingRuleDraft {
     pub fn from_rule(r: &RoutingRule) -> Self {
         Self {
+            origin_group_id: r.origin_group_id,
+            saving: false,
             id: r.id,
             name: r.name.clone(),
             enabled: r.enabled,
@@ -879,10 +883,11 @@ pub struct PerAppManualRuleDraft {
 #[derive(Debug, Clone, Default)]
 pub struct QuickRouteDraft {
     pub process_name: String,
-    pub domain_suffix: String,
+    pub domain: String,
     pub mode_by_domain: bool,
     pub outbound: String,
-    pub profile_id: String,
+    pub group_id: i64,
+    pub saving: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1195,6 +1200,7 @@ pub struct ToolUiState {
     // Connections
     pub conn_search_edit: TextEdit,
     pub conn_outbound_filter: usize,
+    pub conn_limit: usize,
 
     // Logs
     pub log_search_edit: TextEdit,
@@ -1260,6 +1266,7 @@ impl Default for ToolUiState {
             traffic_threshold_unit: 1, // MB
             conn_search_edit: TextEdit::default(),
             conn_outbound_filter: 0,
+            conn_limit: 120,
             log_search_edit: TextEdit::default(),
             log_paused: false,
             log_paused_at_seq: 0,
@@ -2154,6 +2161,11 @@ impl HacAppState {
         if self.page == next {
             return;
         }
+        if self.page == NavPage::Connections {
+            self.dispatch(AppCommand::ConnectionsVisibilityChanged(false));
+            self.connections.clear();
+            self.tools.conn_limit = 120;
+        }
         let was_logs = self.page == NavPage::Logs;
         let was_dashboard = self.page == NavPage::Dashboard;
         self.page = next;
@@ -2173,7 +2185,7 @@ impl HacAppState {
                 }
                 self.dispatch(AppCommand::RefreshRemoteMcp);
             }
-            NavPage::Connections => self.dispatch(AppCommand::RefreshConnections),
+            NavPage::Connections => self.dispatch(AppCommand::ConnectionsVisibilityChanged(true)),
             NavPage::TrafficStats => {
                 self.dispatch(AppCommand::RefreshTrafficStats {
                     range: self.traffic_range.clone(),
@@ -2320,6 +2332,25 @@ impl HacAppState {
         self.groups.first().map(|g| g.id).unwrap_or(0)
     }
 
+    pub fn routing_origin(&self) -> Option<i64> {
+        let id = self.active_outbound_group_id();
+        self.groups
+            .iter()
+            .find(|g| {
+                id > 0
+                    && g.id == id
+                    && self.settings.policy_groups_enabled.unwrap_or(false)
+                    && g.import_mode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("FULL_CONFIG"))
+                    && (self.rules.iter().any(|r| r.origin_group_id == Some(id))
+                        || g.final_outbound
+                            .as_deref()
+                            .is_some_and(|v| !v.trim().is_empty()))
+            })
+            .map(|g| g.id)
+    }
+
     /// Full configurations without owned groups still use the global policy list.
     pub fn policy_origin_for_group(&self, id: i64) -> Option<i64> {
         (id > 0
@@ -2419,6 +2450,9 @@ impl HacAppState {
             self.tailscale_status = ts;
         }
         self.status = snap.status;
+        if self.status.state != CoreState::Running {
+            self.connections.clear();
+        }
         self.privilege = snap.privilege;
         if !self.settings.dashboard_style.trim().is_empty() {
             self.dashboard_style = DashboardStyle::from_code(&self.settings.dashboard_style);
@@ -3060,6 +3094,30 @@ impl HacAppState {
         self.sync_modal_edits_from_active();
     }
 
+    pub fn finish_rule_save(&mut self, rule: &RoutingRule, error: Option<&str>) {
+        let pending = match &mut self.modal {
+            ActiveModal::QuickRoute(d) if Some(d.group_id) == rule.quick_group_id => {
+                std::mem::take(&mut d.saving)
+            }
+            ActiveModal::RoutingRuleEditor(d)
+                if rule.quick_group_id.is_none() && d.id == rule.id =>
+            {
+                std::mem::take(&mut d.saving)
+            }
+            _ => false,
+        };
+        if let Some(message) = error {
+            self.push_toast(ToastTone::Error, message.to_owned());
+        } else {
+            if pending {
+                self.close_modal();
+            }
+            if rule.quick_group_id.is_some() {
+                self.push_toast(ToastTone::Success, rule.name.clone());
+            }
+        }
+    }
+
     pub fn open_quick_route(&mut self, draft: QuickRouteDraft) {
         self.close_popover();
         self.modal = ActiveModal::QuickRoute(draft);
@@ -3386,6 +3444,9 @@ impl HacAppState {
             self.set_runtime_groups(Vec::new());
         }
         self.status = status;
+        if self.status.state != CoreState::Running {
+            self.connections.clear();
+        }
         true
     }
 

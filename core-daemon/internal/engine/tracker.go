@@ -358,6 +358,7 @@ func (t *TrafficTracker) Connections() []model.ActiveConnection {
 			Domain:      entry.domain,
 			Protocol:    entry.protocol,
 			Outbound:    entry.outbound,
+			IsDirect:    entry.isDirect || isDirectOutbound(entry.outbound),
 			Rule:        entry.rule,
 			Process:     entry.process,
 			ProcessName: entry.processName,

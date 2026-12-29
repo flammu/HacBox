@@ -1,6 +1,7 @@
 package com.hacrubin.hacbox.data.repo
 
 import com.hacrubin.hacbox.data.db.ProxyGroupEntity
+import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.FullSubscriptionBundleDto
@@ -18,7 +19,12 @@ import com.hacrubin.hacbox.data.model.TopologyProfileInputDto
 import com.hacrubin.hacbox.data.parser.ShareLinkParser
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.parser.SubscriptionParser
+import com.hacrubin.hacbox.data.sync.CloudSyncCompactJson
+import com.hacrubin.hacbox.data.sync.CloudSyncEngine
 import com.hacrubin.hacbox.data.sync.CloudSyncMapper
+import com.hacrubin.hacbox.data.sync.ModuleEnvelopeDto
+import com.hacrubin.hacbox.data.sync.SubscriptionsModuleData
+import com.hacrubin.hacbox.data.sync.SyncModuleIds
 import com.hacrubin.hacbox.data.sync.SyncGroupDto
 import com.hacrubin.hacbox.ui.i18n.StringsEn
 import com.hacrubin.hacbox.ui.i18n.StringsZhCn
@@ -417,5 +423,84 @@ class GroupDocumentsTest {
             assertEquals(parsed.map { it.config.server }, reimported.map { it.config.server })
             assertEquals(parsed.map { it.config.serverPort }, reimported.map { it.config.serverPort })
         }
+    }
+
+    @Test
+    fun namedDirectDetoursKeepValidNodesAndDropOnlyUnresolvedChains() {
+        val body = """{"outbounds":[
+            {"type":"http","tag":"inner","server":"inside.example","server_port":443,"detour":"exit"},
+            {"type":"http","tag":"exit","server":"edge.example","server_port":443,"detour":"local"},
+            {"type":"shadowsocks","tag":"invalid","method":"aes-128-gcm","password":"test","detour":"local"},
+            {"type":"http","tag":"dependent","server":"outside.example","server_port":443,"detour":"invalid"},
+            {"type":"direct","tag":"local"}
+        ]}"""
+        for (nodesOnly in listOf(false, true)) {
+            val nodes = SubscriptionParser.parseContent(body, nodesOnly = nodesOnly)
+            assertEquals(listOf("inner", "exit"), nodes.map { it.name })
+            assertEquals("node:73", nodes.first().localDetourRef(listOf(42L, 73L)))
+            assertEquals("", nodes.last().localDetourRef(listOf(42L, 73L)))
+        }
+    }
+
+    @Test
+    fun shadowTlsTextAndNodesOnlyBindNewRowsAndSurviveSync() {
+        for (address in listOf("", """"server":"inner.example","server_port":8388,""")) {
+            val body = """{"outbounds":[
+                {"type":"shadowtls","tag":"outer","server":"edge.example","server_port":443,
+                 "version":3,"password":"test","tls":{"enabled":true,"server_name":"tls.example"}},
+                {"type":"shadowsocks","tag":"inner",$address"method":"aes-128-gcm","password":"test","detour":"outer"}
+            ]}"""
+            for (nodesOnly in listOf(false, true)) {
+                val parsed = SubscriptionParser.parseContent(body, nodesOnly = nodesOnly)
+                assertEquals(2, parsed.size)
+                val ids = listOf(73L, 98L)
+                val rows = parsed.mapIndexed { index, node ->
+                    val cfg = node.config.copy(detourRef = node.localDetourRef(ids))
+                    ProxyProfileEntity(
+                        id = ids[index], groupId = 1, name = node.name, protocol = cfg.protocol.name,
+                        server = cfg.server, serverPort = cfg.serverPort, configJson = Json.encodeToString(cfg),
+                    )
+                }
+                val module = SubscriptionsModuleData(
+                    groups = listOf(SyncGroupDto(id = 1L, name = "Test", type = "MANUAL")),
+                    profiles = rows.map(CloudSyncMapper::toSyncProfile),
+                )
+                val data = CloudSyncCompactJson.encodeToJsonElement(SubscriptionsModuleData.serializer(), module)
+                val envelope = ModuleEnvelopeDto(itemCount = rows.size, data = data)
+                assertEquals(null, CloudSyncEngine.validateModuleStructure(SyncModuleIds.SUBSCRIPTIONS, envelope))
+                val synced = CloudSyncCompactJson.decodeFromJsonElement(SubscriptionsModuleData.serializer(), data)
+                    .profiles.map(CloudSyncMapper::fromSyncProfile)
+                val refreshed = parsed.map {
+                    ParsedFullProxyDto(it.name, it.config, it.dialerProxyName, it.dialerProxyIndex)
+                }
+                assertEquals(null, HacBoxRepository.validateBundleDependencies(refreshed, emptyList()))
+                assertEquals(null, HacBoxRepository.validateRefreshDetourStability(synced, refreshed, emptyList()))
+                val inner = CloudSyncMapper.toSyncProfile(synced[1]).config
+                assertEquals("node:73", inner.detourRef)
+                assertEquals(if (address.isEmpty()) 0 else 8388, inner.serverPort)
+                assertEquals(if (address.isEmpty()) "—" else "inner.example:8388", synced[1].displayAddress())
+                assertEquals(98L, HacBoxRepository.pickDefaultProfile(synced, null)?.id)
+                assertEquals(73L, HacBoxRepository.pickDefaultProfile(synced, 73L)?.id)
+                assertEquals("node:211", parsed[1].localDetourRef(listOf(211L, 301L)))
+            }
+        }
+    }
+
+    @Test
+    fun localDependenciesAreResolvedBeforeRenamingAndPruning() {
+        val yaml = """
+            proxies:
+              - {name: broken, type: socks5, server: bad.example, port: 1, dialer-proxy: missing}
+              - {name: exit, type: socks5, server: exit.example, port: 1080, dialer-proxy: via}
+              - {name: via, type: socks5, server: via.example, port: 1081}
+        """.trimIndent()
+        val parsed = SubscriptionParser.parseContent(yaml, nodesOnly = true)
+        assertEquals(listOf("exit", "via"), parsed.map { it.name })
+        assertEquals("node:97", parsed.first().localDetourRef(listOf(90L, 97L)))
+        assertTrue(SubscriptionParser.parseContent(yaml.replace("port: 1081", "port: 1081, dialer-proxy: exit")).isEmpty())
+        val bad = """{"outbounds":[{"type":"shadowsocks","method":"aes-128-gcm","password":"test","detour":"node:73"}]}"""
+        assertTrue(SubscriptionParser.parseContent(bad).isEmpty())
+        assertTrue(SubscriptionParser.parseContent(bad.replace("node:73", "DIRECT")).isEmpty())
+        assertTrue(SubscriptionParser.parseContent(bad.replace("node:73", "")).isEmpty())
     }
 }

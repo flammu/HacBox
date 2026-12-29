@@ -236,13 +236,8 @@ data class PreservedNodeReconciliation(
         return confirmed[id]
     }
 
-    fun reconcileRuleOutbound(outbound: String): String {
-        val trimmed = outbound.trim()
-        if (!trimmed.startsWith("node:")) return outbound
-        val id = trimmed.removePrefix("node:").toLongOrNull()?.takeIf { it > 0L } ?: return outbound
-        val mapped = confirmed[id] ?: return "proxy"
-        return "node:$mapped"
-    }
+    fun reconcileRuleOutbound(outbound: String): String =
+        reconcileFinal(com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.canonicalTarget(outbound))
 
     fun reconcileFinal(ref: String): String {
         val id = parseNodeId(ref) ?: return ref
@@ -1079,6 +1074,10 @@ object CloudSyncEngine {
                     { it.domains },
                     { it.domainSuffixes },
                     { it.domainKeywords },
+                    { it.invert },
+                    { it.sourceIpCidrs },
+                    { it.protocols },
+                    { it.domainRegexes },
                     { it.ipCidrs },
                     { it.ruleSets },
                     { it.ports },
@@ -2887,7 +2886,16 @@ object CloudSyncEngine {
                 dto.copy(id = assigned)
             }
         }
-        val localAssigned = localRuleDtos.map { dto ->
+        // FULL_CONFIG may also supply desktop rules locally. Match occurrences
+        // after origin remapping, retaining remote IDs and intentional duplicates.
+        val remoteCopies = preserved.groupingBy { it.copy(id = 0L) }.eachCount().toMutableMap()
+        val localAssigned = localRuleDtos.mapNotNull { dto ->
+            val key = dto.copy(id = 0L)
+            val copies = remoteCopies[key] ?: 0
+            if (copies > 0) {
+                remoteCopies[key] = copies - 1
+                return@mapNotNull null
+            }
             if (dto.id > 0L && usedIds.add(dto.id)) {
                 dto
             } else {

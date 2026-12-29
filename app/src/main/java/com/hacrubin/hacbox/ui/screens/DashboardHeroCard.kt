@@ -818,7 +818,7 @@ fun OutboundModeAndNodeCard(
                                         )
                                         if (!isChain) {
                                             Text(
-                                                text = "${selectedProfile.server}:${selectedProfile.serverPort}",
+                                                text = selectedProfile.displayAddress(),
                                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,

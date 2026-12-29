@@ -856,8 +856,9 @@ class CloudSyncEngineTest {
         assertEquals("node:10", rec.reconcileRuleOutbound("node:10"))
         // Moved node at colliding ID 42 remaps cleanly to ID 88 instead of hijacking to US-Different!
         assertEquals("node:88", rec.reconcileRuleOutbound("node:42"))
+        assertEquals("node:88", rec.reconcileRuleOutbound("chain:42"))
         // Deleted node at colliding ID 55 falls back safely to "proxy" instead of routing via EU-Different!
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:55"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:55"))
         // Non-node outbounds stay untouched.
         assertEquals("direct", rec.reconcileRuleOutbound("direct"))
         assertEquals("pg:Auto", rec.reconcileRuleOutbound("pg:Auto"))
@@ -943,9 +944,9 @@ class CloudSyncEngineTest {
             ),
         )
         val rec = CloudSyncEngine.reconcilePreservedNodeRefs(oldProfiles, newProfiles)
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:10"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:10"))
         assertEquals("node:20", rec.reconcileRuleOutbound("node:20"))
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:30"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:30"))
         assertNull(rec.reconcileProfileId(10L))
         assertEquals(20L, rec.reconcileProfileId(20L))
         assertNull(rec.reconcileProfileId(30L))
@@ -1014,7 +1015,7 @@ class CloudSyncEngineTest {
             selectedModules = listOf(SyncModuleIds.ROUTING),
             localProfiles = deviceBProfiles,
         )
-        assertEquals("proxy", failClosed.rules?.single()?.outbound)
+        assertEquals("block", failClosed.rules?.single()?.outbound)
     }
 
     @Test
@@ -1164,7 +1165,7 @@ class CloudSyncEngineTest {
                 ProxyProfileEntity(id = 99L, groupId = 1L, name = "Local99", protocol = "VLESS", server = "l99.test", serverPort = 443),
             ),
         )
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:99"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:99"))
         assertNull(rec.reconcileProfileId(99L))
     }
 
@@ -1243,7 +1244,7 @@ class CloudSyncEngineTest {
             newGroups = listOf(subBNew),
         )
         assertNull("same generic name across different sub/server/UUID must be rejected", crossSubNodeRec.reconcileProfileId(10L))
-        assertEquals("proxy", crossSubNodeRec.reconcileRuleOutbound("node:10"))
+        assertEquals("block", crossSubNodeRec.reconcileRuleOutbound("node:10"))
 
         // P1-03: proxy_network-only pull reconciles overrideJson node refs & drops stale deleted nodes!
         val proxyNetDev = AndroidSyncState(
@@ -1343,6 +1344,32 @@ class CloudSyncEngineTest {
         )
         assertEquals("b55fbecb971cc917", vecPayload.modules[SyncModuleIds.ROUTING]?.hash)
         assertEquals("d720a1d185185a2e", vecPayload.modules[SyncModuleIds.POLICY_GROUPS]?.hash)
+    }
+
+    @Test
+    fun repeatedPushOfFullConfigKeepsDesktopRuleOccurrencesAndIds() {
+        val base = comparisonState(7L, 42L)
+        val desktop = RoutingRuleEntity(
+            id = 11L, name = "Desktop", originGroupId = 7L, processNames = "demo.exe",
+            orderIndex = 1, outbound = "node:42", protocols = "tls",
+        )
+        val local = base.copy(
+            groups = listOf(base.groups.single().copy(importMode = "FULL_CONFIG")),
+            rules = base.rules + desktop + desktop.copy(id = 12L),
+        )
+        val both = listOf(SyncModuleIds.SUBSCRIPTIONS, SyncModuleIds.ROUTING)
+        var remote = CloudSyncEngine.composePushPayload(local, null, both, "Phone").first
+        val renumbered = local.copy(rules = local.rules.map { it.copy(id = it.id + 100) })
+        for (modules in listOf(both, listOf(SyncModuleIds.ROUTING), both)) {
+            remote = CloudSyncEngine.composePushPayload(renumbered, remote, modules, "Phone").first
+            val rules = CloudSyncCompactJson.decodeFromJsonElement(
+                RoutingModuleData.serializer(), remote.modules.getValue(SyncModuleIds.ROUTING).data,
+            ).rules
+            assertEquals(3, rules.size)
+            val kept = rules.filter { it.processNames == "demo.exe" }
+            assertEquals(listOf(11L, 12L), kept.map { it.id })
+            assertTrue(kept.all { it.originGroupId == 7L && it.outbound == "node:42" && it.protocols == "tls" })
+        }
     }
 
     @Test

@@ -1167,7 +1167,7 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(
-            rt.find("conn-add-app-0").is_none(),
+            rt.find("conn-add-app-c1").is_none(),
             "quick-add button must stay hidden when neither Transparent Proxy nor TUN Per-App is active"
         );
 
@@ -1176,7 +1176,7 @@ mod tests {
             s.settings.tun_enabled = false;
         });
         rt.frame(0.0);
-        assert!(rt.find("conn-add-app-0").is_some());
+        assert!(rt.find("conn-add-app-c1").is_some());
 
         rt.update(|s, _| {
             s.settings.win_bridge_enabled = false;
@@ -1185,7 +1185,7 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(
-            rt.find("conn-add-app-0").is_none(),
+            rt.find("conn-add-app-c1").is_none(),
             "TUN enabled without Per-App must NOT show + 加入分应用"
         );
 
@@ -1193,7 +1193,7 @@ mod tests {
             s.settings.per_app_enabled = true;
         });
         rt.frame(0.0);
-        assert!(rt.find("conn-add-app-0").is_some());
+        assert!(rt.find("conn-add-app-c1").is_some());
 
         // 3. Dashboard unauthorized click opens PrivilegePrompt modal (no WinDivert crash / flash).
         rt.update(|s, _| {

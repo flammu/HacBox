@@ -26,22 +26,30 @@ use crate::app_state::{ConfirmDialogState, HacAppState, QuickRouteDraft};
 use crate::commands::AppCommand;
 use crate::pages::tool_pages::show_embedded_detail_header;
 
-fn extract_domain_suffix(domain: &str) -> String {
-    let trimmed = domain.trim().trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.parse::<std::net::IpAddr>().is_ok() {
+fn quick_route_host(domain: &str) -> String {
+    let host = domain.trim().trim_end_matches('.');
+    if host.contains([':', ',', ';', '\n', '\r']) || host.parse::<std::net::IpAddr>().is_ok() {
         return String::new();
     }
-    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 {
-        return trimmed.to_string();
+    host.to_ascii_lowercase()
+}
+
+fn connection_matches(c: &ActiveConnection, filter: usize, query: &str) -> bool {
+    let direct = c.is_direct || c.outbound.trim().eq_ignore_ascii_case("direct");
+    if (filter == 1 && direct) || (filter == 2 && !direct) {
+        return false;
     }
-    let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-    let sld = parts[parts.len() - 2].to_ascii_lowercase();
-    if matches!(sld.as_str(), "co" | "com" | "net" | "org" | "edu" | "gov") && parts.len() >= 3 {
-        format!("{}.{last2}", parts[parts.len() - 3])
-    } else {
-        last2
-    }
+    query.is_empty()
+        || [
+            &c.domain,
+            &c.destination,
+            &c.process_name,
+            &c.process,
+            &c.outbound,
+            &c.rule,
+        ]
+        .iter()
+        .any(|value| value.to_lowercase().contains(query))
 }
 
 fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
@@ -824,25 +832,7 @@ pub fn view_connections(
     let filtered: Vec<&ActiveConnection> = state
         .connections
         .iter()
-        .filter(|c| {
-            let is_direct = c.outbound.trim().eq_ignore_ascii_case("DIRECT");
-            let pass_filter = match filter_idx {
-                1 => !is_direct,
-                2 => is_direct,
-                _ => true,
-            };
-            if !pass_filter {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            c.domain.to_lowercase().contains(&query)
-                || c.destination.to_lowercase().contains(&query)
-                || c.process_name.to_lowercase().contains(&query)
-                || c.outbound.to_lowercase().contains(&query)
-                || c.rule.to_lowercase().contains(&query)
-        })
+        .filter(|c| connection_matches(c, filter_idx, &query))
         .collect();
 
     let close_all_btn = prism_pill_button(
@@ -901,7 +891,7 @@ pub fn view_connections(
         )
     } else {
         let mut rows: Vec<El> = Vec::with_capacity(filtered.len() * 2);
-        for (idx, conn) in filtered.iter().take(120).enumerate() {
+        for (idx, conn) in filtered.iter().take(state.tools.conn_limit).enumerate() {
             if idx > 0 {
                 rows.push(hairline_divider_inset(theme, 18.0, 18.0));
             }
@@ -910,7 +900,8 @@ pub fn view_connections(
             } else {
                 conn.destination.as_str()
             };
-            let is_direct = conn.outbound.trim().eq_ignore_ascii_case("DIRECT");
+            let key = &conn.id;
+            let is_direct = conn.is_direct || conn.outbound.trim().eq_ignore_ascii_case("DIRECT");
             let out_accent = if is_direct {
                 Some(t.green)
             } else if conn.outbound.trim().eq_ignore_ascii_case("BLOCK") {
@@ -944,6 +935,12 @@ pub fn view_connections(
                     },
                     out_accent,
                 ));
+            if is_direct
+                && !conn.outbound.is_empty()
+                && !conn.outbound.eq_ignore_ascii_case("direct")
+            {
+                line1 = line1.child(tiny_tag_pill(theme, &conn.outbound, None));
+            }
             if !conn.network.trim().is_empty() {
                 line1 = line1.child(tiny_tag_pill(
                     theme,
@@ -970,32 +967,36 @@ pub fn view_connections(
             let mut action_row = row().center_y().gap(6.0);
 
             // 1. `[Route 分流]` Quick-Route Dialog button
-            let dom_suffix = extract_domain_suffix(&conn.domain);
-            let proc_for_route = conn.process_name.trim().to_string();
-            if !dom_suffix.is_empty() || !proc_for_route.is_empty() {
-                let d_suf = dom_suffix.clone();
-                let p_name = proc_for_route.clone();
-                let cur_profile_id = state
-                    .settings
-                    .active_routing_profile_id
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string());
+            let host = quick_route_host(&conn.domain);
+            let proc_for_route = conn.process_name.trim();
+            let proc_for_route = if proc_for_route.contains([',', ';', '\r', '\n']) {
+                ""
+            } else {
+                proc_for_route
+            };
+            if state.settings.outbound_mode.eq_ignore_ascii_case("RULE")
+                && (!host.is_empty() || !proc_for_route.is_empty())
+            {
+                let domain = host.clone();
+                let p_name = proc_for_route.to_owned();
+                let group_id = state.active_outbound_group_id();
                 action_row = action_row.child(prism_pill_button(
                     theme,
-                    format!("conn-route-{idx}"),
+                    format!("conn-route-{key}"),
                     s.conn_route_via_btn,
                     Some(HacGlyph::Route),
                     PrismButtonVariant::Ghost,
                     PrismButtonSize::Sm,
                     false,
                     move |st: &mut HacAppState| {
-                        let mode_by_domain = p_name.is_empty();
+                        let mode_by_domain = !domain.is_empty();
                         st.open_quick_route(QuickRouteDraft {
                             process_name: p_name.clone(),
-                            domain_suffix: d_suf.clone(),
+                            domain: domain.clone(),
                             mode_by_domain,
-                            outbound: "PROXY".to_string(),
-                            profile_id: cur_profile_id.clone(),
+                            outbound: if is_direct { "proxy" } else { "direct" }.to_string(),
+                            group_id,
+                            saving: false,
                         });
                     },
                 ));
@@ -1015,7 +1016,7 @@ pub fn view_connections(
                 action_row = action_row.child(
                     prism_pill_button(
                         theme,
-                        format!("conn-add-app-{idx}"),
+                        format!("conn-add-app-{key}"),
                         label,
                         Some(HacGlyph::Add),
                         PrismButtonVariant::Ghost,
@@ -1030,7 +1031,7 @@ pub fn view_connections(
             // 3. Circular soft-red close button
             let conn_id = conn.id.clone();
             let close_btn = el()
-                .key(format!("conn-close-{idx}"))
+                .key(format!("conn-close-{key}"))
                 .role("button")
                 .label(s.conn_close_tip)
                 .help(s.conn_close_tip)
@@ -1067,6 +1068,18 @@ pub fn view_connections(
                     )
                     .child(action_row),
             );
+        }
+        if filtered.len() > state.tools.conn_limit {
+            rows.push(prism_pill_button(
+                theme,
+                "conn-more",
+                format!("+ {}", (filtered.len() - state.tools.conn_limit).min(120)),
+                None,
+                PrismButtonVariant::Ghost,
+                PrismButtonSize::Sm,
+                false,
+                |st: &mut HacAppState| st.tools.conn_limit += 120,
+            ));
         }
         prism_grouped_card(theme, false, rows)
     };
@@ -1337,4 +1350,25 @@ pub fn view_logs(
             list_card,
             cx.renderer_kind().is_gpu(),
         ))
+}
+
+#[test]
+fn selector_leaf_and_full_path_are_searchable_beyond_the_first_page() {
+    let mut connections = vec![ActiveConnection::default(); 120];
+    connections.push(ActiveConnection {
+        is_direct: true,
+        outbound: "Pool".into(),
+        process: "Apps/Custom/Browser.exe".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        connections
+            .iter()
+            .filter(|c| connection_matches(c, 2, "apps/custom"))
+            .count(),
+        1
+    );
+    assert!(!connection_matches(&connections[120], 1, ""));
+    assert_eq!(quick_route_host("User.Pages.Dev."), "user.pages.dev");
+    assert_eq!(quick_route_host("127.0.0.1"), "");
 }

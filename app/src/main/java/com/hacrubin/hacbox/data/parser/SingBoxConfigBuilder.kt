@@ -111,8 +111,9 @@ object SingBoxConfigBuilder {
 
         val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
             rules.filter {
-                it.enabled && (settings.tailscale.enabled || !it.outbound.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true))
-            }
+                it.enabled && !it.desktopOnly() &&
+                    (settings.tailscale.enabled || !it.outbound.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true))
+            }.map { it.copy(outbound = canonicalTarget(it.outbound)) }
         } else {
             emptyList()
         }
@@ -673,26 +674,26 @@ object SingBoxConfigBuilder {
             }
 
             if (isRuleModeRouting) {
+                // Android can match package names in DNS, but socket filters are unavailable.
                 rules.filter { it.enabled }.forEach { r ->
+                    if (r.ports.isNotBlank() || r.network.isNotBlank() || r.invert || r.protocols.isNotBlank() || r.sourceIpCidrs.isNotBlank()) return@forEach
                     val isBlock = r.outbound.equals("block", ignoreCase = true)
                     val isDirect = r.outbound.equals("direct", ignoreCase = true)
                     val pkgs = splitTokens(r.packages)
-                    val hasPortOrNetFilter = splitTokens(r.ports).isNotEmpty() ||
-                        r.network.equals("tcp", ignoreCase = true) ||
-                        r.network.equals("udp", ignoreCase = true)
+                    val rx = ruleExpressions(r.domainRegexes)
                     val requestedRuleSets = splitTokens(r.ruleSets)
                     val domainRuleSets = requestedRuleSets
                         .map { it.trim().lowercase() }
                         .filter { tag -> tag in availableRuleSets && !tag.startsWith("geoip-") }
-                    val d = splitTokens(r.domains)
-                    val s = splitTokens(r.domainSuffixes)
+                    val d = splitTokens(r.domains.lowercase())
+                    val s = splitTokens(r.domainSuffixes.lowercase())
                     val k = splitTokens(r.domainKeywords)
 
                     if (isBlock) {
                         // Fast-answer domain block rules (e.g. geosite-category-ads-all) at DNS layer
                         // with empty NOERROR (aligned with NekoBox dns-block) so WebViews never stall
                         // opening TCP/TLS connections to rejected ad/tracker hosts.
-                        if (!hasPortOrNetFilter) {
+                        if (domainRuleSets.isNotEmpty() || d.isNotEmpty() || s.isNotEmpty() || k.isNotEmpty() || rx.isNotEmpty()) {
                             if (domainRuleSets.isNotEmpty()) {
                                 dnsRuleObjects += buildJsonObject {
                                     putJsonArray("rule_set") { domainRuleSets.forEach { add(it) } }
@@ -701,10 +702,11 @@ object SingBoxConfigBuilder {
                                     put("rcode", "NOERROR")
                                 }
                             }
-                            if (d.isNotEmpty() || s.isNotEmpty() || k.isNotEmpty()) {
+                            if (d.isNotEmpty() || s.isNotEmpty() || k.isNotEmpty() || rx.isNotEmpty()) {
                                 dnsRuleObjects += buildJsonObject {
                                     if (d.isNotEmpty()) putJsonArray("domain") { d.forEach { add(it) } }
                                     if (s.isNotEmpty()) putJsonArray("domain_suffix") { s.forEach { add(it) } }
+                                    if (rx.isNotEmpty()) putJsonArray("domain_regex") { rx.forEach { add(it) } }
                                     if (k.isNotEmpty()) putJsonArray("domain_keyword") { k.forEach { add(it) } }
                                     if (pkgs.isNotEmpty()) putJsonArray("package_name") { pkgs.forEach { add(it) } }
                                     put("action", "predefined")
@@ -718,9 +720,9 @@ object SingBoxConfigBuilder {
                     val targetServer = if (isDirect) "dns-direct" else if (useFakeIp) "dns-fakeip" else "dns-remote"
 
                     if (domainRuleSets.isNotEmpty()) {
-                        if (!isDirect && suppressHttpsSvcb) {
+                        if (!isDirect && suppressHttpsSvcb && pkgs.isEmpty()) {
                             addHttpsSvcbSuppression(ruleSets = domainRuleSets)
-                        } else if (isDirect && !directIpv6Enabled) {
+                        } else if (isDirect && !directIpv6Enabled && rx.isEmpty()) {
                             val suppressed = if (tunIpv6Enabled) listOf("AAAA", "HTTPS", "SVCB") else listOf("HTTPS", "SVCB")
                             addClientQuerySuppression(queryTypes = suppressed, ruleSets = domainRuleSets, packages = pkgs)
                         }
@@ -733,16 +735,17 @@ object SingBoxConfigBuilder {
                             put("server", targetServer)
                         }
                     }
-                    if (d.isNotEmpty() || s.isNotEmpty() || k.isNotEmpty()) {
-                        if (!isDirect && suppressHttpsSvcb) {
+                    if (d.isNotEmpty() || s.isNotEmpty() || k.isNotEmpty() || rx.isNotEmpty()) {
+                        if (!isDirect && suppressHttpsSvcb && pkgs.isEmpty() && rx.isEmpty()) {
                             addHttpsSvcbSuppression(domains = d, suffixes = s, keywords = k)
-                        } else if (isDirect && !directIpv6Enabled) {
+                        } else if (isDirect && !directIpv6Enabled && rx.isEmpty()) {
                             val suppressed = if (tunIpv6Enabled) listOf("AAAA", "HTTPS", "SVCB") else listOf("HTTPS", "SVCB")
                             addClientQuerySuppression(queryTypes = suppressed, domains = d, suffixes = s, keywords = k, packages = pkgs)
                         }
                         dnsRuleObjects += buildJsonObject {
                             if (d.isNotEmpty()) putJsonArray("domain") { d.forEach { add(it) } }
                             if (s.isNotEmpty()) putJsonArray("domain_suffix") { s.forEach { add(it) } }
+                            if (rx.isNotEmpty()) putJsonArray("domain_regex") { rx.forEach { add(it) } }
                             if (k.isNotEmpty()) putJsonArray("domain_keyword") { k.forEach { add(it) } }
                             if (pkgs.isNotEmpty()) putJsonArray("package_name") { pkgs.forEach { add(it) } }
                             if (targetServer == "dns-fakeip") {
@@ -753,7 +756,7 @@ object SingBoxConfigBuilder {
                     }
                     // Package-only direct rule (e.g. user routes an entire app to direct): resolve via dns-direct directly.
                     // Never widen a rule that declared rule_set constraints whose tags were unavailable.
-                    if (isDirect && pkgs.isNotEmpty() && requestedRuleSets.isEmpty() && d.isEmpty() && s.isEmpty() && k.isEmpty() && !hasPortOrNetFilter && splitTokens(r.ipCidrs).isEmpty()) {
+                    if (isDirect && pkgs.isNotEmpty() && requestedRuleSets.isEmpty() && d.isEmpty() && s.isEmpty() && k.isEmpty() && rx.isEmpty() && splitTokens(r.ipCidrs).isEmpty()) {
                         if (!directIpv6Enabled) {
                             val suppressed = if (tunIpv6Enabled) listOf("AAAA", "HTTPS", "SVCB") else listOf("HTTPS", "SVCB")
                             addClientQuerySuppression(queryTypes = suppressed, packages = pkgs)
@@ -1673,7 +1676,7 @@ object SingBoxConfigBuilder {
     }
 
     private fun isGlobalQuicBlockRule(r: RoutingRuleEntity): Boolean =
-        r.enabled &&
+        r.enabled && !r.invert && r.protocols.isBlank() && r.sourceIpCidrs.isBlank() && r.domainRegexes.isBlank() && !r.desktopOnly() &&
             r.outbound.equals("block", ignoreCase = true) &&
             r.network.trim().equals("udp", ignoreCase = true) &&
             splitTokens(r.ports).contains("443") &&
@@ -1685,14 +1688,18 @@ object SingBoxConfigBuilder {
             splitTokens(r.packages).isEmpty()
 
     private fun rulesCanOverlap(a: RoutingRuleEntity, b: RoutingRuleEntity): Boolean {
+        if (a.invert || b.invert) return true
         val netA = a.network.trim().lowercase()
         val netB = b.network.trim().lowercase()
         if ((netA == "tcp" || netA == "udp") && (netB == "tcp" || netB == "udp") && netA != netB) {
             return false
         }
-        val portsA = splitTokens(a.ports).mapNotNull { it.toIntOrNull()?.takeIf { p -> p in 1..65535 } }.toSet()
-        val portsB = splitTokens(b.ports).mapNotNull { it.toIntOrNull()?.takeIf { p -> p in 1..65535 } }.toSet()
-        if (portsA.isNotEmpty() && portsB.isNotEmpty() && portsA.none { it in portsB }) {
+        val portsA = rulePorts(a.ports)
+        val portsB = rulePorts(b.ports)
+        if (portsA.isNotEmpty() && portsB.isNotEmpty() && portsA.none { x ->
+                portsB.any { y -> x.first <= y.last && y.first <= x.last }
+            }
+        ) {
             return false
         }
         val pkgsA = splitTokens(a.packages).map { it.lowercase() }.toSet()
@@ -1744,23 +1751,86 @@ object SingBoxConfigBuilder {
         }
     }
 
+    private fun RoutingRuleEntity.desktopOnly() = processNames.isNotBlank() || processPaths.isNotBlank() || processPathRegexes.isNotBlank()
+
+    internal fun canonicalTarget(value: String): String {
+        val target = value.trim()
+        return when (target.lowercase()) {
+            "direct", "block", "proxy", "tailscale" -> target.lowercase()
+            "reject" -> "block"
+            else -> if (target.startsWith("chain:")) "node:" + target.removePrefix("chain:") else target
+        }
+    }
+
+    internal fun rulePorts(raw: String): List<IntRange> {
+        val tokens = splitTokens(raw)
+        require(raw.isBlank() || tokens.isNotEmpty()) { "Invalid port" }
+        return tokens.map { token ->
+            val n = token.toIntOrNull()
+            if (n != null) {
+                require(n in 1..65535) { "Invalid port" }
+                n..n
+            } else {
+                val separator = if (':' in token) ':' else '-'
+                val parts = token.split(separator).map(String::trim)
+                require(parts.size == 2) { "Invalid port range" }
+                val lo = if (separator == ':' && parts[0].isEmpty()) 0 else parts[0].toIntOrNull()
+                val hi = if (separator == ':' && parts[1].isEmpty()) 65535 else parts[1].toIntOrNull()
+                require(lo != null && hi != null && lo >= 0 && hi in lo..65535 && (lo > 0 || separator == ':')) {
+                    "Invalid port range"
+                }
+                lo..hi
+            }
+        }
+    }
+
+    private fun ruleNetworks(rule: RoutingRuleEntity): List<String> {
+        val raw = rule.network.trim().lowercase()
+        // Older imports persisted the Go list as "[tcp udp]".
+        val nets = if (raw.startsWith('[') && raw.endsWith(']')) {
+            raw.drop(1).dropLast(1).split(' ').filter { it.isNotBlank() }
+        } else {
+            splitTokens(raw)
+        }
+        require(nets.all { it in setOf("tcp", "udp", "icmp") } && (rule.network.isBlank() || nets.isNotEmpty())) {
+            "Invalid network"
+        }
+        return nets
+    }
+
+    internal fun validateRuleInput(rule: RoutingRuleEntity) {
+        rulePorts(rule.ports)
+        ruleNetworks(rule)
+        require(rule.outbound.isNotBlank() && listOf(
+            rule.domains, rule.domainSuffixes, rule.domainKeywords, rule.domainRegexes, rule.ipCidrs,
+            rule.sourceIpCidrs, rule.protocols, rule.packages, rule.processNames, rule.processPaths, rule.processPathRegexes, rule.network,
+            rule.ruleSets, rule.ports,
+        ).any { splitTokens(it).isNotEmpty() }) { "A routing rule needs a condition and an outbound" }
+    }
+
     private fun buildRouteRules(
         rule: RoutingRuleEntity,
         availableRuleSets: Set<String>,
     ): List<JsonObject> {
-        val domains = splitTokens(rule.domains)
-        val suffixes = splitTokens(rule.domainSuffixes)
+        val domains = splitTokens(rule.domains.lowercase())
+        val suffixes = splitTokens(rule.domainSuffixes.lowercase())
+        val regexes = ruleExpressions(rule.domainRegexes)
+        val sources = splitTokens(rule.sourceIpCidrs)
+        val protocols = splitTokens(rule.protocols)
         val keywords = splitTokens(rule.domainKeywords)
         val cidrs = splitTokens(rule.ipCidrs)
         val requestedRuleSets = splitTokens(rule.ruleSets)
         val ruleSets = requestedRuleSets.map { it.trim().lowercase() }.filter { it in availableRuleSets }
-        val ports = splitTokens(rule.ports).mapNotNull { it.toIntOrNull() }
+        val intervals = rulePorts(rule.ports)
+        val ports = intervals.filter { it.first == it.last }.map { it.first }
+        val ranges = intervals.filter { it.first != it.last }.map { it.first.toString() + ":" + it.last }
         val pkgs = splitTokens(rule.packages)
-        val net = rule.network.trim().lowercase()
+        val nets = ruleNetworks(rule)
+        if (rule.invert && ruleSets.size != requestedRuleSets.size) return emptyList()
 
-        val hasManualTargets = domains.isNotEmpty() || suffixes.isNotEmpty() || keywords.isNotEmpty() || cidrs.isNotEmpty()
+        val hasManualTargets = regexes.isNotEmpty() || domains.isNotEmpty() || suffixes.isNotEmpty() || keywords.isNotEmpty() || cidrs.isNotEmpty()
         val hasRuleSets = ruleSets.isNotEmpty()
-        val hasFilters = ports.isNotEmpty() || pkgs.isNotEmpty() || net == "tcp" || net == "udp"
+        val hasFilters = intervals.isNotEmpty() || pkgs.isNotEmpty() || nets.isNotEmpty() || sources.isNotEmpty() || protocols.isNotEmpty()
 
         if (!hasManualTargets && !hasRuleSets && !hasFilters) {
             return emptyList()
@@ -1769,20 +1839,25 @@ object SingBoxConfigBuilder {
         fun JsonObjectBuilder.putCommonFiltersAndAction() {
             if (ports.isNotEmpty()) put("port", JsonArray(ports.map { JsonPrimitive(it) }))
             if (pkgs.isNotEmpty()) put("package_name", JsonArray(pkgs.map { JsonPrimitive(it) }))
-            if (net == "tcp" || net == "udp") put("network", net)
-            if (rule.outbound.equals("block", ignoreCase = true)) {
+            if (ranges.isNotEmpty()) put("port_range", JsonArray(ranges.map { JsonPrimitive(it) }))
+            if (nets.size == 1) put("network", nets.single())
+            if (nets.size > 1) put("network", JsonArray(nets.map { JsonPrimitive(it) }))
+            if (protocols.isNotEmpty()) put("protocol", JsonArray(protocols.map { JsonPrimitive(it) }))
+            if (sources.isNotEmpty()) put("source_ip_cidr", JsonArray(sources.map { JsonPrimitive(it) }))
+            if (rule.invert) put("invert", true)
+            if (rule.outbound.isBlank() || rule.outbound.equals("block", ignoreCase = true)) {
                 put("action", "reject")
                 // Prevent sing-box RuleActionReject from silently switching to blackhole ErrDrop
                 // after >50 hits / 30s so QUIC UDP:443 & ad requests fall back immediately.
                 put("no_drop", true)
             } else {
                 put("action", "route")
-                put("outbound", rule.outbound.ifBlank { "direct" })
+                put("outbound", rule.outbound)
             }
         }
 
         val out = mutableListOf<JsonObject>()
-        if (hasRuleSets) {
+        if (hasRuleSets && !(rule.invert && hasManualTargets)) {
             out += buildJsonObject {
                 put("rule_set", JsonArray(ruleSets.map { JsonPrimitive(it) }))
                 putCommonFiltersAndAction()
@@ -1790,6 +1865,8 @@ object SingBoxConfigBuilder {
         }
         if (hasManualTargets) {
             out += buildJsonObject {
+                if (regexes.isNotEmpty()) put("domain_regex", JsonArray(regexes.map { JsonPrimitive(it) }))
+                if (hasRuleSets && rule.invert) put("rule_set", JsonArray(ruleSets.map { JsonPrimitive(it) }))
                 if (domains.isNotEmpty()) put("domain", JsonArray(domains.map { JsonPrimitive(it) }))
                 if (suffixes.isNotEmpty()) put("domain_suffix", JsonArray(suffixes.map { JsonPrimitive(it) }))
                 if (keywords.isNotEmpty()) put("domain_keyword", JsonArray(keywords.map { JsonPrimitive(it) }))
@@ -1825,8 +1902,9 @@ object SingBoxConfigBuilder {
         }
         val enabledRules = if (settings.outboundMode == OutboundMode.RULE) {
             rules.filter {
-                it.enabled && (settings.tailscale.enabled || !it.outbound.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true))
-            }
+                it.enabled && !it.desktopOnly() &&
+                    (settings.tailscale.enabled || !it.outbound.trim().equals(TAILSCALE_ENDPOINT_TAG, ignoreCase = true))
+            }.map { it.copy(outbound = canonicalTarget(it.outbound)) }
         } else {
             emptyList()
         }
@@ -2287,6 +2365,27 @@ object SingBoxConfigBuilder {
                     !token.any { it.isWhitespace() }
             }
             .distinct()
+
+    // Match desktop RuleExpressions for legacy lists and native regex quantifiers.
+    private fun ruleExpressions(raw: String): List<String> = buildList {
+        var start = 0
+        var depth = 0
+        var escaped = false
+        raw.forEachIndexed { i, c ->
+            if (escaped) {
+                escaped = false
+            } else when (c) {
+                '\\' -> escaped = true
+                '[', '{', '(' -> depth++
+                ']', '}', ')' -> if (depth > 0) depth--
+                ',', ';', '\n', '\r' -> if (depth == 0) {
+                    raw.substring(start, i).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                    start = i + 1
+                }
+            }
+        }
+        if (start < raw.length) raw.substring(start).trim().takeIf { it.isNotEmpty() }?.let(::add)
+    }
 
     fun splitTokens(raw: String): List<String> =
         raw.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }

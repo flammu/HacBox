@@ -242,6 +242,9 @@ type RoutingRule struct {
 	Domains            string `json:"domains"`
 	DomainSuffixes     string `json:"domainSuffixes"`
 	DomainKeywords     string `json:"domainKeywords"`
+	SourceIpCidrs      string `json:"sourceIpCidrs,omitempty"`
+	Protocols          string `json:"protocols,omitempty"`
+	Invert             bool   `json:"invert,omitempty"`
 	DomainRegexes      string `json:"domainRegexes,omitempty"`
 	IpCidrs            string `json:"ipCidrs"`
 	RuleSets           string `json:"ruleSets"`
@@ -642,6 +645,7 @@ type ActiveConnection struct {
 	Destination string `json:"destination"`
 	Domain      string `json:"domain"`
 	Protocol    string `json:"protocol"`
+	IsDirect    bool   `json:"isDirect"`
 	Outbound    string `json:"outbound"`
 	Rule        string `json:"rule"`
 	Process     string `json:"process"`

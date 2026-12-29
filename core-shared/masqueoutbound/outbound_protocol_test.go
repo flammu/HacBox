@@ -11,6 +11,15 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/sagernet/quic-go"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/route"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
 
 func TestResolveMasqueSNI(t *testing.T) {
@@ -146,7 +155,7 @@ func TestRotatingClientCertRefreshesNearExpiry(t *testing.T) {
 func TestLateHandshakeCannotReplaceNewAttempt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	old := &dialAttempt{done: make(chan struct{}), cancel: cancel}
-	h := &Outbound{dialing: old}
+	h := &Outbound{dialing: old, logger: log.NewNOPFactory().Logger()}
 	h.InterfaceUpdated(ctx)
 	if ctx.Err() == nil || h.dialing != nil {
 		t.Fatal("pending dial not detached")
@@ -156,5 +165,35 @@ func TestLateHandshakeCannotReplaceNewAttempt(t *testing.T) {
 	h.finishDial(context.Background(), old, nil, nil)
 	if h.dialing != next || !errors.Is(old.err, context.Canceled) {
 		t.Fatal("stale handshake took ownership")
+	}
+}
+
+func TestTrackedQUICSocketLifecycle(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	manager := route.NewConnectionManager(t.Context(), logger)
+	ctx := service.ContextWith[adapter.ConnectionManager](t.Context(), manager)
+	d, err := dialer.NewDefault(ctx, option.DialerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Outbound{dialer: d, serverAddr: M.ParseSocksaddrHostPort("127.0.0.1", 443)}
+	for _, reset := range []bool{false, true} {
+		pc, remote, err := h.openQUICPacketConn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := pc.(quic.OOBCapablePacketConn); !ok || manager.Count() != 1 {
+			t.Fatalf("socket %T count %d", pc, manager.Count())
+		}
+		if reset {
+			manager.CloseAll()
+			if _, err = pc.WriteTo([]byte{0}, remote); err == nil {
+				t.Fatal("socket survived reset")
+			}
+		}
+		_ = pc.Close()
+		if manager.Count() != 0 {
+			t.Fatal("closed socket retained")
+		}
 	}
 }

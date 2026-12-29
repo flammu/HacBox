@@ -515,8 +515,8 @@ class HacBoxRepository(
             )
         }
         val ids = db.profileDao().insertAll(entities)
-        structured.forEachIndexed { index, node ->
-            val ref = node.localDetourRef(ids)
+        parsed.forEachIndexed { index, node ->
+            val ref = structured.getOrNull(index)?.localDetourRef(ids) ?: node.localDetourRef(ids)
             if (ref.isNotEmpty()) {
                 val bound = encodeConfig(node.config.copy(detourRef = ref))
                 db.profileDao().update(entities[index].copy(id = ids[index], configJson = bound))
@@ -713,7 +713,7 @@ class HacBoxRepository(
             if (entities.isNotEmpty()) {
                 db.profileDao().insertAll(entities)
             }
-            val updatedProfiles = db.profileDao().getByGroup(groupId)
+            val updatedProfiles = db.profileDao().getByGroup(groupId).toMutableList()
             insertedNodes = updatedProfiles.size
             val nameToId = LinkedHashMap<String, Long>(updatedProfiles.size)
             updatedProfiles.forEach { ap -> nameToId.putIfAbsent(ap.name, ap.id) }
@@ -730,7 +730,8 @@ class HacBoxRepository(
                 if (ref != "proxy" && ref != "direct") {
                     val prof = updatedProfiles[idx]
                     val cfg = decodeConfig(prof).copy(detourRef = ref)
-                    db.profileDao().update(prof.copy(configJson = encodeConfig(cfg)))
+                    updatedProfiles[idx] = prof.copy(configJson = encodeConfig(cfg))
+                    db.profileDao().update(updatedProfiles[idx])
                 }
             }
 
@@ -860,22 +861,7 @@ class HacBoxRepository(
             val previousRules = db.routingRuleDao().getByOriginGroup(groupId)
             val incomingRules = bundle.rules.mapIndexed { idx, r ->
                 val target = normalizeImportedTargetRef(r.outbound, groupTags, nameToId)
-                RoutingRuleEntity(
-                    name = r.name.ifBlank { "Rule ${idx + 1}" },
-                    enabled = r.enabled,
-                    orderIndex = idx,
-                    domains = r.domains,
-                    domainSuffixes = r.domainSuffixes,
-                    domainKeywords = r.domainKeywords,
-                    ipCidrs = r.ipCidrs,
-                    ports = r.ports,
-                    packages = r.packages,
-                    network = r.network,
-                    outbound = target,
-                    ruleSets = r.ruleSets,
-                    originGroupId = groupId,
-                    profileId = com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID,
-                )
+                r.toImportedRule(groupId, idx, target)
             }
             db.routingRuleDao().deleteImportedByOriginGroup(groupId)
             mergeSubscriptionRules(previousRules, incomingRules).forEach { row ->
@@ -1302,21 +1288,7 @@ class HacBoxRepository(
                                 val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
                                 val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
                                 db.profileDao().deleteByGroup(currentGroup.id)
-                                val now = System.currentTimeMillis()
-                                val entities = fetched.parsed.mapIndexed { idx, p ->
-                                    ProxyProfileEntity(
-                                        groupId = currentGroup.id,
-                                        name = p.name,
-                                        protocol = p.config.protocol.name,
-                                        server = p.config.server,
-                                        serverPort = p.config.serverPort,
-                                        configJson = encodeConfig(p.config),
-                                        orderIndex = idx,
-                                        createdAtMs = now + idx,
-                                    )
-                                }
-                                val ids = db.profileDao().insertAll(entities)
-                                insertedCount = ids.size
+                                insertedCount = appendNodes(fetched.parsed, currentGroup.id).size
                                 updatedProfiles = db.profileDao().getByGroup(currentGroup.id)
                                 val profileIdMap = buildProfileIdRemap(oldGroupProfiles, updatedProfiles)
                                 profileIdRemap = profileIdMap
@@ -1831,6 +1803,13 @@ class HacBoxRepository(
                             domains = rule.domains,
                             domainSuffixes = rule.domainSuffixes,
                             domainKeywords = rule.domainKeywords,
+                            domainRegexes = rule.domainRegexes,
+                            sourceIpCidrs = rule.sourceIpCidrs,
+                            protocols = rule.protocols,
+                            invert = rule.invert,
+                            processNames = rule.processNames,
+                            processPaths = rule.processPaths,
+                            processPathRegexes = rule.processPathRegexes,
                             ipCidrs = rule.ipCidrs,
                             ports = rule.ports,
                             packages = rule.packages,
@@ -3794,6 +3773,9 @@ class HacBoxRepository(
             return INFO_NODE_KEYWORDS.any { name.contains(it) }
         }
 
+        internal fun detourNodeId(config: ProxyConfig): Long? =
+            config.detourRef.takeIf { it.startsWith("node:") }?.removePrefix("node:")?.toLongOrNull()
+
         /**
          * Smart default outbound selection when activating a subscription/group:
          * 1. Remembered last-selected node in this group (if still present)
@@ -3811,10 +3793,14 @@ class HacBoxRepository(
                 profiles.firstOrNull { it.id == preferredProfileId }?.let { return it }
             }
 
-            val selectable = profiles.filter { profile ->
+            val wrappers = hashSetOf<Long>()
+            val compatible = profiles.filter { profile ->
                 val config = runCatching { remapJson.decodeFromString<ProxyConfig>(profile.configJson) }.getOrNull()
+                config?.let(::detourNodeId)?.let(wrappers::add)
                 config == null || SubscriptionCompat.canSelect(config)
-            }.ifEmpty { profiles }
+            }
+            val selectable = compatible.filterNot { it.protocolEnum == ProxyProtocol.SHADOWTLS && it.id in wrappers }
+                .ifEmpty { compatible.ifEmpty { profiles } }
             val realNodes = selectable.filterNot { isLikelyInfoNode(it) }.ifEmpty { selectable }
 
             realNodes

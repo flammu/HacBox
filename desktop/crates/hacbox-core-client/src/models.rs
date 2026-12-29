@@ -164,6 +164,8 @@ pub struct ProxyGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_outbound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_profile_id: Option<String>,
@@ -211,6 +213,18 @@ pub struct RoutingRule {
     pub domain_suffixes: String,
     #[serde(default)]
     pub domain_keywords: String,
+    #[serde(default)]
+    pub domain_regexes: String,
+    #[serde(default)]
+    pub source_ip_cidrs: String,
+    #[serde(default)]
+    pub protocols: String,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub user_managed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_group_id: Option<i64>,
     #[serde(default)]
     pub ip_cidrs: String,
     #[serde(default)]
@@ -860,6 +874,8 @@ pub struct ActiveConnection {
     #[serde(default)]
     pub outbound: String,
     #[serde(default)]
+    pub is_direct: bool,
+    #[serde(default)]
     pub rule: String,
     #[serde(default)]
     pub process: String,
@@ -1271,4 +1287,20 @@ pub fn resolve_win_bridge_runtime_state(
     } else {
         WinBridgeState::Off
     }
+}
+
+#[test]
+fn routing_rule_toggle_preserves_imported_matchers_and_ownership() {
+    let value = serde_json::json!({
+        "id": 7, "originGroupId":4,"profileId":"__user__","userManaged":true,
+        "protocols":"tls,http", "domainRegexes":"^other[.]example.{0,2}$", "sourceIpCidrs":"192.0.2.0/24",
+        "invert":true,"network":"tcp,udp","outbound":"pg:PROXY","processPathRegexes":"^app[0-9]{1,3}$"
+    });
+    let mut rule: RoutingRule = serde_json::from_value(value.clone()).unwrap();
+    rule.enabled = false;
+    let saved = serde_json::to_value(rule).unwrap();
+    for (key, expected) in value.as_object().unwrap() {
+        assert_eq!(&saved[key], expected, "{key}");
+    }
+    assert!(saved.get("quickGroupId").is_none());
 }

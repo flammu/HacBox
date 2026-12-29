@@ -61,6 +61,8 @@ data class ProxyProfileEntity(
     val orderIndex: Int = 0,
     val createdAtMs: Long = System.currentTimeMillis(),
 ) {
+    fun displayAddress(): String = if (server.isBlank()) "—" else "$server:$serverPort"
+
     val protocolEnum: ProxyProtocol
         get() = runCatching { ProxyProtocol.valueOf(protocol) }.getOrDefault(ProxyProtocol.VLESS)
 }
@@ -83,6 +85,13 @@ data class RoutingRuleEntity(
     val ruleSets: String = "",       // comma separated sing-box rule-set tags e.g. geosite-cn, geoip-cn
     val originGroupId: Long = 0L,    // 0 = user/global rule; >0 = attached to FULL_CONFIG subscription
     val profileId: String = RoutingProfileEntity.DEFAULT_ID,
+    val domainRegexes: String = "",
+    val sourceIpCidrs: String = "",
+    val protocols: String = "",
+    val invert: Boolean = false,
+    val processPaths: String = "",
+    val processNames: String = "",
+    val processPathRegexes: String = "",
 ) {
     companion object {
         /** Marks a user-added override rule on a FULL_CONFIG subscription so refresh preserves it. */

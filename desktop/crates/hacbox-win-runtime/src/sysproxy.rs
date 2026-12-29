@@ -1700,6 +1700,23 @@ mod tests {
     }
 
     #[test]
+    fn manual_direct_rule_does_not_rewrite_proxy() {
+        let mut h = Harness::new();
+        let mut on = snap(CoreState::Running, true, 2080, false);
+        h.sync(&on);
+        h.finish(Ok(()));
+        let writes = h.async_calls.len();
+        on.rules.push(hacbox_core_client::RoutingRule {
+            enabled: true,
+            domain_suffixes: "campus.example".into(),
+            outbound: "direct".into(),
+            ..Default::default()
+        });
+        h.sync(&on);
+        assert_eq!(h.async_calls.len(), writes);
+    }
+
+    #[test]
     fn t11_bypass_only_change_uses_guarded_update() {
         let mut h = Harness::new();
         let on = snap(CoreState::Running, true, 2080, false);

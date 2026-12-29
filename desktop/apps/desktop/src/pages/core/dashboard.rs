@@ -2132,6 +2132,8 @@ fn resolve_dashboard_active_target<'a>(
                 ResolvedLocale::En => format!("{hops} hops"),
                 _ => format!("{hops} 跳"),
             }
+        } else if p.config.server.trim().is_empty() {
+            "--".to_string()
         } else {
             format!("{}:{}", p.config.server, p.config.server_port)
         };

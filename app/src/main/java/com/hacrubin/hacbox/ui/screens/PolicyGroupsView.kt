@@ -536,7 +536,7 @@ internal fun buildPolicyGroupDisplayModels(
                         val subLine = if (isChain && cfg != null) {
                             formatChainSummary(cfg)
                         } else {
-                            "${profile.server}:${profile.serverPort}"
+                            profile.displayAddress()
                         }
                         PolicyCandidateUi(
                             targetTag = mTag,

@@ -162,6 +162,34 @@ func sampleProfiles() []topology.ProfileInput {
 	}
 }
 
+func TestMissingGroupUsesFirstEligibleProxy(t *testing.T) {
+	profiles := sampleProfiles()[:2]
+	profiles[0].OrderIndex = 2
+	profiles[1].OrderIndex = 1
+	profiles = append(profiles, topology.ProfileInput{ID: 3, GroupID: 1, Protocol: "CUSTOM"},
+		topology.ProfileInput{ID: 4, GroupID: 1, Protocol: "SHADOWTLS"})
+	other := profiles[0]
+	other.ID, other.GroupID = 5, 2
+	req := topology.CompileRequest{
+		Profiles: append(profiles, other), PolicyGroupsEnabled: true, OutboundMode: "RULE",
+		PolicyGroups:  []topology.PolicyGroupInput{{Tag: "Pool", Type: "selector", MemberRefs: []string{"direct"}}},
+		RuleOutbounds: []string{"pg:lost"},
+	}
+	for _, tc := range []struct{ active, group, want int64 }{
+		{1, 1, 1}, {0, 1, 2}, {3, 1, 2}, {4, 1, 2}, {5, 1, 2}, {0, 0, 1}, {1, 9, 0},
+	} {
+		req.ActiveProfileID, req.ActiveGroupID = tc.active, tc.group
+		res, err := topology.Compile(req)
+		if tc.want == 0 {
+			if err == nil || !strings.Contains(err.Error(), "no active proxy") {
+				t.Fatalf("%+v: expected no proxy, got %v", tc, err)
+			}
+		} else if err != nil || res.TagToProfileID[res.RuleOutboundMap["pg:lost"]] != tc.want {
+			t.Fatalf("%+v: result=%+v err=%v", tc, res, err)
+		}
+	}
+}
+
 func TestMultiGroupCompileHotSwitchAndFallback(t *testing.T) {
 	profiles := sampleProfiles()
 	groups := []topology.PolicyGroupInput{
@@ -196,13 +224,13 @@ func TestMultiGroupCompileHotSwitchAndFallback(t *testing.T) {
 			OrderIndex: 2,
 		},
 		{
-			ID:         4,
-			Tag:        "故障转移",
-			Type:       "fallback",
-			MemberRefs: []string{"node:1", "node:2"},
-			IntervalSec: 600,
+			ID:             4,
+			Tag:            "故障转移",
+			Type:           "fallback",
+			MemberRefs:     []string{"node:1", "node:2"},
+			IntervalSec:    600,
 			IdleTimeoutSec: 1800,
-			OrderIndex: 3,
+			OrderIndex:     3,
 		},
 	}
 
@@ -224,7 +252,7 @@ func TestMultiGroupCompileHotSwitchAndFallback(t *testing.T) {
 	if res.RuleOutboundMap["proxy"] != "主选择" ||
 		res.RuleOutboundMap["pg:AI 服务"] != "AI 服务" ||
 		res.RuleOutboundMap["node:3"] != "node_3" ||
-		res.RuleOutboundMap["pg:deleted"] != "主选择" {
+		res.RuleOutboundMap["pg:deleted"] != "node_1" {
 		t.Fatalf("unexpected rule outbound map: %+v", res.RuleOutboundMap)
 	}
 	// Ensure info node (ID 4: "剩余流量: 99GB") was excluded and NOT compiled!
@@ -341,12 +369,12 @@ func TestChainCycleDetectionAndSharedMiddleHopCloning(t *testing.T) {
 
 func TestStripLeadingEmoji(t *testing.T) {
 	cases := map[string]string{
-		"🚀 节点选择":   "节点选择",
-		"⚡ 自动选择":   "自动选择",
-		"🤖 AI 服务":  "AI 服务",
-		"🇭🇰 香港节点":  "香港节点",
-		"主选择":      "主选择",
-		"🚀":        "🚀",
+		"🚀 节点选择":  "节点选择",
+		"⚡ 自动选择":  "自动选择",
+		"🤖 AI 服务": "AI 服务",
+		"🇭🇰 香港节点": "香港节点",
+		"主选择":     "主选择",
+		"🚀":       "🚀",
 	}
 	for in, want := range cases {
 		if got := topology.StripLeadingEmoji(in); got != want {

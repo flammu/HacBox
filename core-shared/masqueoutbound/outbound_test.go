@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
+	"github.com/miekg/dns"
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
@@ -39,6 +40,7 @@ import (
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/quic-go/quicvarint"
 	box "github.com/sagernet/sing-box"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
@@ -195,6 +197,11 @@ func startMasqueEchoServerWithProto(
 	}
 	t.Cleanup(func() { _ = udpConn.Close() })
 
+	return serveMasqueEcho(t, udpConn, srvCert, enableDatagrams, expectedProto, rejectStatus, seenProtos)
+}
+
+func serveMasqueEcho(t *testing.T, udpConn net.PacketConn, srvCert tls.Certificate, enableDatagrams bool, expectedProto string, rejectStatus int, seenProtos *[]string) int {
+	t.Helper()
 	var protoMu sync.Mutex
 	srv := &http3.Server{
 		EnableDatagrams: enableDatagrams,
@@ -280,6 +287,7 @@ func startMasqueEchoServerWithProto(
 					return false
 				}
 				c := gonet.NewUDPConn(&wq, ep)
+				serveDNS := req.ID().LocalPort == 53
 				go func() {
 					defer c.Close()
 					buf := make([]byte, 2048)
@@ -288,7 +296,20 @@ func startMasqueEchoServerWithProto(
 						if err != nil {
 							return
 						}
-						if _, err := c.Write(buf[:n]); err != nil {
+						payload := buf[:n]
+						if serveDNS {
+							var q dns.Msg
+							if q.Unpack(payload) != nil || len(q.Question) != 1 || q.Question[0].Name != "echo.example." {
+								return
+							}
+							reply := new(dns.Msg).SetReply(&q)
+							reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(198, 51, 100, 10)}}
+							payload, err = reply.Pack()
+							if err != nil {
+								return
+							}
+						}
+						if _, err := c.Write(payload); err != nil {
 							return
 						}
 					}
@@ -1014,5 +1035,94 @@ func testPendingHeaders(t *testing.T, started <-chan struct{}, port int, pub, tr
 		case <-time.After(2 * time.Second):
 			t.Fatal("header read was not interrupted")
 		}
+	}
+}
+
+// Drop the first client's Initial packets, including retransmissions. A new
+// QUIC connection has a new destination connection ID (RFC 9000 section 17).
+type dropFirstQUIC struct {
+	net.PacketConn
+	first []byte
+	seen  chan struct{}
+}
+
+func (c *dropFirstQUIC) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(b)
+		if err != nil || n < 6 || b[0]&0x80 == 0 || int(b[5])+6 > n {
+			return n, addr, err
+		}
+		id := b[6 : 6+int(b[5])]
+		if c.first == nil {
+			c.first = bytes.Clone(id)
+			close(c.seen)
+		}
+		if !bytes.Equal(id, c.first) {
+			return n, addr, err
+		}
+	}
+}
+
+func TestColdStartRetryAndDestinationDNS(t *testing.T) {
+	key, _, _ := generateECDSAPair(t)
+	_, pub, cert := generateECDSAPair(t)
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	drop := &dropFirstQUIC{PacketConn: socket, seen: make(chan struct{})}
+	port := serveMasqueEcho(t, drop, cert, true, "connect-ip", 405, nil)
+	client := newTestBox(t, map[string]any{
+		"log": map[string]any{"disabled": true},
+		"dns": map[string]any{"servers": []any{
+			map[string]any{"type": "hosts", "tag": "bootstrap", "predefined": map[string]string{"edge.example": "127.0.0.1"}},
+			// The destination answer is only available via DNS inside CONNECT-IP.
+			map[string]any{"type": "udp", "tag": "destination", "server": "198.51.100.10", "detour": "cold"},
+		}, "final": "destination", "strategy": "ipv4_only"},
+		"outbounds": []any{map[string]any{
+			"type": "masque", "tag": "cold", "server": "edge.example", "server_port": port, "domain_resolver": "bootstrap",
+			"private_key": key, "public_key": pub, "local_address": []string{"172.16.0.2/32"}, "uri": "https://masque.example/",
+			"tls": map[string]any{"enabled": true, "server_name": "masque.example"},
+		}},
+	})
+	out, _ := client.Outbound().Outbound("cold")
+	ctx, cancel := context.WithTimeout(context.Background(), C.DNSTimeout)
+	defer cancel()
+	dst := M.ParseSocksaddrHostPort("echo.example", 5353)
+	first, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		c, err := out.DialContext(first, N.NetworkUDP, dst)
+		if c != nil {
+			c.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-drop.seen:
+	case err := <-done:
+		t.Fatalf("no initial: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	stop()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("first waiter: %v", err)
+	}
+	conn, err := out.DialContext(ctx, N.NetworkUDP, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	conn.SetDeadline(deadline)
+	if _, err := conn.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 64)
+	if n, err := conn.Read(data); err != nil || string(data[:n]) != "first" {
+		t.Fatalf("echo after retry: %v", err)
 	}
 }

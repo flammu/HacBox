@@ -756,6 +756,8 @@ pub struct RuntimeController {
     sys_proxy: Arc<UserSessionSysProxy>,
     #[cfg(target_os = "linux")]
     service_session_proxy: AtomicBool,
+    connections_visible: AtomicBool,
+    connections_pending: AtomicBool,
     #[cfg(target_os = "windows")]
     session_watcher: Arc<Win32SessionEndWatcher>,
     sys_proxy_watcher: Arc<dyn SystemProxyWatcher>,
@@ -1078,6 +1080,8 @@ impl RuntimeController {
             sys_proxy: Arc::clone(&sys_proxy),
             #[cfg(target_os = "linux")]
             service_session_proxy: AtomicBool::new(false),
+            connections_visible: AtomicBool::new(false),
+            connections_pending: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             session_watcher: Arc::clone(&session_watcher),
             sys_proxy_watcher: Arc::clone(&sys_proxy_watcher),
@@ -1415,6 +1419,21 @@ impl RuntimeController {
         }
     }
 
+    fn request_connections(&self) {
+        if self.connections_visible.load(Ordering::Acquire)
+            && self.egress_core.lock().unwrap().app_foreground
+            && self
+                .latest_snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|snap| snap.status.state == CoreState::Running)
+            && !self.connections_pending.swap(true, Ordering::AcqRel)
+        {
+            let _ = self.bus.send(AppCommand::RefreshConnections);
+        }
+    }
+
     fn handle_core_event(self: &Arc<Self>, event: CoreEvent) {
         match event {
             CoreEvent::StateSync(snap) => {
@@ -1498,6 +1517,7 @@ impl RuntimeController {
                 // when the Dashboard is actively visible in the foreground; otherwise buffer ticks
                 // until the user returns to Dashboard.
                 self.live_stats.publish(&stats);
+                self.request_connections();
                 let needs_dashboard_ui = {
                     let guard = self.egress_core.lock().unwrap();
                     guard.app_foreground && guard.dashboard_visible
@@ -2474,10 +2494,20 @@ impl RuntimeController {
             }
 
             // Routing & RuleSets
-            AppCommand::SaveRoutingRule(rule) => match self.core.rule_save(&rule) {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
-            },
+            AppCommand::SaveRoutingRule(rule) => {
+                let result = self.core.rule_save(&rule);
+                let error = match result {
+                    Ok(snap) => {
+                        self.publish_snapshot(snap);
+                        self.request_connections();
+                        None
+                    }
+                    Err(e) => Some(e.to_string()),
+                };
+                self.app_handle.update(move |st, _| {
+                    st.finish_rule_save(&rule, error.as_deref());
+                });
+            }
             AppCommand::SwapRoutingRules(rule_a, rule_b) => {
                 match self.core.rule_swap_order(&rule_a, &rule_b) {
                     Ok(snap) => self.publish_snapshot(snap),
@@ -2908,26 +2938,37 @@ impl RuntimeController {
                     Err(e) => self.toast(ToastTone::Error, e.to_string()),
                 }
             }
-            AppCommand::RefreshConnections => match self.core.connections_list() {
-                Ok(conns) => {
+            AppCommand::ConnectionsVisibilityChanged(visible) => {
+                self.connections_visible.store(visible, Ordering::Release);
+                if visible {
+                    self.request_connections();
+                }
+            }
+            AppCommand::RefreshConnections => {
+                if self.connections_visible.load(Ordering::Acquire)
+                    && let Ok(conns) = self.core.connections_list()
+                {
                     self.app_handle.update(move |st, _| {
-                        st.connections = conns;
+                        if st.page == NavPage::Connections && st.status.state == CoreState::Running
+                        {
+                            st.connections = conns;
+                        }
                     });
                 }
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
-            },
+                self.connections_pending.store(false, Ordering::Release);
+            }
             AppCommand::CloseConnection(id) => {
                 if let Err(e) = self.core.connections_close(&id) {
                     self.toast(ToastTone::Error, e.to_string());
                 } else {
-                    let _ = self.bus.send(AppCommand::RefreshConnections);
+                    self.request_connections();
                 }
             }
             AppCommand::CloseAllConnections => {
                 if let Err(e) = self.core.connections_close_all() {
                     self.toast(ToastTone::Error, e.to_string());
                 } else {
-                    let _ = self.bus.send(AppCommand::RefreshConnections);
+                    self.request_connections();
                 }
             }
             AppCommand::SetLogStream(enabled) => {

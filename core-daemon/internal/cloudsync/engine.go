@@ -1105,6 +1105,18 @@ func normalizeRoutingForHash(in routingData) routingData {
 		if a.DomainKeywords != b.DomainKeywords {
 			return a.DomainKeywords < b.DomainKeywords
 		}
+		if a.Invert != b.Invert {
+			return !a.Invert
+		}
+		if a.Protocols != b.Protocols {
+			return a.Protocols < b.Protocols
+		}
+		if a.SourceIpCidrs != b.SourceIpCidrs {
+			return a.SourceIpCidrs < b.SourceIpCidrs
+		}
+		if a.DomainRegexes != b.DomainRegexes {
+			return a.DomainRegexes < b.DomainRegexes
+		}
 		if a.IpCidrs != b.IpCidrs {
 			return a.IpCidrs < b.IpCidrs
 		}
@@ -3606,20 +3618,8 @@ func (r preservedNodeReconciliation) reconcileFinal(ref string) string {
 	return "block"
 }
 func (r preservedNodeReconciliation) reconcileRuleOutbound(outbound string) string {
-	trimmed := strings.TrimSpace(outbound)
-	rest, ok := strings.CutPrefix(trimmed, "node:")
-	if !ok {
-		return outbound
-	}
-	id, err := strconv.ParseInt(rest, 10, 64)
-	if err != nil || id <= 0 {
-		return outbound
-	}
-	nextID, ok := r.confirmed[id]
-	if !ok {
-		return "proxy"
-	}
-	return "node:" + strconv.FormatInt(nextID, 10)
+	// An unconfirmed node must not inherit a selector that can point to direct.
+	return r.reconcileFinal(topology.CanonicalRuleTarget(outbound))
 }
 
 func (r preservedNodeReconciliation) reconcilePolicyGroup(pg model.PolicyGroup, groupRec *preservedGroupReconciliation) model.PolicyGroup {

@@ -18,8 +18,10 @@ import (
 )
 
 type ParsedProxy struct {
-	Name   string
-	Config model.ProxyConfig
+	DialerProxyName  string
+	DialerProxyIndex *int
+	Name             string
+	Config           model.ProxyConfig
 }
 
 func ParseShareLink(raw string) (*ParsedProxy, bool) {

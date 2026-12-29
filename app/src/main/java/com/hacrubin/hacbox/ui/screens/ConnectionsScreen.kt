@@ -87,9 +87,9 @@ data class QuickRouteRequest(
 
 // Match the exact normalized host rather than guessing a 2-label suffix
 // (which can collapse to public/private suffixes like com.br, co.in, or github.io).
-private fun extractDefaultDomainSuffix(rawHost: String): String {
+private fun quickRouteHost(rawHost: String): String {
     val host = rawHost.trim().trimEnd('.').lowercase()
-    if (host.isEmpty() || host.contains(':')) return ""
+    if (host.isEmpty() || host.any { it in ":,;\n\r" }) return ""
     val parts = host.split('.').filter { it.isNotEmpty() }
     if (parts.size < 2) return ""
     if (parts.all { it.all(Char::isDigit) }) return ""
@@ -235,7 +235,7 @@ fun ConnectionsScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                                 val canQuickRoute = onQuickRoute != null &&
-                                    (conn.process.isNotBlank() || extractDefaultDomainSuffix(conn.domain).isNotBlank())
+                                    (conn.process.isNotBlank() || quickRouteHost(conn.domain).isNotBlank())
                                 if (canQuickRoute) {
                                     IconButton(
                                         onClick = { quickRouteTarget = conn },
@@ -265,7 +265,10 @@ fun ConnectionsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 TagChip(conn.network.uppercase())
-                                TagChip(conn.outbound.ifBlank { "direct" })
+                                TagChip(conn.outbound.ifBlank { if (conn.isDirect) "direct" else "—" })
+                                if (conn.isDirect && conn.outbound.isNotBlank() && !conn.outbound.equals("direct", true)) {
+                                    TagChip(strings.outboundDirectLabel)
+                                }
                                 if (conn.protocol.isNotBlank()) TagChip(conn.protocol)
                                 if (conn.process.isNotBlank()) {
                                     Text(
@@ -332,13 +335,13 @@ fun ConnectionsScreen(
     val routeConn = quickRouteTarget
     if (routeConn != null && onQuickRoute != null) {
         val pkgName = routeConn.process.trim()
-        val domainSuffix = remember(routeConn.domain) { extractDefaultDomainSuffix(routeConn.domain) }
+        val routeHost = remember(routeConn.domain) { quickRouteHost(routeConn.domain) }
         val hasApp = pkgName.isNotBlank()
-        val hasDomain = domainSuffix.isNotBlank()
-        var matchByApp by remember(routeConn.id) { mutableStateOf(hasApp) }
+        val hasDomain = routeHost.isNotBlank()
+        var matchByApp by remember(routeConn.id) { mutableStateOf(hasApp && !hasDomain) }
         var selectedOutbound by remember(routeConn.id) {
             mutableStateOf(
-                if (routeConn.outbound.equals("direct", ignoreCase = true)) "proxy" else "direct",
+                if (routeConn.isDirect || routeConn.outbound.equals("direct", ignoreCase = true)) "proxy" else "direct",
             )
         }
         var appFriendlyName by remember(pkgName) {
@@ -363,8 +366,8 @@ fun ConnectionsScreen(
                 }
             }
         }
-        val matchValue = if (matchByApp) pkgName else domainSuffix
-        val ruleTitle = if (matchByApp) appFriendlyName else domainSuffix
+        val matchValue = if (matchByApp) pkgName else routeHost
+        val ruleTitle = if (matchByApp) appFriendlyName else routeHost
         val targets = remember(policyGroups, strings, stripGroupEmojis) {
             buildList {
                 add("proxy" to strings.outboundProxyLabel)
@@ -392,7 +395,7 @@ fun ConnectionsScreen(
                 }
                 quickRouteTarget = null
             },
-            confirmEnabled = matchValue.isNotBlank(),
+            confirmEnabled = matchValue.isNotBlank() && targets.any { it.first == selectedOutbound },
             actionMode = PrismDialogActionMode.HEADER_CHECK,
         ) {
             Column(
@@ -415,7 +418,7 @@ fun ConnectionsScreen(
                 ) {
                     Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
                         Text(
-                            text = if (matchByApp) appFriendlyName else domainSuffix,
+                            text = if (matchByApp) appFriendlyName else routeHost,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSurface,

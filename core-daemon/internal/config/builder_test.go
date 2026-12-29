@@ -642,8 +642,20 @@ func TestMissingNonDirectRuleSetFailsClosedUnderDirectFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build config with android-only package rule: %v", err)
 	}
-	if strings.Contains(outJSON, "android-only.example.org") {
-		t.Fatalf("expected Android-only package+domain rule not to be broadened on desktop: %s", outJSON)
+	var built struct {
+		Route json.RawMessage
+		DNS   struct{ Rules []map[string]any }
+	}
+	if err := json.Unmarshal([]byte(outJSON), &built); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(built.Route), "android-only.example.org") {
+		t.Fatal("Android-only package rule became a desktop route")
+	}
+	for _, row := range built.DNS.Rules {
+		if strings.Contains(fmt.Sprint(row["domain"]), "android-only.example.org") {
+			t.Fatalf("Android-only domain became a desktop DNS rule: %v", row)
+		}
 	}
 
 	// A package/process-scoped UDP:443 block rule must never expand into a global QUIC block in GLOBAL mode.

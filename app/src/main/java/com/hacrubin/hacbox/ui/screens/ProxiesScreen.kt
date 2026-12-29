@@ -675,7 +675,7 @@ fun ProxiesScreen(
                                     ""
                                 }
                                 if (gridColumns == 1 || isChainProfile) {
-                                    val subText = if (isChainProfile) chainSubText else "${profile.server}:${profile.serverPort}"
+                                    val subText = if (isChainProfile) chainSubText else profile.displayAddress()
                                     if (subText.isNotBlank()) {
                                         Spacer(Modifier.height(2.dp))
                                         FlagSafeText(

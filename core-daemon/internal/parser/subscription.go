@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -276,7 +277,7 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 	// 1. JSON (sing-box config, V2Ray config/array, or SIP008 array)
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		if res := parseJSONPayload(trimmed, nodesOnly); len(res) > 0 {
-			return deduplicateNames(res)
+			return finalizeNodes(res)
 		}
 	}
 
@@ -297,7 +298,7 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 	// 3. Clash / Mihomo YAML
 	if strings.Contains(trimmed, "proxies:") {
 		if res := parseClashYAML(trimmed); len(res) > 0 {
-			return deduplicateNames(res)
+			return finalizeNodes(res)
 		}
 	}
 
@@ -316,12 +317,12 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 		cleanDec := strings.TrimSpace(strings.TrimPrefix(dec, "\uFEFF"))
 		if strings.HasPrefix(cleanDec, "{") || strings.HasPrefix(cleanDec, "[") {
 			if res := parseJSONPayload(cleanDec, nodesOnly); len(res) > 0 {
-				return deduplicateNames(res)
+				return finalizeNodes(res)
 			}
 		}
 		if strings.Contains(cleanDec, "proxies:") {
 			if res := parseClashYAML(cleanDec); len(res) > 0 {
-				return deduplicateNames(res)
+				return finalizeNodes(res)
 			}
 		}
 		for _, line := range strings.Split(cleanDec, "\n") {
@@ -372,6 +373,7 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 			if !ok {
 				continue
 			}
+			before := len(res.proxies)
 			epType := strings.ToLower(strings.TrimSpace(strVal(ep["type"])))
 			switch epType {
 			case "openconnect":
@@ -407,8 +409,12 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 					res.hasUnknownCustom = true
 				}
 			}
+			if len(res.proxies) > before {
+				res.proxies[before].DialerProxyName = strings.TrimSpace(strVal(ep["detour"]))
+			}
 		}
 	}
+	directTags := make(map[string]bool)
 	if obs, ok := doc["outbounds"].([]any); ok {
 		for _, obRaw := range obs {
 			ob, ok := obRaw.(map[string]any)
@@ -416,6 +422,11 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 				continue
 			}
 			obType := strings.ToLower(strings.TrimSpace(strVal(ob["type"])))
+			if obType == "direct" {
+				if tag := strings.TrimSpace(strVal(ob["tag"])); tag != "" {
+					directTags[tag] = true
+				}
+			}
 			if isRoutingSingBoxOutboundType(obType) {
 				continue
 			}
@@ -433,6 +444,21 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 				res.hasUnknownCustom = true
 			}
 		}
+	}
+	if len(directTags) > 0 && len(res.proxies) > 0 {
+		filtered := res.proxies[:0]
+		for _, p := range res.proxies {
+			if directTags[p.DialerProxyName] {
+				// A named direct outbound cannot supply an omitted destination.
+				if strings.TrimSpace(p.Config.Server) == "" {
+					res.rejectedKnown++
+					continue
+				}
+				p.DialerProxyName = ""
+			}
+			filtered = append(filtered, p)
+		}
+		res.proxies = filtered
 	}
 	return res
 }
@@ -1003,7 +1029,8 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	case "direct", "block", "dns", "selector", "urltest", "":
 		return nil, false
 	}
-	server := strVal(ob["server"])
+	server := strings.TrimSpace(strVal(ob["server"]))
+	omitted := subscription.OmittedDetourAddress(ob)
 	rawPort, hasExplicitPort := ob["server_port"]
 	port := intVal(rawPort, 0)
 	if hasExplicitPort && (port < 1 || port > 65535) && t != "hysteria2" && t != "mieru" {
@@ -1019,7 +1046,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	if port <= 0 && t == "mieru" {
 		port = parseFirstPortFromPortsSpec(strVal(ob["port_range"]))
 	}
-	if port <= 0 {
+	if port <= 0 && !omitted {
 		if hasExplicitPort || t == "hysteria2" && !hasRealm && len(anyToStringSlice(ob["server_ports"])) == 0 {
 			return nil, false
 		}
@@ -1029,14 +1056,20 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 			port = 443
 		}
 	}
-	if server == "" || port < 1 || port > 65535 {
+	if !omitted && (server == "" || port < 1 || port > 65535) {
 		return nil, false
 	}
 	cfg := model.DefaultProxyConfig()
 	cfg.Server = server
 	cfg.ServerPort = port
 	cfg.TCPOnly = subscription.SingBoxTCPOnly(ob["network"])
-	name := firstNonEmpty(strVal(ob["tag"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
+	name := strings.TrimSpace(strVal(ob["tag"]))
+	if name == "" {
+		name = strings.ToUpper(t)
+		if server != "" {
+			name += fmt.Sprintf(" %s:%d", server, port)
+		}
+	}
 
 	switch t {
 	case "vless":
@@ -1264,7 +1297,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 			cfg.TransportHost = hosts[0]
 		}
 	}
-	return &ParsedProxy{Name: name, Config: cfg}, true
+	return &ParsedProxy{Name: name, Config: cfg, DialerProxyName: strings.TrimSpace(strVal(ob["detour"]))}, true
 }
 
 func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
@@ -1583,7 +1616,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 	if !ok {
 		return nil, false
 	}
-	return &ParsedProxy{Name: p.Name, Config: model.FromTopologyConfig(p.Config)}, true
+	return &ParsedProxy{Name: p.Name, Config: model.FromTopologyConfig(p.Config), DialerProxyName: p.DialerProxyName}, true
 }
 
 func parseFirstPortFromPortsSpec(spec string) int {
@@ -1665,4 +1698,30 @@ func deduplicateNames(items []ParsedProxy) []ParsedProxy {
 		out[i] = it
 	}
 	return out
+}
+
+// Bind original names before display-name de-duplication. A missing or
+// circular upstream must never turn a dependent node into a direct dial.
+func finalizeNodes(nodes []ParsedProxy) []ParsedProxy {
+	if !slices.ContainsFunc(nodes, func(p ParsedProxy) bool { return p.DialerProxyName != "" }) {
+		return deduplicateNames(nodes)
+	}
+	b := &subscription.ParsedBundle{Proxies: make([]subscription.ParsedProxy, 0, len(nodes))}
+	for _, n := range nodes {
+		b.Proxies = append(b.Proxies, subscription.ParsedProxy{Name: n.Name, DialerProxyName: n.DialerProxyName, Config: n.Config.TopologyConfig()})
+	}
+	if err := subscription.ResolveNodeDetours(b); err != nil {
+		subscription.PruneBrokenDetourNodes(b)
+		if subscription.ResolveNodeDetours(b) != nil {
+			return nil
+		}
+		nodes = make([]ParsedProxy, len(b.Proxies))
+		for i, n := range b.Proxies {
+			nodes[i] = ParsedProxy{Name: n.Name, Config: model.FromTopologyConfig(n.Config), DialerProxyName: n.DialerProxyName}
+		}
+	}
+	for i, n := range b.Proxies {
+		nodes[i].DialerProxyIndex = n.DialerProxyIndex
+	}
+	return deduplicateNames(nodes)
 }

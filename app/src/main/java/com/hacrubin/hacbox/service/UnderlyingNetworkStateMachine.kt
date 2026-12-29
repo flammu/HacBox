@@ -112,7 +112,6 @@ internal class UnderlyingNetworkStateMachine {
 
     fun reset() {
         seedInitial(null)
-        hasBeenOffline = false
     }
 
     fun seedInitial(snapshot: UnderlyingNetworkSnapshot?) {
@@ -120,7 +119,8 @@ internal class UnderlyingNetworkStateMachine {
         activeHandle = snapshot?.handle
         cellularSuspended = snapshot?.cellularSuspended == true
         hasObservedBaseline = snapshot != null
-        hasBeenOffline = snapshot == null
+        // An unknown startup network is not a confirmed loss.
+        hasBeenOffline = false
         lastInterfaceName = snapshot?.interfaceName.orEmpty()
         lastDnsServers = link?.dnsServers.orEmpty()
         lastIpv4Addresses = link?.ipv4Addresses.orEmpty()
@@ -181,7 +181,7 @@ internal class UnderlyingNetworkStateMachine {
             )
         }
 
-        val wasOffline = hasBeenOffline || prevHandle == null
+        val wasOffline = hasBeenOffline
         val shouldReset = hasObservedBaseline || hasBeenOffline
         seedInitial(snapshot)
 
@@ -202,6 +202,7 @@ internal class UnderlyingNetworkStateMachine {
             return UnderlyingNetworkDecision()
         }
         seedInitial(null)
+        hasBeenOffline = true
         return UnderlyingNetworkDecision(
             clearUnderlying = true,
             shouldPauseNetwork = true,

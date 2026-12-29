@@ -1599,7 +1599,9 @@ class CoreController(
                     cfg.protocol == ProxyProtocol.CHAIN ||
                     cfg.detourRef.isNotBlank()
             }.map { it.first }
-            val standardPairs = decodedList.filter { (_, cfg) ->
+            val wrappers = decodedList.mapNotNullTo(hashSetOf()) { HacBoxRepository.detourNodeId(it.second) }
+            val standardPairs = decodedList.filter { (profile, cfg) ->
+                !(cfg.protocol == ProxyProtocol.SHADOWTLS && profile.id in wrappers) &&
                 cfg.protocol != ProxyProtocol.CUSTOM &&
                     cfg.protocol != ProxyProtocol.CHAIN &&
                     cfg.detourRef.isBlank()

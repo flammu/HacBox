@@ -591,6 +591,7 @@ interface HacBoxStrings {
     val connRouteByApp: String
     val connRouteByDomain: String
     val connRouteTargetLabel: String
+    val ruleReloadFailed: String
     val connRouteAdded: (String) -> String
     val ruleSetsManagerTitle: String
     val ruleSetsInstalledSection: String
@@ -1416,6 +1417,7 @@ object StringsZhCn : HacBoxStrings {
     override val connRouteByApp = "按应用"
     override val connRouteByDomain = "按域名"
     override val connRouteTargetLabel = "目标出站"
+    override val ruleReloadFailed = "规则已保存，内核未确认应用"
     override val connRouteAdded: (String) -> String = { "已添加分流规则：$it" }
     override val ruleSetsManagerTitle = "规则集管理"
     override val ruleSetsInstalledSection = "已安装规则集"
@@ -2178,6 +2180,7 @@ object StringsZhTw : HacBoxStrings {
     override val connRouteByApp = "按應用"
     override val connRouteByDomain = "按網域"
     override val connRouteTargetLabel = "目標出站"
+    override val ruleReloadFailed = "規則已儲存，核心未確認套用"
     override val connRouteAdded: (String) -> String = { "已新增分流規則：$it" }
     override val ruleSetsManagerTitle = "規則集管理"
     override val ruleSetsInstalledSection = "已安裝規則集"
@@ -2940,6 +2943,7 @@ object StringsEn : HacBoxStrings {
     override val connRouteByApp = "By App"
     override val connRouteByDomain = "By Domain"
     override val connRouteTargetLabel = "Target Outbound"
+    override val ruleReloadFailed = "Rule saved. The core has not confirmed the change."
     override val connRouteAdded: (String) -> String = { "Routing rule added: $it" }
     override val ruleSetsManagerTitle = "Rule Sets"
     override val ruleSetsInstalledSection = "Installed Rule Sets"

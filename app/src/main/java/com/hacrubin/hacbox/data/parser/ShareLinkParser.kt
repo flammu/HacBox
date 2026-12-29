@@ -19,6 +19,8 @@ import java.util.Base64
 data class ParsedProxy(
     val name: String,
     val config: ProxyConfig,
+    val dialerProxyName: String = "",
+    val dialerProxyIndex: Int? = null,
 )
 
 object ShareLinkParser {

@@ -109,6 +109,7 @@ type ConnectionSnapshot struct {
 	Destination string `json:"destination"`
 	Domain      string `json:"domain"`
 	Protocol    string `json:"protocol"`
+	IsDirect    bool   `json:"isDirect"`
 	Outbound    string `json:"outbound"`
 	Rule        string `json:"rule"`
 	Process     string `json:"process"`
@@ -499,6 +500,7 @@ func (t *trafficTracker) ConnectionsJson() string {
 			Domain:      entry.domain,
 			Protocol:    entry.protocol,
 			Outbound:    entry.outbound,
+			IsDirect:    entry.isDirect || isDirectOutbound(entry.outbound),
 			Rule:        entry.rule,
 			Process:     entry.process,
 			StartTimeMs: entry.startTimeMs,

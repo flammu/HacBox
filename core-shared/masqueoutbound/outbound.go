@@ -46,6 +46,7 @@ import (
 	congestion_meta1 "github.com/sagernet/sing-quic/congestion_meta1"
 	congestion_meta2 "github.com/sagernet/sing-quic/congestion_meta2"
 	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
@@ -57,6 +58,9 @@ import (
 
 const (
 	TypeMasque = "masque"
+
+	// Two attempts leave time for DNS over the new tunnel (sing-box: 10s).
+	h3AttemptTimeout = 4 * time.Second
 
 	DefaultCloudflareSNI = "consumer-masque.cloudflareclient.com"
 	DefaultCloudflareURI = "https://cloudflareaccess.com"
@@ -118,7 +122,6 @@ type Outbound struct {
 	logger            logger.ContextLogger
 	dialer            N.Dialer
 	dnsRouter         adapter.DNSRouter
-	queryOpts         adapter.DNSQueryOptions
 	serverAddr        M.Socksaddr
 	tlsConfig         *tls.Config
 	connectURI        string
@@ -220,11 +223,6 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	}
 
 	dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
-	var queryOpts adapter.DNSQueryOptions
-	if rd, ok := outboundDialer.(dialer.ResolveDialer); ok {
-		queryOpts = rd.QueryOptions()
-	}
-
 	networks := options.Network.Build()
 	if len(networks) == 0 {
 		networks = []string{N.NetworkTCP, N.NetworkUDP}
@@ -236,7 +234,6 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 		logger:            logger,
 		dialer:            outboundDialer,
 		dnsRouter:         dnsRouter,
-		queryOpts:         queryOpts,
 		serverAddr:        options.ServerOptions.Build(),
 		tlsConfig:         tlsCfg,
 		connectURI:        connectURI,
@@ -271,6 +268,9 @@ func (h *Outbound) resetTunnel(closing bool) {
 	t, attempt := h.tunnel, h.dialing
 	h.tunnel, h.dialing = nil, nil
 	h.mu.Unlock()
+	if !closing && (attempt != nil || t != nil) {
+		h.logger.Info("masque: network reset, pending handshake=", attempt != nil, ", active tunnel=", t != nil)
+	}
 	if attempt != nil {
 		attempt.cancel()
 	}
@@ -283,6 +283,9 @@ func (h *Outbound) resetTunnel(closing bool) {
 // tunnel under the lock because the network may change as a waiter wakes up.
 func (h *Outbound) ensureTunnel(ctx context.Context) (*masqueTunnel, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		h.mu.Lock()
 		if h.closed {
 			h.mu.Unlock()
@@ -295,7 +298,11 @@ func (h *Outbound) ensureTunnel(ctx context.Context) (*masqueTunnel, error) {
 		}
 		attempt := h.dialing
 		if attempt == nil {
-			dialCtx, cancel := context.WithTimeout(h.ctx, 20*time.Second)
+			budget := 2 * h3AttemptTimeout
+			if h.transport == "h2" {
+				budget = 20 * time.Second
+			}
+			dialCtx, cancel := context.WithTimeout(h.ctx, budget)
 			attempt = &dialAttempt{done: make(chan struct{}), cancel: cancel}
 			h.dialing = attempt
 			old := h.tunnel
@@ -350,21 +357,43 @@ func (h *Outbound) dialTunnel(ctx context.Context) (*masqueTunnel, error) {
 	if h.transport == "h2" {
 		return h.dialTunnelH2(ctx)
 	}
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		t, err := h.dialTunnelH3(ctx)
+	for attempt := 1; ; attempt++ {
+		start := time.Now()
+		dialCtx, cancel := context.WithTimeout(ctx, h3AttemptTimeout)
+		tunnel, err := h.dialTunnelH3(dialCtx)
+		timedOut := errors.Is(dialCtx.Err(), context.DeadlineExceeded)
+		cancel()
 		if err == nil {
-			return t, nil
+			h.logger.DebugContext(ctx, "masque: HTTP/3 ready, attempt=", attempt, ", elapsed=", time.Since(start))
+			return tunnel, nil
 		}
-		if isTLSAccessDenied(err) {
+		// Peer errors can contain arbitrary text, including credentials.
+		reason := fmt.Sprintf("%T", err)
+		var transportErr *quic.TransportError
+		var idle *quic.IdleTimeoutError
+		var handshake *quic.HandshakeTimeoutError
+		if errors.As(err, &idle) {
+			reason = "QUIC idle timeout"
+		} else if errors.As(err, &handshake) {
+			reason = "QUIC handshake timeout"
+		} else if timedOut || errors.Is(err, context.DeadlineExceeded) {
+			reason = "timeout"
+		} else if errors.Is(err, context.Canceled) {
+			reason = "canceled"
+		} else if errors.As(err, &transportErr) {
+			reason = transportErr.ErrorCode.String()
+		}
+		denied := isTLSAccessDenied(err)
+		retryable := timedOut || idle != nil || handshake != nil || (transportErr != nil && transportErr.ErrorCode == quic.ProtocolViolation)
+		retry := ctx.Err() == nil && attempt == 1 && !denied && retryable
+		h.logger.WarnContext(ctx, "masque: HTTP/3 failed, attempt=", attempt, ", elapsed=", time.Since(start), ", reason=", reason, ", retry=", retry)
+		if denied {
 			return nil, E.Cause(err, "masque: TLS client key rejected (verify key enrollment)")
 		}
-		lastErr = err
-		if !isRetryableHTTP3ConnectFailure(err) {
-			break
+		if !retry {
+			return nil, err
 		}
 	}
-	return nil, lastErr
 }
 
 func isTLSAccessDenied(err error) bool {
@@ -374,13 +403,14 @@ func isTLSAccessDenied(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "tls: access denied")
 }
 
-func isRetryableHTTP3ConnectFailure(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "PROTOCOL_VIOLATION")
+// Expose UDP socket capabilities to quic-go but always close through the
+// sing-box connection manager. Never unwrap a detour or a traffic counter.
+type trackedUDPConn struct {
+	*net.UDPConn
+	owner net.PacketConn
 }
+
+func (c *trackedUDPConn) Close() error { return c.owner.Close() }
 
 // connectedPacketConn adapts a connected packet-oriented net.Conn to net.PacketConn
 // so quic.Transport can enforce ConnectionIDLength=20 even over sing-box detours.
@@ -400,19 +430,20 @@ func (c *connectedPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 
 func (h *Outbound) openQUICPacketConn(ctx context.Context) (net.PacketConn, net.Addr, error) {
 	dialCtx := adapter.ContextForMultiplexSession(ctx)
-	// Prefer a raw unconnected *net.UDPConn when the server is already an IP so
-	// quic-go enables DF/DPLPMTUD/ECN/GSO optimizations directly on the socket.
-	if h.serverAddr.IsIP() {
-		if pc, err := h.dialer.ListenPacket(dialCtx, h.serverAddr); err == nil {
-			if udpConn, ok := pc.(*net.UDPConn); ok {
-				remote := &net.UDPAddr{
-					IP:   h.serverAddr.Addr.Unmap().AsSlice(),
-					Port: int(h.serverAddr.Port),
-				}
-				return udpConn, remote, nil
-			}
-			_ = pc.Close()
+	if _, direct := h.dialer.(*dialer.DefaultDialer); direct && h.serverAddr.IsIP() {
+		pc, err := h.dialer.ListenPacket(dialCtx, h.serverAddr)
+		if err != nil {
+			return nil, nil, E.Cause(err, "masque: listen UDP")
 		}
+		if wrapper, ok := pc.(interface {
+			N.ReaderWithUpstream
+			N.WriterWithUpstream
+		}); ok && wrapper.ReaderReplaceable() && wrapper.WriterReplaceable() {
+			if udp, ok := common.Cast[*net.UDPConn](pc); ok {
+				pc = &trackedUDPConn{UDPConn: udp, owner: pc}
+			}
+		}
+		return pc, h.serverAddr.UDPAddr(), nil
 	}
 	rawConn, err := h.dialer.DialContext(dialCtx, N.NetworkUDP, h.serverAddr)
 	if err != nil {
@@ -451,15 +482,18 @@ func (h *Outbound) dialTunnelH3(ctx context.Context) (*masqueTunnel, error) {
 		InitialPacketSize:       h.initialQUICPacketSize(),
 		KeepAlivePeriod:         h.keepAlive,
 		MaxIdleTimeout:          60 * time.Second,
-		HandshakeIdleTimeout:    10 * time.Second,
+		HandshakeIdleTimeout:    3 * time.Second,
 		DisablePathMTUDiscovery: false,
 	}
+	start := time.Now()
 	quicConn, err := qtr.Dial(ctx, remoteAddr, h.tlsConfig.Clone(), qCfg)
 	if err != nil {
+		h.logger.DebugContext(ctx, "masque: QUIC handshake failed after ", time.Since(start))
 		_ = qtr.Close()
 		_ = pc.Close()
 		return nil, E.Cause(err, "masque: QUIC handshake")
 	}
+	h.logger.DebugContext(ctx, "masque: QUIC handshake completed in ", time.Since(start))
 	applyCongestionControl(quicConn, h.congestionControl)
 
 	h3Tr := &http3.Transport{
@@ -715,26 +749,17 @@ func (h *Outbound) resolveDest(ctx context.Context, dst M.Socksaddr, t *masqueTu
 	if dst.IsIP() {
 		return dst, nil
 	}
-	var (
-		addrs []netip.Addr
-		err   error
-	)
-	if h.dnsRouter != nil {
-		addrs, err = h.dnsRouter.Lookup(ctx, dst.Fqdn, h.queryOpts)
-		if err != nil {
-			return M.Socksaddr{}, E.Cause(err, "masque: resolve ", dst.Fqdn)
-		}
-		if len(addrs) == 0 {
-			return M.Socksaddr{}, E.Cause(errors.New("no IP records"), "masque: resolve ", dst.Fqdn)
-		}
-	} else {
-		addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip", dst.Fqdn)
-		if err != nil || len(addrs) == 0 {
-			if err == nil {
-				err = errors.New("no IP records")
-			}
-			return M.Socksaddr{}, E.Cause(err, "masque: resolve ", dst.Fqdn)
-		}
+	// Only the dialer resolves the MASQUE server. Destination queries must
+	// follow DNS routing and must not fall back to the OS resolver.
+	if h.dnsRouter == nil {
+		return M.Socksaddr{}, errors.New("masque: missing DNS router")
+	}
+	addrs, err := h.dnsRouter.Lookup(ctx, dst.Fqdn, adapter.DNSQueryOptions{})
+	if err != nil {
+		return M.Socksaddr{}, E.Cause(err, "masque: resolve ", dst.Fqdn)
+	}
+	if len(addrs) == 0 {
+		return M.Socksaddr{}, E.New("masque: no IP records for ", dst.Fqdn)
 	}
 	for _, a := range addrs {
 		a = a.Unmap()

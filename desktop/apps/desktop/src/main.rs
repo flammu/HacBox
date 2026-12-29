@@ -1040,6 +1040,8 @@ fn main() {
     // Register native OS app identity and brand icon (Windows taskbar/titlebar/Alt+Tab + Linux
     // Wayland/X11 window icon) before `App::run` so OS surfaces never fall back to a default icon.
     rune::set_app_id(SINGLE_INSTANCE_ID);
+    // macOS uses CFBundleIconFile. Decoding an NSImage here would precede AppKit startup.
+    #[cfg(not(target_os = "macos"))]
     if let Err(err) = rune::set_app_icon(include_bytes!("../../../build/icon.png").to_vec()) {
         eprintln!("[hacbox-desktop] set_app_icon warning: {err}");
         #[cfg(target_os = "windows")]
@@ -1148,9 +1150,22 @@ fn main() {
         }
     });
 
-    handle.set_color_scheme(map_color_scheme("SYSTEM"));
-    let ctrl = RuntimeController::start(handle, bus, cmd_rx, services, launch, live_stats);
-    let _ = RUNTIME_CTRL.set(Arc::clone(&ctrl));
+    // The tray needs an initialized AppKit connection to the window server. Rune drains
+    // queued updates on the main thread after launch, including for a windowless login.
+    #[cfg(target_os = "macos")]
+    let ui = handle.clone();
+    let start_runtime = move || {
+        handle.set_color_scheme(map_color_scheme("SYSTEM"));
+        let ctrl = RuntimeController::start(handle, bus, cmd_rx, services, launch, live_stats);
+        let _ = RUNTIME_CTRL.set(ctrl);
+    };
+    #[cfg(target_os = "macos")]
+    ui.update_if(move |_, _| {
+        start_runtime();
+        false
+    });
+    #[cfg(not(target_os = "macos"))]
+    start_runtime();
 
     app.run();
 

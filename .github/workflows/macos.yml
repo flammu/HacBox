@@ -96,6 +96,7 @@ jobs:
       - name: Package signed app, ZIP and DMG
         run: ./scripts/build_desktop_macos.sh
       - name: Verify distribution and launch the packaged desktop
+        id: smoke
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -104,6 +105,25 @@ jobs:
           app="$RUNNER_TEMP/app test/HacBox.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           node scripts/test_desktop_macos.mjs "$app"
+      - name: Show the faulting thread if the desktop crashed
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: |
+          # Report frames only. Never upload the runner profile or a whole crash report.
+          python3 - <<'PY'
+          import json, pathlib, time
+          reports = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
+          for _ in range(10):
+              try:
+                  path = max(reports.glob("HacBox-*.ips"), key=lambda p: p.stat().st_mtime)
+                  report = json.loads(path.read_text().split("\n", 1)[1])
+                  images = report["usedImages"]
+                  for frame in report["threads"][report["faultingThread"]]["frames"][:40]:
+                      image = images[frame["imageIndex"]]
+                      print(image.get("name", "?"), hex(frame["imageOffset"]), frame.get("symbol", ""))
+                  break
+              except (OSError, ValueError, KeyError, IndexError):
+                  time.sleep(1)
+          PY
       - name: Stage packages for the release workflow
         if: inputs.release_tag != ''
         uses: actions/upload-artifact@v4

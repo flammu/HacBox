@@ -71,7 +71,9 @@ char *hacbox_read_proxies(int effective) {
     }
 }
 
-static int applyLocked(SCPreferencesRef prefs, NSDictionary *changes) {
+// Only edit the supplied preferences session. The caller owns the lock and
+// decides whether to commit the complete batch.
+static int stageChanges(SCPreferencesRef prefs, NSDictionary *changes) {
     for (NSString *key in changes) {
         SCNetworkServiceRef service = SCNetworkServiceCopy(prefs, (CFStringRef)key);
         if (!service) return 1;
@@ -94,8 +96,6 @@ static int applyLocked(SCPreferencesRef prefs, NSDictionary *changes) {
         CFRelease(proxy);
         if (!ok) return SCError() ?: kSCStatusFailed;
     }
-    if (!SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs))
-        return SCError() ?: kSCStatusFailed;
     return 0;
 }
 
@@ -112,7 +112,9 @@ int hacbox_set_proxies(const char *json) {
         if (status != errAuthorizationSuccess) return status;
         SCPreferencesRef prefs = SCPreferencesCreateWithAuthorization(NULL, CFSTR("HacBox"), NULL, auth);
         if (prefs && SCPreferencesLock(prefs, false)) {
-            status = applyLocked(prefs, changes);
+            status = stageChanges(prefs, changes);
+            if (!status && (!SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs)))
+                status = SCError() ?: kSCStatusFailed;
             SCPreferencesUnlock(prefs);
         } else {
             status = SCError() ?: kSCStatusFailed;

@@ -1,13 +1,16 @@
 // Run against the extracted bundle, in a fresh profile. Never change host proxy settings.
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
-import { createServer, get } from 'node:http'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
+import { promisify } from 'node:util'
+
+const execute = promisify(execFile)
 
 const contents = resolve(process.argv[2], 'Contents')
 const bin = name => join(contents, 'MacOS', name)
@@ -27,7 +30,7 @@ async function checkCore() {
   const port = await listen(origin)
   const reservation = createServer()
   const mixedPort = await listen(reservation)
-  reservation.close()
+  await new Promise(resolve => reservation.close(resolve))
   const core = spawn(bin('hacbox-core'), ['--stdio', '--data-dir', data], {stdio: ['pipe', 'pipe', 'inherit']})
   const closed = once(core, 'close')
   const lines = createInterface({ input: core.stdout })[Symbol.asyncIterator]()
@@ -56,13 +59,16 @@ async function checkCore() {
     assert.equal(saved.settings.systemProxyEnabled, false)
     assert.equal(saved.settings.agentControl.permission, 'readonly')
     assert.equal((await call('core/start')).status.state, 'RUNNING')
-    const response = await new Promise((resolve, reject) => {
-      get({hostname: '127.0.0.1', port: mixedPort, path: 'http://127.0.0.1:' + port + '/'}, resolve)
-        .on('error', reject)
-    })
-    let body = ''
-    for await (const chunk of response) body += chunk
-    assert.equal(body, 'HacBox local smoke test')
+    for (const protocol of ['http', 'socks5h']) {
+      // Ignore shell proxy variables and curlrc. Even localhost must traverse
+      // the packaged mixed listener, with no request leaving the runner.
+      const {stdout} = await execute('/usr/bin/curl', [
+        '--disable', '--fail', '--silent', '--show-error', '--max-time', '10',
+        '--noproxy', '', '--proxy', protocol + '://127.0.0.1:' + mixedPort,
+        'http://127.0.0.1:' + port + '/'
+      ])
+      assert.equal(stdout, 'HacBox local smoke test', protocol)
+    }
     assert.equal((await call('core/stop')).status.state, 'STOPPED')
   } finally {
     core.stdin.end()
@@ -84,7 +90,8 @@ async function checkDesktop() {
       await delay(200)
     }
     assert.ok(existsSync(endpoint), 'desktop did not establish a core session')
-    assert.ok(JSON.parse(cli('status', '--json')).data)
+    const status = JSON.parse(cli('status', '--json'))
+    assert.ok(status.ok && status.data)
     await delay(1500)
     assert.equal(gui.exitCode, null)
     assert.equal(gui.signalCode, null)
@@ -97,10 +104,13 @@ async function checkDesktop() {
 }
 
 try {
-  console.log(cli('--version').trim())
+  const version = cli('--version').trim()
+  assert.match(version, /^hacbox-cli [0-9]+\.[0-9]+\.[0-9]+/)
+  console.log(version)
   await checkCore()
   await checkDesktop()
-  console.log('Bundle startup, local mixed proxy, CLI and RPC passed.')
+  assert.ok(!existsSync(join(data, 'macos-proxy.json')), 'unexpected system proxy recovery record')
+  console.log('Bundle startup, HTTP, SOCKS5, CLI and RPC passed.')
 } finally {
   origin.close()
   rmSync(data, {force: true, recursive: true})

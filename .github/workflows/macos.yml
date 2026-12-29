@@ -78,8 +78,9 @@ jobs:
           bash scripts/sync-rune-patch.sh
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          cargo test --locked --workspace --no-fail-fast
       - name: Test Go core
+        if: ${{ !cancelled() }}
         run: |
           tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
           (cd core-shared && go test -tags "$tags" ./...)
@@ -109,3 +110,33 @@ jobs:
             desktop/dist/HacBox-v*-macos-*.dmg
           if-no-files-found: error
           compression-level: 0
+
+  cross-build:
+    name: Cross-build ARM64 on Intel
+    # Validate the alternate toolchain and bundle without depending on a
+    # second architecture at runtime. Release jobs still require both natives.
+    if: github.event_name == 'push' && inputs.release_tag == ''
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      HACBOX_CARGO_PROFILE: dev
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install ARM64 target for the pinned compiler
+        working-directory: desktop
+        run: rustup target add aarch64-apple-darwin
+      - name: Cross-build and verify the Apple Silicon bundle
+        run: |
+          ./scripts/build_desktop_macos.sh --arch arm64
+          (cd desktop/dist && shasum -a 256 -c ./*-macos-arm64.*.sha256)

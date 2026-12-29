@@ -1,6 +1,6 @@
 # HacBox Desktop
 
-Rust desktop client for **Windows x64**, **Linux x64** and **macOS (Apple Silicon and Intel)**, built on [`anomalyco/rune`](https://github.com/anomalyco/rune) and powered by Go `core-daemon` (`sing-box`).
+Rust desktop client for **Windows x64**, **Linux x64** and **macOS (Apple Silicon)**, built on [`anomalyco/rune`](https://github.com/anomalyco/rune) and powered by Go `core-daemon` (`sing-box`).
 
 See the root [README](../README.md) ([English](../README.en.md)) for full features and downloads.
 
@@ -56,16 +56,14 @@ cargo run -p hacbox-desktop -- --data-dir /tmp/hacbox-dev
 
 ### macOS
 
-The preview targets macOS 13 or later. Use an Apple Silicon or Intel Mac with Xcode Command Line Tools, Git, rustup, Go 1.26 and Node.js 22 or later. From the repository root, run
+The preview targets macOS 13 or later. Use an Apple Silicon Mac with Xcode Command Line Tools, Git, rustup, Go 1.26, Python 3 and Node.js 22 or later. From the repository root, run
 
 ```bash
 ./scripts/build_desktop_macos.sh
 (cd desktop/dist && shasum -a 256 -c ./*-macos-*.sha256)
 ```
 
-The build selects the native architecture, syncs the pinned Rune checkout and fetches the dashboard if needed. It writes `HacBox-v<version>-macos-<arm64|x64>.{zip,dmg}` and SHA-256 files to `desktop/dist/`. Open the DMG and drag the complete app to Applications. The GUI, CLI and core live in `Contents/MacOS`, with rulesets, dashboard and notices in `Contents/Resources`.
-
-For a cross build on a Mac, add the Rust target in the pinned workspace, for example `(cd desktop && rustup target add aarch64-apple-darwin)` for Apple Silicon. Then pass `--arch arm64` to the build script. Intel uses `x86_64-apple-darwin` and `--arch x64`. Check runtime behavior on the target hardware.
+The ARM64 build syncs the pinned Rune checkout and fetches the dashboard if needed. It writes `HacBox-v<version>-macos-arm64.{zip,dmg}` and SHA-256 files to `desktop/dist/`. Open the DMG and drag the complete app to Applications. The GUI, CLI and core live in `Contents/MacOS`, with rulesets, dashboard and notices in `Contents/Resources`.
 
 For a development run, build only the core, sync Rune and use a separate profile. Leave System Proxy off during testing.
 
@@ -76,8 +74,12 @@ bash scripts/sync-rune-patch.sh
 cargo run --locked -p hacbox-desktop -- --data-dir "$(mktemp -d)"
 ```
 
-- Choose the **local HTTP and SOCKS mixed port** for individual apps, or **System Proxy** for apps that follow macOS preferences. Click **Local Proxy** on the dashboard to copy the HTTP or SOCKS5 address. Turning off System Proxy keeps the local listener running until you disconnect. The user-owned core uses SystemConfiguration. macOS can ask for permission. TUN and transparent interception are unavailable. When an older profile requested either mode, startup clears those flags and disables auto-connect so the user can review coverage.
+On macOS the isolated dashboard disables **System Proxy** and marks it **Isolated**. To use the system proxy, quit the isolated window and open the app normally or run `cargo run --locked -p hacbox-desktop -- --show` from `desktop`. A regular launch reads the default or configured data directory. It does not import the temporary profile automatically.
+
+- Choose **Local Proxy** on the dashboard to copy the HTTP or SOCKS5 address, or enable **System Proxy** for apps that follow macOS preferences. Turning off System Proxy keeps the local listener running until you disconnect. Process rules match a process name, path or app bundle for traffic reaching the core. Settings can configure and restore Git, npm, pip and Cargo proxy entries in the current user's home.
+- **TUN** uses a signed [SMAppService helper](installer/macos/TUN.md) for the interface, temporary DNS and routes. The GUI and core keep their normal user privileges. **Transparent Proxy** uses a separately provisioned [Network Extension](installer/macos/transparent/README.md) for selected TCP and UDP flows. Install the complete app in Applications and approve each component from Settings. Refresh its status after approval. Turn the mode off before removing the component. TUN and transparent proxy are mutually exclusive. If a saved mode is unavailable at startup, review the proxy settings before reconnecting. Launching the desktop with `--data-dir` isolates it from system proxy changes, service registration and tool configuration.
 - For **proxy recovery**, the core records the fields it changes in `macos-proxy.json` under the active profile, normally `~/Library/Application Support/HacBox`. Disconnecting restores owned settings by service ID. If the core crashes, reopening the app attempts recovery once the old port is inactive. To retry after quitting, run `/Applications/HacBox.app/Contents/MacOS/hacbox-core --recover-sysproxy`. Pass the same `--data-dir` if you used an explicit override.
-- Set **login preferences** on the installed app. Approve the background item in System Settings when prompted. An update opens the verified download in Finder. Quit HacBox and replace the complete app.
-- Local and CI builds use **ad hoc signatures** by default. Set `HACBOX_MACOS_SIGN_IDENTITY` to a Developer ID Application identity for hardened runtime signing on a configured Mac. [Apple notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) is a separate distribution step. Review [NOTICE](../NOTICE) before redistributing a modified build.
-- The [macOS Desktop workflow](../.github/workflows/macos.yml) runs the Go and Rust suites, checks minimum OS versions, signatures and checksums, then launches the unpacked app and CLI with an isolated profile. It sends HTTP and SOCKS5 requests to a local test server. Ordinary checks do not publish packages. The desktop release workflow stages both architectures when maintainers select `macos` or `all`. In automatic mode, add `macos` or `darwin` to `release-notes/<tag>.platforms` to opt in. The `all` hint also includes macOS.
+- Set **login preferences** on the installed app and approve the background item when prompted. For a writable Developer ID installation the updater can verify and swap a newer ZIP from the same team, then roll back on launch failure or early exit. For ad hoc installations and DMGs, quit HacBox and replace the complete app manually.
+- Local and ordinary CI builds use **ad hoc signatures**. For distribution, set `HACBOX_MACOS_SIGN_IDENTITY` to a Developer ID Application identity. Add both `HACBOX_MACOS_APP_PROFILE` and `HACBOX_MACOS_TRANSPARENT_PROFILE` for the extension. Setting `HACBOX_MACOS_NOTARY_PROFILE` to an existing notarytool keychain profile submits the app and DMG to Apple and staples the tickets. See the [release and acceptance guide](../docs/macos.md) and [NOTICE](../NOTICE).
+- The [macOS Desktop workflow](../.github/workflows/macos.yml) runs the Go and Rust suites and checks minimum OS versions. Run `./scripts/test_macos_distribution.sh desktop/dist/*-macos-arm64.zip` from the repository root to reproduce its package checks. These verify signatures and checksums, compare the ZIP and DMG, launch the app and CLI, reconnect to a background core, and test HTTP and SOCKS5 with local TCP and UDP servers.
+- Ordinary checks do not publish packages. The desktop release workflow stages the ARM64 ZIP and DMG when maintainers select `macos` or `all`. In automatic mode, add `macos` or `darwin` to `release-notes/<tag>.platforms` to opt in. The `all` hint also includes macOS.

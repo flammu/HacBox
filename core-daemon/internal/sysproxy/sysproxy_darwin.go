@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -91,6 +92,12 @@ func CheckUserProxy(ctx context.Context, target string) error {
 }
 
 func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bool) error {
+	if os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
+		if clear {
+			return nil
+		}
+		return ErrMacProxyIsolated
+	}
 	port, err := macTargetPort(target)
 	if err != nil {
 		return err
@@ -108,5 +115,5 @@ func SyncUserProxy(ctx context.Context, target string, bypass []string, clear bo
 	} else if !errors.Is(err, errProxyNotApplied) {
 		return err
 	}
-	return macProxy.enable(ctx, port, bypass)
+	return macProxy.refresh(ctx, port, bypass)
 }

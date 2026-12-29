@@ -83,7 +83,7 @@ jobs:
             if curl -fsSL --max-time 15 "${FEED_URL}" -o /tmp/live-latest.json; then
               node -e '
                 const feed = JSON.parse(require("node:fs").readFileSync("/tmp/live-latest.json", "utf8"))
-                const targets = ["win32-x64", "linux-x64", "darwin-arm64", "darwin-x64"]
+                const targets = ["win32-x64", "linux-x64", "darwin-arm64"]
                 if (feed.schemaVersion !== 1 || (!feed.android && !targets.some(t => feed.desktop?.[t]))) process.exit(1)
                 console.log("Verified live feed", "android=" + (feed.android?.tag || "none"),
                   ...targets.map(t => t + "=" + (feed.desktop?.[t]?.tag || "none")))

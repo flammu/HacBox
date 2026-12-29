@@ -590,8 +590,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: hacbox-desktop-macos-*
-          merge-multiple: true
+          name: hacbox-desktop-macos-arm64
           path: desktop_assets
       - uses: actions/setup-node@v4
         with:

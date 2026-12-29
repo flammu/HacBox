@@ -288,6 +288,7 @@ func (c *clientConn) drainLoop(serverStop <-chan struct{}) {
 }
 
 type Server struct {
+	localToolMu sync.Mutex
 	agent       agentManager
 	remote      remoteAccess
 	dataDir     string
@@ -433,7 +434,10 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 		return nil, fmt.Errorf("lock rule-set publication: %w", err)
 	}
 	defer publication.Close()
-	st, err := store.Open(dataDir)
+	exe, _ := os.Executable()
+	st, err := store.OpenWithNetworkCheck(dataDir, func(settings model.AppSettings) bool {
+		return macOSNetworkModeError(settings, desktopPrivileges(exe)) == nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +450,6 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 
 	// The native controller verifies and installs its dashboard when enabled.
 	// Avoid scanning the entire bundle before the first RPC.
-	exe, _ := os.Executable()
 	if err := userfile.RestoreOwnership(dataDir); err != nil {
 		eng.LogHub().AppendSystem(3, "restore desktop file ownership: "+err.Error())
 	}
@@ -781,10 +784,20 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 		if s.requireAuth && !cc.authed {
 			if req.Method == "auth" {
 				var p struct {
-					Token string `json:"token"`
+					Token           string `json:"token"`
+					IsolatedDesktop bool   `json:"isolatedDesktop"`
 				}
 				_ = json.Unmarshal(req.Params, &p)
 				if p.Token == s.authToken || req.Token == s.authToken {
+					// A detached core keeps the system integration policy of its
+					// original GUI. Check it before claiming the background session.
+					isolated := isolatedMacDesktop()
+					if runtime.GOOS == "darwin" && p.IsolatedDesktop != isolated {
+						_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{
+							Code: -32000, Message: "The background core uses a different desktop isolation mode",
+						}})
+						return errors.New("desktop isolation mismatch")
+					}
 					s.clientsMu.Lock()
 					if !s.claimBootstrap() {
 						s.clientsMu.Unlock()
@@ -794,9 +807,10 @@ func (s *Server) serveStream(cc *clientConn, r io.Reader) error {
 					s.clientsMu.Unlock()
 					s.cancelBackgroundProxy()
 					_ = cc.send(Response{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
-						"ok":         true,
-						"background": cc.exitBackground != nil,
-						"pid":        os.Getpid(),
+						"ok":              true,
+						"background":      cc.exitBackground != nil,
+						"pid":             os.Getpid(),
+						"isolatedDesktop": isolated,
 					}})
 					continue
 				}
@@ -1068,6 +1082,16 @@ func (s *Server) monitorLoop() {
 			}
 		}
 	}
+}
+
+func isolatedMacDesktop() bool {
+	return runtime.GOOS == "darwin" && os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1"
+}
+
+// An isolated desktop can open a copy of a normal profile with the proxy
+// preset enabled. Respect isolation without clearing the saved preference.
+func systemProxyRequested(settings model.AppSettings) bool {
+	return settings.SystemProxyEnabled && !isolatedMacDesktop()
 }
 
 func (s *Server) manageSysProxyInCore() bool {
@@ -1723,7 +1747,7 @@ func (s *Server) probeStatusSnapshot() map[string]any {
 		st := s.currentStatus()
 		var sysProxyEnabled bool
 		if s.store != nil {
-			sysProxyEnabled = s.store.Settings().SystemProxyEnabled
+			sysProxyEnabled = systemProxyRequested(s.store.Settings())
 		}
 		sysProxyActive := s.activeSysProxy
 		sysProxyTarget := s.activeSysProxyTarget
@@ -1828,7 +1852,8 @@ func (s *Server) currentStatusWithSettingsAndRev(settings model.AppSettings, rev
 }
 
 func (s *Server) statusWithPrivilege(settings model.AppSettings, rev uint64, priv model.PrivilegeStatus) model.CoreStatus {
-	sysProxyActive := s.state == model.StateRunning && settings.SystemProxyEnabled
+	requested := systemProxyRequested(settings)
+	sysProxyActive := s.state == model.StateRunning && requested
 	if s.manageSysProxyInCore() {
 		sysProxyActive = s.sysProxyOps().isActive()
 	} else if runtime.GOOS == "linux" {
@@ -1903,7 +1928,7 @@ func (s *Server) statusWithPrivilege(settings model.AppSettings, rev uint64, pri
 		ActiveProfileName:    s.activeProfile,
 		ConnectedSinceMs:     s.connectedSinceMs,
 		SystemProxyActive:    sysProxyActive,
-		SystemProxyWaiting:   platformSupportsPowerProxySync() && settings.SystemProxyEnabled && (s.pendingResume.active || s.wantRunningAfterRecovery),
+		SystemProxyWaiting:   platformSupportsPowerProxySync() && requested && (s.pendingResume.active || s.wantRunningAfterRecovery),
 		TunActive:            s.tunActive,
 		WinBridgeActive:      winBridgeActive,
 		WinBridgeState:       winBridgeState,
@@ -1924,7 +1949,7 @@ func (s *Server) statusWithPrivilege(settings model.AppSettings, rev uint64, pri
 
 func (s *Server) stateSnapshot() model.StateSnapshot {
 	// The service manager can block independently of the core's revision.
-	priv := elevate.Status(s.execPath)
+	priv := desktopPrivileges(s.execPath)
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	return s.stateSnapshotLocked(priv)
@@ -1943,6 +1968,7 @@ func (s *Server) stateSnapshotLocked(priv model.PrivilegeStatus) model.StateSnap
 	} else {
 		capturedRev = s.stateRev.Load()
 	}
+	ss.Settings.SystemProxyEnabled = systemProxyRequested(ss.Settings)
 	status := s.statusWithPrivilege(ss.Settings, capturedRev, priv)
 	instID := s.instanceID
 
@@ -2408,16 +2434,12 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 
 	useWinBridge := winbridge.Supported() && settings.WinBridgeEnabled && !settings.TunEnabled && !isDirect
 
-	if (settings.TunEnabled || (useWinBridge && runtime.GOOS == "windows")) && !elevate.IsElevated() {
+	if err := s.checkNetworkPrivileges(settings, useWinBridge); err != nil {
 		s.clearPreservedSysProxyOnStartFailureLocked(opts.preserveSystemProxy)
 		s.state = model.StateStopped
-		if runtime.GOOS == "windows" {
-			s.lastError = "Requires HacBoxCoreService (Administrator). Click 'Enable Service Mode' first."
-		} else {
-			s.lastError = "TUN mode requires root authorization (setuid). Click 'Grant TUN Permission' first."
-		}
+		s.lastError = err.Error()
 		s.broadcastStatus(s.commitStatusLocked())
-		return fmt.Errorf("%s", s.lastError)
+		return err
 	}
 
 	s.clearPendingAppScanCatchup()
@@ -2597,8 +2619,8 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 
 	var effectiveBypass []string
-	s.activeSysProxy = settings.SystemProxyEnabled
-	if settings.SystemProxyEnabled && settings.MixedPort > 0 {
+	s.activeSysProxy = systemProxyRequested(settings)
+	if s.activeSysProxy && settings.MixedPort > 0 {
 		s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
 		effectiveBypass = s.effectiveSysProxyBypassDomainsFromStore(srcStore, settings)
 		s.activeSysProxyBypass = slices.Clone(effectiveBypass)
@@ -2606,7 +2628,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		s.activeSysProxyTarget = ""
 		s.activeSysProxyBypass = nil
 	}
-	if settings.SystemProxyEnabled && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
+	if s.activeSysProxy && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, effectiveBypass, s.userSID); err != nil {
 			s.sessionProxyVerified = false
 			s.activeSysProxy = false
@@ -2875,6 +2897,11 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 		if err != nil {
 			return err
 		}
+		if runtime.GOOS == "darwin" {
+			if err := s.checkMacOSModeChange(s.store.Settings(), staged.Settings()); err != nil {
+				return err
+			}
+		}
 
 		if s.remote.port.Load() != 0 {
 			if err := s.checkRemotePort(staged.Settings()); err != nil {
@@ -2910,8 +2937,8 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			}
 		}
 		stagedUseWinBridge := winbridge.Supported() && stagedSettings.WinBridgeEnabled && !stagedSettings.TunEnabled && !stagedDirect
-		stagedSysProxySame := stagedSettings.SystemProxyEnabled == s.activeSysProxy &&
-			(!stagedSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(staged, stagedSettings))
+		stagedSysProxySame := systemProxyRequested(stagedSettings) == s.activeSysProxy &&
+			(!s.activeSysProxy || s.canPreserveSysProxyOnReloadLocked(staged, stagedSettings))
 		if opts.restoreFiles == nil && s.activeConfigJSON != "" &&
 			built.ConfigJSON == s.activeConfigJSON &&
 			reflect.DeepEqual(runtimeProfiles(staged, built, stagedActiveID, stagedSettings.ExternalController.Enabled), s.activeProfiles) &&
@@ -3696,7 +3723,7 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 		built.ConfigJSON == s.activeConfigJSON &&
 		reflect.DeepEqual(runtimeProfiles(s.store, built, activeID, settings.ExternalController.Enabled), s.activeProfiles) &&
 		settings.ExternalController == s.activeController &&
-		settings.SystemProxyEnabled == s.activeSysProxy {
+		systemProxyRequested(settings) == s.activeSysProxy {
 		s.engine.SetPrimaryTag(built.PrimaryTag)
 		if len(built.DesiredSelections) > 0 {
 			s.engine.ApplySelections(built.DesiredSelections)
@@ -3924,6 +3951,9 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		return nil, nil
 
 	case "core/reclaimSystemProxy":
+		if isolatedMacDesktop() {
+			return nil, sysproxy.ErrMacProxyIsolated
+		}
 		if runtime.GOOS == "linux" && !s.manageSysProxyInCore() {
 			return nil, errAgentNeedsDesktop
 		}
@@ -4042,6 +4072,15 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			candidate.SyncLastAtMs = prev.SyncLastAtMs
 			candidate.SyncLastDevice = prev.SyncLastDevice
 		}
+		if isolatedMacDesktop() && (len(p.Fields) == 0 || slices.Contains(p.Fields, "systemProxyEnabled")) {
+			if candidate.SystemProxyEnabled {
+				return nil, sysproxy.ErrMacProxyIsolated
+			}
+			// A bulk update echoes the effective state, not the saved preset.
+			if len(p.Fields) == 0 {
+				candidate.SystemProxyEnabled = prev.SystemProxyEnabled
+			}
+		}
 		if len(p.TailscaleFields) > 0 {
 			candidate.Tailscale = projectTailscaleFields(prev.Tailscale, p.Settings.Tailscale, p.TailscaleFields)
 		}
@@ -4075,14 +4114,14 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				return nil, err
 			}
 		}
-		if runtime.GOOS == "darwin" && (candidate.TunEnabled || candidate.WinBridgeEnabled) {
-			return nil, errors.New("TUN and transparent proxy are unavailable on macOS")
-		}
 		// Keep TUN and the transparent bridge mutually exclusive before validating candidate config.
 		if !prev.WinBridgeEnabled && candidate.WinBridgeEnabled {
 			candidate.TunEnabled = false
 		} else if !prev.TunEnabled && candidate.TunEnabled {
 			candidate.WinBridgeEnabled = false
+		}
+		if err := s.checkMacOSModeChange(prev, candidate); err != nil {
+			return nil, err
 		}
 		// Persist independent Bypass vs Proxy-Only TUN per-app lists across mode switches.
 		candidate.PerAppDualInit = true
@@ -4353,7 +4392,13 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			}
 		}
 		if prev.MixedPort != updated.MixedPort {
-			go appbundle.ResyncActiveLocalTools(s.dataDir, updated.MixedPort)
+			// Read the newest committed port after acquiring the same lock as
+			// manual sync, even if an earlier task was scheduled late.
+			go func() {
+				s.localToolMu.Lock()
+				defer s.localToolMu.Unlock()
+				appbundle.ResyncActiveLocalTools(s.dataDir, s.store.Settings().MixedPort)
+			}()
 		}
 		snap := s.stateSnapshot()
 		// A delegated proxy is applied by the observing desktop. A status
@@ -4569,7 +4614,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		priv := elevate.Status(s.execPath)
+		priv := desktopPrivileges(s.execPath)
 		s.opMu.Lock()
 		ids, err := s.store.ClearGroupLatencies(p.GroupID)
 		if err != nil {
@@ -5590,22 +5635,46 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
+		s.localToolMu.Lock()
 		settings := s.store.Settings()
-		if err := appbundle.ApplyLocalToolSync(p.ID, s.dataDir, p.Enable, settings.MixedPort); err != nil {
+		err := appbundle.ApplyLocalToolSync(p.ID, s.dataDir, p.Enable, settings.MixedPort)
+		s.localToolMu.Unlock()
+		if err != nil {
 			return nil, err
 		}
 		return appbundle.ListBundles(s.dataDir, s.enabledBundlesForScope(settings, p.Scope), s.getInstalledAppsCached(false)), nil
 
 	case "privilege/status":
-		return elevate.Status(s.execPath), nil
+		var p struct {
+			Refresh bool `json:"refresh"`
+		}
+		if runtime.GOOS == "darwin" && json.Unmarshal(rawParams, &p) == nil && p.Refresh {
+			elevate.RefreshMacOSStatus(s.execPath)
+			winbridge.RefreshMacOSStatus(s.execPath)
+		}
+		return desktopPrivileges(s.execPath), nil
 
 	case "privilege/install":
+		if runtime.GOOS == "darwin" {
+			s.opMu.Lock()
+			defer s.opMu.Unlock()
+			if s.tunActive || s.store.Settings().TunEnabled {
+				return nil, errors.New("turn off TUN before updating its service")
+			}
+		}
 		if err := elevate.RequestInstallService(s.execPath, s.dataDir, s.rulesetDir); err != nil {
 			return nil, err
 		}
-		return elevate.Status(s.execPath), nil
+		return desktopPrivileges(s.execPath), nil
 
 	case "privilege/uninstall":
+		if runtime.GOOS == "darwin" {
+			s.opMu.Lock()
+			defer s.opMu.Unlock()
+			if s.tunActive || s.store.Settings().TunEnabled {
+				return nil, errors.New("turn off TUN before removing its service")
+			}
+		}
 		// Migrate existing root-owned state before relaunching without setuid.
 		if os.Getuid() != os.Geteuid() {
 			if err := s.store.Flush(); err != nil {
@@ -5615,7 +5684,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if err := elevate.RequestUninstallService(s.execPath); err != nil {
 			return nil, err
 		}
-		return elevate.Status(s.execPath), nil
+		return desktopPrivileges(s.execPath), nil
 
 	case "backup/export":
 		raw, err := s.store.ExportBackupJSON()
@@ -5760,7 +5829,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			persistedRef = "pg:" + p.TargetTag
 		}
 
-		priv := elevate.Status(s.execPath)
+		priv := desktopPrivileges(s.execPath)
 		// Evaluate activeSubID and switchingSub under a SINGLE opMu acquisition so overlapping
 		// cross-subscription policy/select requests never misclassify as same-group fast switches.
 		s.opMu.Lock()

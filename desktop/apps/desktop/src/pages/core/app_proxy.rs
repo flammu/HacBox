@@ -382,8 +382,10 @@ fn build_scope_control_card(
             );
         }
         let linux_auth = state.bridge_needs_service();
-        if linux_auth || (state.platform == PlatformKind::Windows && !state.privilege.tun_ready) {
-            let (hint, label) = if linux_auth {
+        if state.win_bridge_needs_auth() {
+            let (hint, label) = if state.platform == PlatformKind::MacOS {
+                (s.macos_extension_hint, s.macos_install)
+            } else if linux_auth {
                 if state.privilege.service_installed {
                     (s.bridge_update_linux, s.bridge_reinstall_linux)
                 } else {
@@ -409,7 +411,12 @@ fn build_scope_control_card(
                         PrismButtonSize::Sm,
                         false,
                         move |st: &mut HacAppState| {
-                            st.dispatch(if linux_auth {
+                            st.dispatch(if st.platform == PlatformKind::MacOS {
+                                AppCommand::ManageMacNetwork {
+                                    transparent: true,
+                                    action: crate::commands::MacNetworkAction::Register,
+                                }
+                            } else if linux_auth {
                                 AppCommand::AuthorizeBridge {
                                     enable_after: false,
                                 }
@@ -526,7 +533,7 @@ fn build_scope_control_card(
             }
             PlatformKind::Windows => (s.priv_need_win, s.priv_install_win),
             PlatformKind::Linux => (s.priv_need_linux, s.priv_install_linux),
-            PlatformKind::MacOS => return prism_grouped_card(theme, false, children),
+            PlatformKind::MacOS => (s.macos_tun_hint, s.macos_install),
         };
         children.push(el().w_full().px(16.0).pb(14.0).child(inline_alert_banner(
             theme,
@@ -541,7 +548,16 @@ fn build_scope_control_card(
                 PrismButtonVariant::Primary,
                 PrismButtonSize::Sm,
                 false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
+                |st: &mut HacAppState| {
+                    st.dispatch(if st.platform == PlatformKind::MacOS {
+                        AppCommand::ManageMacNetwork {
+                            transparent: false,
+                            action: crate::commands::MacNetworkAction::Register,
+                        }
+                    } else {
+                        AppCommand::InstallService
+                    })
+                },
             )),
         )));
     }
@@ -1832,8 +1848,8 @@ pub fn view_app_proxy(
     layer: &mut Vec<El>,
 ) -> El {
     // Ignore stale deep links and capabilities from a previously installed core.
-    if !state.tun_supported() && !state.bridge_supported() {
-        return inline_alert_banner(theme, AlertTone::Info, None, s.macos_proxy_modes, None);
+    if !state.tun_supported() && !is_win_bridge_scope(state) {
+        return inline_alert_banner(theme, AlertTone::Info, None, s.macos_unavailable, None);
     }
     let t = &theme.tokens;
     let win_bridge = is_win_bridge_scope(state);

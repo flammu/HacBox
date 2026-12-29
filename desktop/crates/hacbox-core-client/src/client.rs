@@ -68,6 +68,8 @@ struct BackgroundOwner {
 #[derive(Debug, Deserialize)]
 struct AuthResponse {
     ok: bool,
+    #[serde(default, rename = "isolatedDesktop")]
+    isolated_desktop: bool,
     #[serde(default)]
     background: Option<bool>,
     #[serde(default)]
@@ -215,6 +217,7 @@ impl InnerState {
 /// - Direct stdio child process (`hacbox-core --stdio`)
 pub struct CoreClient {
     config: CoreClientConfig,
+    isolated_desktop: bool,
     state: Arc<Mutex<InnerState>>,
     connect_cv: Arc<Condvar>,
     next_id: AtomicU64,
@@ -223,8 +226,13 @@ pub struct CoreClient {
 
 impl CoreClient {
     pub fn new(config: CoreClientConfig) -> Arc<Self> {
+        Self::with_desktop_isolation(config, false)
+    }
+
+    pub fn with_desktop_isolation(config: CoreClientConfig, isolated_desktop: bool) -> Arc<Self> {
         Arc::new(Self {
             config,
+            isolated_desktop,
             state: Arc::new(Mutex::new(InnerState::new())),
             connect_cv: Arc::new(Condvar::new()),
             next_id: AtomicU64::new(1),
@@ -517,9 +525,10 @@ impl CoreClient {
         }
         self.spawn_reader_thread(gen_id, reader, events_accepted.clone(), true, None);
 
+        let isolated = self.config.platform == PlatformKind::MacOS && self.isolated_desktop;
         let auth_res = self.send_raw_call::<AuthResponse>(
             rpc_method::AUTH,
-            json!({ "token": ep.token }),
+            json!({ "token": ep.token, "isolatedDesktop": isolated }),
             2_500,
         );
         let auth = match auth_res {
@@ -537,7 +546,10 @@ impl CoreClient {
             }
         };
 
+        // Older cores don't advertise isolation. An isolated window cannot
+        // adopt one or ask it to stop as part of a binary upgrade.
         let identity_ok = auth.ok
+            && auth.isolated_desktop == isolated
             && auth.background.is_none_or(|b| b == background)
             && auth.pid.is_none_or(|p| p == ep.pid);
         if !identity_ok {
@@ -663,6 +675,9 @@ impl CoreClient {
         }
 
         let mut cmd = Command::new(&self.config.core_binary_path);
+        if self.config.platform == PlatformKind::MacOS && self.isolated_desktop {
+            cmd.env("HACBOX_ISOLATED_DESKTOP", "1");
+        }
         cmd.args([
             "--stdio",
             "--data-dir",
@@ -1016,7 +1031,12 @@ impl CoreClient {
 
         self.ensure_connected()?;
         let res = self.send_raw_call(method, params, timeout)?;
-        if method == rpc_method::PRIVILEGE_INSTALL || method == rpc_method::PRIVILEGE_UNINSTALL {
+        // macOS only changes the helper's registration. Its user-owned core
+        // must retain the same transport, even with active proxy connections.
+        if self.config.platform != PlatformKind::MacOS
+            && (method == rpc_method::PRIVILEGE_INSTALL
+                || method == rpc_method::PRIVILEGE_UNINSTALL)
+        {
             self.state.lock().unwrap().privilege_changed = true;
         }
         Ok(res)
@@ -1777,6 +1797,10 @@ impl CoreClient {
         self.call(rpc_method::PRIVILEGE_STATUS, json!({}), None)
     }
 
+    pub fn refresh_privilege_status(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
+        self.call(rpc_method::PRIVILEGE_STATUS, json!({"refresh": true}), None)
+    }
+
     pub fn privilege_install(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
         self.call(rpc_method::PRIVILEGE_INSTALL, json!({}), None)
     }
@@ -2027,6 +2051,85 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn packaged_macos_background_handoff_and_reconnect() {
+        let Some(bundle) = std::env::var_os("HACBOX_TEST_MACOS_APP") else {
+            return; // The distribution smoke job supplies the native app.
+        };
+        let contents = PathBuf::from(bundle)
+            .join("Contents")
+            .canonicalize()
+            .unwrap();
+        for isolated in [true, false] {
+            verify_mac_background(&contents, isolated);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn verify_mac_background(contents: &Path, isolated: bool) {
+        let dir = temp_dir("mac-background");
+        let connect = |isolated| {
+            CoreClient::with_desktop_isolation(
+                CoreClientConfig {
+                    data_dir: dir.clone(),
+                    ruleset_dir: contents.join("Resources/rulesets"),
+                    core_binary_path: contents.join("MacOS/hacbox-core"),
+                    platform: PlatformKind::MacOS,
+                    auto_reconnect: false,
+                },
+                isolated,
+            )
+        };
+        let first = connect(isolated);
+        assert_eq!(first.connect().unwrap(), CoreTransportMode::Stdio);
+        let mut settings = first.get_state().unwrap().settings;
+        settings.system_proxy_enabled = false;
+        settings.outbound_mode = "DIRECT".into();
+        settings.mixed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        first
+            .settings_update(
+                &settings,
+                Some(&["systemProxyEnabled", "outboundMode", "mixedPort"]),
+                None,
+                false,
+            )
+            .unwrap();
+        let running = first.core_start().unwrap();
+        if isolated {
+            assert!(!running.privilege.tun_supported && !running.privilege.win_bridge_available);
+        }
+        assert_eq!(running.status.state, crate::CoreState::Running);
+        assert!(first.prepare_background());
+        first.cancel_background();
+        assert!(!dir.join("background-endpoint.json").exists());
+        assert!(first.prepare_background());
+        assert!(first.detach_background());
+        let mismatched = connect(!isolated);
+        let rejected = mismatched.connect().is_err();
+        mismatched.shutdown();
+        let second = connect(isolated);
+        let result = second
+            .connect()
+            .and_then(|mode| second.get_state().map(|snap| (mode, snap)));
+        let listener = std::net::TcpStream::connect(("127.0.0.1", settings.mixed_port));
+        second.shutdown();
+        let (mode, snap) = result.unwrap();
+        assert!(rejected, "adopted a core with a different isolation policy");
+        assert!(listener.is_ok());
+        assert_eq!(mode, CoreTransportMode::Service);
+        assert!(snap.server_instance_id.is_some());
+        assert_eq!(snap.server_instance_id, running.server_instance_id);
+        assert_eq!(snap.status.state, crate::CoreState::Running);
+        assert!(!dir.join("background-endpoint.json").exists());
+        assert!(!dir.join("macos-proxy.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn legacy_background_probe_uses_positive_macos_pids() {
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
@@ -2034,11 +2137,15 @@ mod tests {
     }
 
     fn temp_dir(label: &str) -> PathBuf {
+        // macOS wall-clock resolution can put parallel stdio fixtures in the
+        // same microsecond. Each fixture writes a different executable.
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "hacbox-core-client-test-{}-{}-{}",
+            "hacbox-core-client-test-{}-{}-{}-{}",
             label,
             std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

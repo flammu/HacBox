@@ -97,7 +97,7 @@ func (e *Engine) newBaseContext() context.Context {
 	ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
 	return box.Context(
 		ctx,
-		include.InboundRegistry(),
+		platformInbounds(include.InboundRegistry()),
 		outboundgroup.NewOutboundRegistry(),
 		outboundgroup.NewEndpointRegistry(),
 		agentmcp.DNSRegistry{DNSTransportRegistry: coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry())},

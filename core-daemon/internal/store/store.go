@@ -147,6 +147,12 @@ func (s *Store) SnapshotWithRev(readRev func() uint64) (StoreSnapshot, uint64) {
 }
 
 func Open(dataDir string) (*Store, error) {
+	return OpenWithNetworkCheck(dataDir, nil)
+}
+
+// OpenWithNetworkCheck lets the desktop preserve an approved macOS network
+// mode across restarts. Offline readers cannot assume OS authorization.
+func OpenWithNetworkCheck(dataDir string, authorized func(model.AppSettings) bool) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -191,7 +197,8 @@ func Open(dataDir string) (*Store, error) {
 		}
 		// Old desktop installs and imported states may request privileged
 		// interception. Never auto-connect with reduced coverage on macOS.
-		if runtime.GOOS == "darwin" && (d.Settings.TunEnabled || d.Settings.WinBridgeEnabled) {
+		if runtime.GOOS == "darwin" && (d.Settings.TunEnabled || d.Settings.WinBridgeEnabled) &&
+			(authorized == nil || !authorized(d.Settings)) {
 			d.Settings.TunEnabled = false
 			d.Settings.WinBridgeEnabled = false
 			d.Settings.AutoConnect = false

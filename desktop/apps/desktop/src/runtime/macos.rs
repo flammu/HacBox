@@ -1,0 +1,119 @@
+use super::*;
+use crate::commands::MacNetworkAction;
+
+impl RuntimeController {
+    pub(super) fn manage_mac_network(
+        self: &Arc<Self>,
+        transparent: bool,
+        action: MacNetworkAction,
+    ) {
+        if self.isolated_run {
+            self.app_handle.update(|st, _| {
+                st.push_toast(ToastTone::Warning, st.strings().macos_isolated);
+            });
+            return;
+        }
+        if self.mac_network_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = Arc::clone(self);
+        thread::spawn(move || {
+            if let Err(err) = this.change_mac_registration(transparent, action) {
+                this.toast(ToastTone::Error, err);
+            }
+            this.mac_network_busy.store(false, Ordering::Release);
+        });
+    }
+
+    fn change_mac_registration(
+        self: &Arc<Self>,
+        transparent: bool,
+        action: MacNetworkAction,
+    ) -> Result<(), String> {
+        let install = action != MacNetworkAction::Remove;
+        let before = self.core.get_state().map_err(|e| e.to_string())?;
+        let busy = if transparent {
+            before.settings.win_bridge_enabled || before.status.win_bridge_active
+        } else {
+            before.settings.tun_enabled || before.status.tun_active
+        };
+        if busy {
+            self.app_handle.update(|st, _| {
+                st.push_toast(ToastTone::Warning, st.strings().macos_in_use);
+            });
+            return Ok(());
+        }
+        let operation = if transparent {
+            hacbox_platform::macos::manage_transparent_proxy(install).map_err(|e| e.to_string())
+        } else if install {
+            self.core
+                .privilege_install()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            self.core.privilege_uninstall().map_err(|e| e.to_string())
+        };
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Registration can partly succeed before approval. Refresh both the
+        // settings view and tray, including on cancellation or timeout.
+        let refreshed = self
+            .core
+            .refresh_privilege_status()
+            .and_then(|_| self.core.get_state());
+        if let Ok(snap) = &refreshed {
+            self.publish_snapshot(snap.clone());
+        }
+        operation?;
+        let after = refreshed.map_err(|e| e.to_string())?;
+        let ready = if transparent {
+            after.privilege.win_bridge_available
+        } else {
+            after.privilege.tun_ready
+        };
+        if install && !ready {
+            self.app_handle.update(|st, _| {
+                st.push_toast(ToastTone::Warning, st.strings().macos_approval);
+            });
+        } else if matches!(
+            action,
+            MacNetworkAction::Enable | MacNetworkAction::ApplyPreset
+        ) && ready
+            && before.settings.win_bridge_enabled == after.settings.win_bridge_enabled
+            && before.settings.tun_enabled == after.settings.tun_enabled
+            && before.settings.system_proxy_enabled == after.settings.system_proxy_enabled
+            && before.server_instance_id == after.server_instance_id
+        {
+            // Respect a different mode chosen while the OS dialog was open.
+            self.bus.send(if action == MacNetworkAction::ApplyPreset {
+                let mut settings = after.settings;
+                settings.system_proxy_enabled = transparent;
+                settings.tun_enabled = !transparent;
+                settings.win_bridge_enabled = transparent;
+                AppCommand::SaveSettings {
+                    settings: Box::new(settings),
+                    fields: vec![
+                        "systemProxyEnabled".into(),
+                        "tunEnabled".into(),
+                        "winBridgeEnabled".into(),
+                    ],
+                    reload_if_running: true,
+                }
+            } else if transparent {
+                AppCommand::SetWinBridge {
+                    enabled: true,
+                    auto_connect: false,
+                    disconnect_if_last: false,
+                }
+            } else {
+                AppCommand::SetTun {
+                    enabled: true,
+                    auto_connect: false,
+                    disconnect_if_last: false,
+                }
+            });
+        }
+        Ok(())
+    }
+}

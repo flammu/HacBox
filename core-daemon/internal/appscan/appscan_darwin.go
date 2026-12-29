@@ -20,6 +20,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/hacrubin/hacbox/core-daemon/internal/appbundle"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
@@ -43,7 +44,9 @@ func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 	return scanBundles(appRoots(), icons), nil
 }
 
-// Include subfolders such as Utilities but never recurse into a package or a symlink.
+// Include subfolders such as Utilities but never recurse into a package or
+// follow a symlink to a directory tree. A terminal .app link (notably Safari
+// on a system cryptex) is indexed by its actual executable's bundle path.
 func scanBundles(roots []string, icons string) []model.InstalledAppInfo {
 	apps := []model.InstalledAppInfo{}
 	seen := make(map[string]bool)
@@ -51,10 +54,20 @@ func scanBundles(roots []string, icons string) []model.InstalledAppInfo {
 	scan = func(dir string, depth int) {
 		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
-			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			if strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
 			path := filepath.Join(dir, entry.Name())
+			if !entry.IsDir() {
+				if entry.Type()&os.ModeSymlink == 0 || !strings.EqualFold(filepath.Ext(path), ".app") {
+					continue
+				}
+				target, err := filepath.EvalSymlinks(path)
+				if err != nil || appbundle.MacBundleRoot(target) != target {
+					continue
+				}
+				path = target
+			}
 			if seen[path] {
 				continue
 			}
@@ -97,7 +110,7 @@ func bundleInfo(path, icons string) (model.InstalledAppInfo, bool) {
 		return app, false
 	}
 	exe := filepath.Join(path, "Contents", "MacOS", executable)
-	if info, err := os.Stat(exe); err != nil || !info.Mode().IsRegular() {
+	if info, err := os.Stat(exe); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
 		return app, false
 	}
 	name := fields["CFBundleDisplayName"]
@@ -154,8 +167,8 @@ func ListRunningProcesses(dataDir string) ([]model.RunningProcessInfo, error) {
 		}
 		seen[path] = true
 		proc := model.RunningProcessInfo{PID: uint32(pid), Name: filepath.Base(path), ExecPath: path, Dir: filepath.Dir(path)}
-		if idx := strings.Index(path, ".app/"); idx > 0 {
-			proc.Dir = path[:idx+4]
+		if bundle := appbundle.MacBundleRoot(path); bundle != "" {
+			proc.Dir = bundle
 			if dataDir != "" {
 				proc.IconData = readCachedIconDataURI(iconCachePath(filepath.Join(dataDir, "app-icons"), proc.Dir))
 			}

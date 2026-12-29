@@ -45,7 +45,9 @@ func MixedUDPDialer(port int) N.Dialer {
 }
 
 // Supported controls config compilation even if the selected backend needs authorization.
-func Supported() bool { return runtime.GOOS == "windows" || runtime.GOOS == "linux" }
+func Supported() bool {
+	return runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "darwin"
+}
 
 func (cfg Config) reportFailure(reason string) {
 	if cfg.OnStateChange != nil {

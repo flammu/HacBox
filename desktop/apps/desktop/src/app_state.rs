@@ -156,6 +156,10 @@ impl LaunchOptions {
     pub fn is_isolated_test_run(&self) -> bool {
         self.data_dir_override.is_some()
     }
+
+    pub fn isolates_macos_proxy(&self, platform: PlatformKind) -> bool {
+        platform == PlatformKind::MacOS && self.is_isolated_test_run()
+    }
 }
 
 /// Primary sidebar navigation pages (all 15 HacBox Desktop screens).
@@ -1676,6 +1680,8 @@ impl Default for HacAppState {
 impl HacAppState {
     pub(crate) fn tun_supported(&self) -> bool {
         self.platform != PlatformKind::MacOS
+            || (self.privilege.platform == "darwin"
+                && (self.privilege.tun_supported || self.settings.tun_enabled))
     }
 
     /// Keep the off switch reachable if a service update removes eBPF access.
@@ -1689,7 +1695,11 @@ impl HacAppState {
                     || self.privilege.win_bridge_available
                     || self.settings.win_bridge_enabled
             }
-            PlatformKind::MacOS => false,
+            PlatformKind::MacOS => {
+                self.privilege.platform == "darwin"
+                    && (self.privilege.win_bridge_supported == Some(true)
+                        || self.settings.win_bridge_enabled)
+            }
         }
     }
 
@@ -1704,6 +1714,9 @@ impl HacAppState {
     /// True whenever enabling Transparent Proxy needs privileged core-service
     /// authorization first (Windows WinDivert or Linux eBPF).
     pub(crate) fn win_bridge_needs_auth(&self) -> bool {
+        if self.platform == PlatformKind::MacOS {
+            return self.bridge_supported() && !self.privilege.win_bridge_available;
+        }
         if self.bridge_needs_service() {
             return true;
         }
@@ -2175,6 +2188,13 @@ impl HacAppState {
                 self.dispatch(AppCommand::RefreshRecentLogs);
             }
             NavPage::Settings => {
+                if self.platform == PlatformKind::MacOS {
+                    self.dispatch(AppCommand::RefreshPrivilegeStatus);
+                    self.dispatch(AppCommand::RefreshAppBundles {
+                        force: false,
+                        scope: "tun".into(),
+                    });
+                }
                 if self.settings.agent_control.enabled {
                     self.dispatch(AppCommand::RefreshAgentStatus);
                 }
@@ -2912,7 +2932,13 @@ impl HacAppState {
             ActiveModal::Onboarding => {
                 self.modal_edits.onboarding_step = 0;
                 self.modal_edits.onboarding_preset =
-                    if self.bridge_supported() && !self.bridge_needs_service() {
+                    if self.launch.isolates_macos_proxy(self.platform) {
+                        OnboardingPreset::LocalOnly
+                    } else if self.bridge_supported()
+                        && !self.bridge_needs_service()
+                        && (self.platform != PlatformKind::MacOS
+                            || self.privilege.win_bridge_available)
+                    {
                         OnboardingPreset::SysAndBridge
                     } else {
                         OnboardingPreset::SysOnly

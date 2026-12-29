@@ -322,7 +322,9 @@ fn view_onboarding_modal(
 ) {
     let t = &theme.tokens;
     let is_en = s.locale == ResolvedLocale::En;
-    let has_bridge = state.bridge_supported();
+    let isolated = state.launch.isolates_macos_proxy(state.platform);
+    let has_bridge = !isolated && state.bridge_supported();
+    let is_mac = state.platform == PlatformKind::MacOS;
     let step = state.modal_edits.onboarding_step.min(1);
 
     let step_dots = row()
@@ -360,7 +362,9 @@ fn view_onboarding_modal(
                 ResolvedLocale::ZhTw => "瀏覽器與一般應用程式",
                 ResolvedLocale::ZhCn => "浏览器与常规软件",
             },
-            if !state.tun_supported() {
+            if isolated {
+                s.macos_isolated_proxy
+            } else if is_mac {
                 s.macos_system_hint
             } else if is_en {
                 "Routes browsers and proxy-aware desktop apps with zero driver overhead."
@@ -372,30 +376,35 @@ fn view_onboarding_modal(
             cards.push((
                 HacGlyph::Apps,
                 s.win_bridge_mode,
-                if is_en { "Recommended Pair" } else { "推荐搭配" },
-                if is_en {
+                if is_mac { s.macos_network_extension } else if is_en { "Recommended Pair" } else { "推荐搭配" },
+                if is_mac { s.macos_extension_scope } else if is_en {
                     "Transparently captures only the apps you choose (Git, CLI, IDEs) alongside System Proxy."
                 } else {
                     "按进程精准接管不走系统代理的软件（Git、终端、IDE、游戏），可与系统代理同开。"
                 },
             ));
         }
-        if state.tun_supported() {
+        if !isolated && state.tun_supported() {
             cards.push((
                 HacGlyph::Bolt,
                 s.tun_mode,
-                if is_en {
+                if is_mac {
+                    s.macos_tun_service
+                } else if is_en {
                     "Full-Device NIC"
                 } else {
                     "全机虚拟网卡"
                 },
-                if is_en {
+                if is_mac {
+                    s.macos_tun_scope
+                } else if is_en {
                     "Creates a virtual network adapter to capture all system traffic including UDP."
                 } else {
                     "建立虚拟网卡接管整机流量（含未知子进程与 UDP），适合全机兜底场景。"
                 },
             ));
-        } else {
+        }
+        if state.platform == PlatformKind::MacOS {
             cards.push((
                 HacGlyph::Connections,
                 s.local_proxy,
@@ -482,13 +491,17 @@ fn view_onboarding_modal(
         if has_bridge {
             presets.push((
                 OnboardingPreset::SysAndBridge,
-                if is_en {
+                if is_mac { s.macos_bridge_preset } else if is_en {
                     "System Proxy + App Bridge"
                 } else {
                     "系统代理 + 透明代理"
                 },
-                s.onboarding_preset_recommended,
-                if is_en {
+                if is_mac && !state.privilege.win_bridge_available {
+                    s.macos_network_extension
+                } else {
+                    s.onboarding_preset_recommended
+                },
+                if is_mac { s.macos_extension_scope } else if is_en {
                     "Best daily balance: browsers use System Proxy while selected dev tools & CLIs route via App Bridge."
                 } else {
                     "日常最佳平衡：浏览器走系统代理，终端与开发工具按进程走透明代理。"
@@ -496,7 +509,7 @@ fn view_onboarding_modal(
                 true,
             ));
         }
-        if state.tun_supported() {
+        if !is_mac {
             presets.push((
                 OnboardingPreset::SysOnly,
                 if is_en {
@@ -527,14 +540,29 @@ fn view_onboarding_modal(
                 },
                 true,
             ));
-        } else {
+        } else if !isolated {
             presets.push((
                 OnboardingPreset::SysOnly,
                 s.system_proxy,
-                s.onboarding_preset_recommended,
+                if has_bridge && state.privilege.win_bridge_available {
+                    "HTTP / SOCKS"
+                } else {
+                    s.onboarding_preset_recommended
+                },
                 s.macos_system_hint,
                 false,
             ));
+        }
+        if is_mac && !isolated && state.tun_supported() {
+            presets.push((
+                OnboardingPreset::TunOnly,
+                s.macos_tun_preset,
+                s.macos_tun_service,
+                s.macos_tun_scope,
+                true,
+            ));
+        }
+        if is_mac {
             presets.push((
                 OnboardingPreset::LocalOnly,
                 s.local_proxy,
@@ -619,19 +647,21 @@ fn view_onboarding_modal(
             );
         }
 
-        let bridge_auth =
-            selected == OnboardingPreset::SysAndBridge && state.bridge_needs_service();
-        let require_auth = bridge_auth
-            || (needs_elev
-                && !state.privilege.tun_ready
-                && !(selected == OnboardingPreset::SysAndBridge
-                    && state.platform == PlatformKind::Linux));
+        let bridge_auth = selected == OnboardingPreset::SysAndBridge
+            && (state.bridge_needs_service() || (is_mac && state.win_bridge_needs_auth()));
+        let require_auth = if selected == OnboardingPreset::SysAndBridge {
+            state.win_bridge_needs_auth()
+        } else {
+            needs_elev && !state.privilege.tun_ready
+        };
         if require_auth {
             body.push(inline_alert_banner(
                 theme,
                 AlertTone::Warning,
                 None,
-                if bridge_auth && state.privilege.service_installed {
+                if is_mac {
+                    if bridge_auth { s.macos_extension_hint } else { s.macos_tun_hint }
+                } else if bridge_auth && state.privilege.service_installed {
                     s.bridge_update_linux
                 } else if is_en {
                     "This preset requires core elevation. Clicking Start will request one-time authorization."
@@ -671,6 +701,16 @@ fn view_onboarding_modal(
                 false,
                 move |st: &mut HacAppState| {
                     let chosen = st.modal_edits.onboarding_preset;
+                    if is_mac && require_auth {
+                        // Leave the user's existing intake intact until macOS
+                        // has approved the requested component.
+                        st.close_modal();
+                        st.dispatch(AppCommand::ManageMacNetwork {
+                            transparent: bridge_auth,
+                            action: crate::commands::MacNetworkAction::ApplyPreset,
+                        });
+                        return;
+                    }
                     match chosen {
                         OnboardingPreset::SysAndBridge => {
                             st.settings.system_proxy_enabled = true;
@@ -976,8 +1016,31 @@ fn view_mode_guide_modal(
     let is_windows = state.platform == PlatformKind::Windows;
 
     let (modes, combo_label, combo_body, tip_label, tip_body, rerun_label) = match s.locale {
-        _ if !state.tun_supported() => (
-            Vec::new(),
+        _ if state.platform == PlatformKind::MacOS => (
+            {
+                let mut modes = Vec::new();
+                if state.bridge_supported() {
+                    modes.push(GuideModeItem {
+                        glyph: HacGlyph::Apps,
+                        title: s.win_bridge_mode,
+                        badge: s.macos_network_extension,
+                        badge_accent: Some(t.green),
+                        summary: s.macos_extension_scope,
+                        detail: s.macos_extension_hint,
+                    });
+                }
+                if state.tun_supported() {
+                    modes.push(GuideModeItem {
+                        glyph: HacGlyph::Bolt,
+                        title: s.tun_mode,
+                        badge: s.macos_tun_service,
+                        badge_accent: Some(t.primary),
+                        summary: s.macos_tun_scope,
+                        detail: s.macos_tun_hint,
+                    });
+                }
+                modes
+            },
             s.system_proxy,
             s.macos_system_hint,
             s.local_proxy,
@@ -1275,6 +1338,12 @@ fn view_privilege_prompt_modal(
     let retry = matches!(state.modal, ActiveModal::ServiceRecovery);
     let desc = if retry {
         s.service_retry_body
+    } else if state.platform == PlatformKind::MacOS {
+        if for_winbridge {
+            s.macos_extension_hint
+        } else {
+            s.macos_tun_hint
+        }
     } else if is_linux {
         if for_winbridge {
             if state.privilege.service_installed {
@@ -1295,6 +1364,8 @@ fn view_privilege_prompt_modal(
 
     let cta_label = if retry {
         s.service_retry_button
+    } else if state.platform == PlatformKind::MacOS {
+        s.macos_install
     } else if is_linux {
         if for_winbridge && state.privilege.service_installed {
             s.bridge_reinstall_linux
@@ -1340,7 +1411,12 @@ fn view_privilege_prompt_modal(
                     return;
                 }
                 st.close_modal();
-                if st.platform == PlatformKind::Linux && for_winbridge {
+                if st.platform == PlatformKind::MacOS {
+                    st.dispatch(AppCommand::ManageMacNetwork {
+                        transparent: for_winbridge,
+                        action: crate::commands::MacNetworkAction::Enable,
+                    });
+                } else if st.platform == PlatformKind::Linux && for_winbridge {
                     st.dispatch(AppCommand::AuthorizeBridge { enable_after: true });
                 } else {
                     st.dispatch(AppCommand::InstallService);
@@ -1353,6 +1429,12 @@ fn view_privilege_prompt_modal(
         "modal-privilege-prompt",
         if retry {
             s.service_retry_title
+        } else if state.platform == PlatformKind::MacOS {
+            if for_winbridge {
+                s.macos_network_extension
+            } else {
+                s.macos_tun_service
+            }
         } else {
             s.priv_prompt_title
         },

@@ -35,6 +35,7 @@ pub struct TraySnapshot {
     pub connected: bool,
     pub outbound_mode: String,
     pub system_proxy_enabled: bool,
+    pub system_proxy_isolated: bool,
     pub tun_supported: bool,
     pub tun_enabled: bool,
     pub tun_ready: bool,
@@ -64,6 +65,7 @@ impl Default for TraySnapshot {
             connected: false,
             outbound_mode: "RULE".into(),
             system_proxy_enabled: false,
+            system_proxy_isolated: false,
             tun_supported: PlatformKind::current() != PlatformKind::MacOS,
             tun_enabled: false,
             tun_ready: false,
@@ -96,8 +98,15 @@ impl TraySnapshot {
         self.system_proxy_enabled = snap.settings.system_proxy_enabled;
         self.tun_enabled = snap.settings.tun_enabled;
         self.tun_ready = snap.privilege.tun_ready;
-        self.win_bridge_supported = PlatformKind::current() != PlatformKind::MacOS
-            && snap.privilege.win_bridge_supported.unwrap_or(true);
+        if PlatformKind::current() == PlatformKind::MacOS {
+            let mac = snap.privilege.platform == "darwin";
+            self.tun_supported = mac && (snap.privilege.tun_supported || self.tun_enabled);
+            self.win_bridge_supported = mac
+                && (snap.privilege.win_bridge_supported == Some(true)
+                    || snap.settings.win_bridge_enabled);
+        } else {
+            self.win_bridge_supported = snap.privilege.win_bridge_supported.unwrap_or(true);
+        }
         self.win_bridge_available = snap.privilege.win_bridge_available;
         self.win_bridge_enabled = snap.settings.win_bridge_enabled;
         self.win_bridge_state =
@@ -367,11 +376,13 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
     items.push(mode_submenu);
 
     items.push(TrayItem::Separator);
-    items.push(TrayItem::check(
-        "toggle-sysproxy",
-        sys_proxy_label,
-        snap.system_proxy_enabled,
-    ));
+    if !snap.system_proxy_isolated {
+        items.push(TrayItem::check(
+            "toggle-sysproxy",
+            sys_proxy_label,
+            snap.system_proxy_enabled,
+        ));
+    }
     if snap.win_bridge_supported {
         let bridge_needs_auth = if PlatformKind::current() == PlatformKind::Windows {
             !snap.tun_ready
@@ -433,8 +444,15 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn start(app_handle: AppHandle<HacAppState>, bus: CommandBus) -> Arc<Self> {
-        let snapshot = Arc::new(Mutex::new(TraySnapshot::default()));
+    pub fn start(
+        app_handle: AppHandle<HacAppState>,
+        bus: CommandBus,
+        system_proxy_isolated: bool,
+    ) -> Arc<Self> {
+        let snapshot = Arc::new(Mutex::new(TraySnapshot {
+            system_proxy_isolated,
+            ..Default::default()
+        }));
         let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
 
         let idle_icon = load_tray_icon(false);
@@ -693,6 +711,24 @@ fn load_tray_icon(active: bool) -> TrayIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_isolated_tray_omits_system_proxy() {
+        for isolated in [true, false] {
+            let snap = TraySnapshot {
+                system_proxy_isolated: isolated,
+                language: "ZH_CN".into(),
+                ..Default::default()
+            };
+            let menu = build_tray_menu(&snap);
+            assert_eq!(
+                menu.iter().any(
+                    |item| matches!(item, TrayItem::Check { label, .. } if label == "系统代理")
+                ),
+                !isolated
+            );
+        }
+    }
 
     #[test]
     fn tray_menu_uses_compact_labels_localized_outbound_mode_and_truncates_long_nodes() {

@@ -1350,6 +1350,7 @@ impl DesktopUpdater {
 
         let req = UpdateApplyRequest {
             package_path: pkg_path,
+            sha256: expected_sha,
             target_version,
             updates_dir: self.config.updates_dir.clone(),
             data_dir: self.config.data_dir.clone(),
@@ -1518,7 +1519,7 @@ fn load_persisted_state(
         }
     }
 
-    // Surface any failed native update handoff recorded by `hacbox-updater.exe` so the user
+    // Surface any failed native update handoff recorded by the platform helper so the user
     // immediately sees why the restart rolled back instead of silently landing on the old version.
     let result_path = updates_dir.join("last-apply-result.json");
     if let Ok(raw_res) = fs::read_to_string(&result_path)
@@ -1530,7 +1531,7 @@ fn load_persisted_state(
             || compare_semver(&res.target_version, current_version) == std::cmp::Ordering::Greater;
         if still_behind {
             merged.error = Some(format!(
-                "上次原地更新失败并已回滚：{}（可查看 updates/apply-update.log）",
+                "上次原地更新未完成，{}（可查看 updates/apply-update.log）",
                 res.error.trim()
             ));
         }

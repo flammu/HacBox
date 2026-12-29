@@ -121,6 +121,8 @@ pub trait AutostartHost: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateApplyRequest {
     pub package_path: PathBuf,
+    #[serde(default)]
+    pub sha256: String,
     pub target_version: String,
     pub updates_dir: PathBuf,
     pub data_dir: PathBuf,

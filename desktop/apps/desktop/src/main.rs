@@ -989,6 +989,10 @@ fn apply_login_preference(launch: &mut LaunchOptions, data_dir: &std::path::Path
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(status) = hacbox_platform::macos::dispatch_network_host() {
+        std::process::exit(status);
+    }
     // OpenCode Windows handoff hygiene: shed PCA compat layers and leave install folder before
     // spawning any child processes or relaunches.
     #[cfg(windows)]
@@ -1247,6 +1251,184 @@ mod tests {
     }
 
     #[test]
+    fn macos_all_four_controls_fit_each_dashboard() {
+        use crate::app_state::DashboardStyle;
+        for style in DashboardStyle::ALL {
+            for width in [770.0, 950.0, 1280.0] {
+                let mut state = build_qa_showcase_state();
+                state.platform = hacbox_platform::PlatformKind::MacOS;
+                state.dashboard_style = style;
+                state.settings.language = "EN".into();
+                state.privilege.platform = "darwin".into();
+                state.privilege.tun_supported = true;
+                state.privilege.win_bridge_supported = Some(true);
+                state.navigate(NavPage::Dashboard);
+                let mut rt = Runtime::new(state, view_shell, (width, 2048.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let controls = [
+                    "dash-toggle-sysproxy-row",
+                    "dash-toggle-winbridge-row",
+                    "dash-local-proxy",
+                    "dash-toggle-tun-row",
+                ]
+                .map(|key| {
+                    elements
+                        .iter()
+                        .find(|el| el.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("missing {key} in {style:?}"))
+                        .rect
+                });
+                for (i, &[x, y, w, h]) in controls.iter().enumerate() {
+                    assert!(
+                        x >= 0.0 && w > 0.0 && h > 0.0 && x + w <= width + 1.0,
+                        "offscreen in {style:?} at {width} {controls:?}"
+                    );
+                    for &[left, top, other_w, other_h] in &controls[..i] {
+                        assert!(
+                            x + w <= left
+                                || left + other_w <= x
+                                || y + h <= top
+                                || top + other_h <= y,
+                            "overlap in {style:?} at {width} {controls:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macos_onboarding_respects_each_permission_and_keeps_local_mode() {
+        use crate::commands::MacNetworkAction;
+        for approved in [false, true] {
+            for (idx, sys, tunnel, bridge) in [
+                (0, true, false, true),
+                (1, true, false, false),
+                (2, false, true, false),
+                (3, false, false, false),
+            ] {
+                let (tx, rx) = mpsc::channel();
+                let mut state = HacAppState::default();
+                state.platform = hacbox_platform::PlatformKind::MacOS;
+                state.bus = CommandBus::new(tx);
+                state.privilege.platform = "darwin".into();
+                state.privilege.tun_supported = true;
+                state.privilege.win_bridge_supported = Some(true);
+                // Leave the other component in the opposite state.
+                state.privilege.tun_ready = if tunnel { approved } else { !approved };
+                state.privilege.win_bridge_available = if bridge { approved } else { !approved };
+                state.settings.system_proxy_enabled = false;
+                state.open_onboarding();
+                let mut rt = Runtime::new(state, view_shell, (1180.0, 760.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                click_key(&mut rt, "onboarding-next");
+                click_key(&mut rt, &format!("onboarding-preset-{idx}"));
+                click_key(&mut rt, "onboarding-finish");
+                let saved = &rt.state.settings;
+                let modes = (
+                    saved.system_proxy_enabled,
+                    saved.tun_enabled,
+                    saved.win_bridge_enabled,
+                );
+                let commands = drain_commands(&rx);
+                if (tunnel || bridge) && !approved {
+                    assert_eq!(modes, (false, false, false));
+                    assert!(commands.iter().any(
+                        |cmd| matches!(cmd, AppCommand::ManageMacNetwork {
+                        transparent, action: MacNetworkAction::ApplyPreset
+                    } if *transparent == bridge)
+                    ));
+                    assert!(
+                        !commands
+                            .iter()
+                            .any(|cmd| matches!(cmd, AppCommand::SaveSettings { .. }))
+                    );
+                } else {
+                    assert_eq!(
+                        modes,
+                        (sys, tunnel, bridge),
+                        "preset {idx}, approval {approved}"
+                    );
+                    assert!(
+                        commands
+                            .iter()
+                            .any(|cmd| matches!(cmd, AppCommand::SaveSettings { .. }))
+                    );
+                    assert!(
+                        !commands
+                            .iter()
+                            .any(|cmd| matches!(cmd, AppCommand::ManageMacNetwork { .. }))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macos_can_disable_a_disconnected_mode_after_revocation() {
+        for bridge in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.bus = CommandBus::new(tx);
+            state.privilege.platform = "darwin".into();
+            state.privilege.win_bridge_supported = Some(false);
+            state.status.state = CoreState::Stopped;
+            state.settings.tun_enabled = !bridge;
+            state.settings.win_bridge_enabled = bridge;
+            let mut rt = Runtime::new(state, view_shell, (1180.0, 1040.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            click_key(
+                &mut rt,
+                if bridge {
+                    "dash-toggle-winbridge"
+                } else {
+                    "dash-toggle-tun"
+                },
+            );
+            assert!(!rt.state.settings.tun_enabled && !rt.state.settings.win_bridge_enabled);
+            assert!(rt.find("modal-priv-install").is_none());
+            assert!(rx.try_iter().any(|cmd| match cmd {
+                AppCommand::SetWinBridge { enabled: false, .. } => bridge,
+                AppCommand::SetTun { enabled: false, .. } => !bridge,
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn macos_isolated_dashboard_and_onboarding_only_offer_local_proxy() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = HacAppState::default();
+        state.platform = hacbox_platform::PlatformKind::MacOS;
+        state.launch = LaunchOptions::parse_args(["--data-dir", "/tmp/test-profile"]);
+        state.bus = CommandBus::new(tx);
+        state.status.state = CoreState::Stopped;
+        state.settings.system_proxy_enabled = false;
+        let mut rt = Runtime::new(state, view_shell, (1280.0, 1600.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("dash-toggle-sysproxy-badge").is_some());
+        click_key(&mut rt, "dash-toggle-sysproxy");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert_eq!(rt.state.status.state, CoreState::Stopped);
+        assert!(
+            !rx.try_iter()
+                .any(|cmd| matches!(cmd, AppCommand::SetSystemProxy { .. }))
+        );
+        rt.update(|st, _| st.open_onboarding());
+        rt.frame(0.0);
+        click_key(&mut rt, "onboarding-next");
+        assert!(rt.find("onboarding-preset-0").is_some());
+        assert!(rt.find("onboarding-preset-1").is_none());
+        click_key(&mut rt, "onboarding-finish");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert!(rx.try_iter().any(|cmd| matches!(cmd,
+            AppCommand::SaveSettings { settings, .. } if !settings.system_proxy_enabled
+        )));
+    }
+
+    #[test]
     fn macos_exposes_only_supported_proxy_controls() {
         let (tx, rx) = mpsc::channel();
         let mut state = HacAppState::default();
@@ -1301,6 +1483,74 @@ mod tests {
         assert!(rt.state.settings.system_proxy_enabled);
         assert!(!rt.state.settings.tun_enabled);
         assert!(!rt.state.settings.win_bridge_enabled);
+    }
+
+    #[test]
+    fn macos_network_controls_follow_each_signed_component_independently() {
+        use crate::commands::MacNetworkAction;
+        for (tun, bridge) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.bus = CommandBus::new(tx);
+            state.privilege.platform = "darwin".into();
+            state.privilege.win_bridge_supported = Some(bridge);
+            state.privilege.tun_supported = tun;
+            state.app_bundles.push(hacbox_core_client::AppBundleInfo {
+                id: "git".into(),
+                name: "Git".into(),
+                supports_sync: true,
+                ..Default::default()
+            });
+            let mut rt = Runtime::new(state, view_shell, (1280.0, 2800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            assert!(rt.find("dash-local-proxy").is_some());
+            assert_eq!(rt.find("dash-toggle-tun-label").is_some(), tun);
+            assert_eq!(rt.find("dash-toggle-winbridge-label").is_some(), bridge);
+            if tun || bridge {
+                click_key(
+                    &mut rt,
+                    if tun {
+                        "dash-toggle-tun"
+                    } else {
+                        "dash-toggle-winbridge"
+                    },
+                );
+                assert!(rt.find("modal-priv-install").is_some());
+                click_key(&mut rt, "modal-priv-install");
+                assert!(
+                    rx.try_iter()
+                        .any(|cmd| matches!(cmd, AppCommand::ManageMacNetwork {
+                    transparent, action: MacNetworkAction::Enable
+                } if transparent != tun))
+                );
+                assert!(!rt.state.settings.tun_enabled && !rt.state.settings.win_bridge_enabled);
+            }
+            rt.update(|st, _| st.open_standalone_settings());
+            rt.frame(0.0);
+            assert!(rt.find("mac-tool-git").is_some());
+            assert_eq!(rt.find("mac-tun-install").is_some(), tun);
+            assert_eq!(rt.find("mac-extension-install").is_some(), bridge);
+            assert!(rt.find("mac-extension-remove").is_none());
+            assert_eq!(rt.find("settings-tun-stack-row").is_some(), tun);
+            rt.update(move |st, _| {
+                st.privilege.service_installed = tun;
+                st.privilege.win_bridge_installed = bridge;
+            });
+            rt.frame(0.0);
+            assert_eq!(rt.find("mac-extension-remove").is_some(), bridge);
+            assert_eq!(rt.find("mac-extension-install").is_some(), bridge);
+            assert_eq!(rt.find("mac-tun-remove").is_some(), tun);
+            assert_eq!(rt.find("mac-tun-install").is_some(), tun);
+            rt.update(move |st, _| {
+                st.privilege.tun_ready = tun;
+                st.privilege.win_bridge_available = bridge;
+            });
+            rt.frame(0.0);
+            assert_eq!(rt.find("mac-tun-remove").is_some(), tun);
+            assert!(rt.find("mac-extension-install").is_none());
+            assert!(rt.find("mac-tun-install").is_none());
+        }
     }
 
     #[test]
@@ -3313,6 +3563,49 @@ mod tests {
             std::fs::write(path, &png).expect("write QA screenshot PNG");
         }
         png
+    }
+
+    #[test]
+    fn macos_network_settings_and_approval_render_without_a_signed_host() {
+        use crate::app_state::{DashboardStyle, OnboardingPreset};
+
+        // Render the signed-package UI with test data, without registering
+        // a service or requesting system permission on the runner.
+        let dump = std::env::var_os("HACBOX_DUMP_SHOTS_DIR").map(std::path::PathBuf::from);
+        for (screen, language, size) in [
+            ("network", "ZH_CN", (1180.0, 760.0)),
+            ("network-settings", "ZH_CN", (1180.0, 1350.0)),
+            ("network-preset", "ZH_CN", (1024.0, 720.0)),
+            ("network-authorize", "EN", (960.0, 700.0)),
+            ("network-guide", "ZH_TW", (1024.0, 760.0)),
+        ] {
+            let mut state = build_qa_showcase_state();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.settings.language = language.into();
+            state.data_dir = "/Users/demo/Library/Application Support/HacBox".into();
+            state.settings.win_bridge_enabled = false;
+            state.dashboard_style = DashboardStyle::Landmark;
+            state.privilege = hacbox_core_client::PrivilegeStatus {
+                platform: "darwin".into(),
+                tun_supported: true,
+                win_bridge_supported: Some(true),
+                ..Default::default()
+            };
+            state.navigate(NavPage::Dashboard);
+            match screen {
+                "network-settings" => state.open_standalone_settings(),
+                "network-preset" => {
+                    state.open_onboarding();
+                    state.modal_edits.onboarding_step = 1;
+                    state.modal_edits.onboarding_preset = OnboardingPreset::SysAndBridge;
+                }
+                "network-authorize" => state.open_privilege_prompt(true),
+                "network-guide" => state.open_mode_guide(),
+                _ => (),
+            }
+            let dest = dump.as_ref().map(|d| d.join(format!("macos-{screen}.png")));
+            capture_shell_png(state, screen == "network-authorize", size, dest.as_deref());
+        }
     }
 
     #[test]

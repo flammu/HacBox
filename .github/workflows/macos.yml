@@ -7,11 +7,23 @@ on:
     paths:
       - '.github/workflows/macos.yml'
       # Leave unrelated pushes to the project's existing manual CI.
-      - 'desktop/**/macos/**'
+      - 'desktop/installer/macos/**'
+      - 'desktop/crates/hacbox-platform/**'
+      - 'desktop/apps/desktop/src/**'
+      - 'desktop/crates/hacbox-core-client/src/**'
+      - 'desktop/crates/hacbox-updater/src/**'
       - 'core-daemon/**/*darwin*'
+      - 'core-daemon/internal/mactun/**'
+      - 'core-daemon/internal/winbridge/**'
+      - 'core-daemon/internal/rpc/network_privileges*'
+      - 'core-daemon/internal/rpc/server.go'
+      - 'core-daemon/cmd/hacbox-core/main.go'
+      - 'core-daemon/internal/appbundle/**'
       - 'core-daemon/internal/sysproxy/macos*.go'
       - 'core-daemon/internal/sysproxy/testdata/preferences.m'
       - 'scripts/*desktop_macos.*'
+      - 'scripts/test_macos_network.mjs'
+      - 'scripts/test_macos_distribution.sh'
       - 'scripts/desktop_release_assets.mjs'
       - 'scripts/generate_update_feed.mjs'
       - 'scripts/test_release_assets.mjs'
@@ -31,16 +43,9 @@ permissions:
 
 jobs:
   macos:
-    name: Build and test macOS (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: xcode-27
-            arch: arm64
-          - os: macos-26-intel
-            arch: x64
-    runs-on: ${{ matrix.os }}
+    name: Build and test macOS (Apple Silicon)
+    # Only an opt-in release can use the dedicated signing runner.
+    runs-on: ${{ inputs.release_tag != '' && vars.HACBOX_MACOS_SIGNED_RELEASE == 'true' && 'hacbox-macos-signed-arm64' || 'macos-26' }}
     timeout-minutes: 100
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
@@ -56,26 +61,35 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
+          # The signing machine uses only its own local build caches.
+          cache: ${{ inputs.release_tag == '' || vars.HACBOX_MACOS_SIGNED_RELEASE != 'true' }}
           cache-dependency-path: |
             core-daemon/go.sum
             core-shared/go.sum
       - name: Test native network preferences without modifying this Mac
         working-directory: core-daemon
         run: |
+          test "$(uname -m)" = arm64
+          test "$(go env GOARCH)" = arm64
           test "$(go env CGO_ENABLED)" = 1
-          go test ./internal/sysproxy ./internal/appscan ./internal/store
+          go test ./internal/sysproxy ./internal/appscan ./internal/store ./internal/appbundle
+          go test -race ./cmd/hacbox-tun-helper ./cmd/hacbox-update ./internal/mactun/... ./internal/winbridge/... ./internal/elevate
+      - name: Compile and test the Network Extension without registering it
+        run: |
+          bash desktop/installer/macos/transparent/build.sh --check
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Check platform packaging and update feeds
         run: node --test scripts/test_release_assets.mjs scripts/test_update_feed.mjs
       - uses: actions/cache@v4
+        if: inputs.release_tag == '' || vars.HACBOX_MACOS_SIGNED_RELEASE != 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             desktop/target
-          key: macos-${{ matrix.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml', 'desktop/patches/*.patch') }}
+          key: macos-arm64-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml', 'desktop/patches/*.patch') }}
       - name: Check Rust workspace with pinned toolchain
         working-directory: desktop
         run: |
@@ -86,25 +100,25 @@ jobs:
       - name: Test Go core
         if: ${{ !cancelled() }}
         run: |
-          tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
+          tags="http2legacy,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
           (cd core-shared && go test -tags "$tags" ./...)
           (cd core-daemon && go test -tags "$tags" ./...)
       - name: Fetch bundled sing-box dashboard
         uses: ./.github/actions/sing-box-dashboard
         with:
           dest: desktop/resources/sb-dashboard
-      - name: Package signed app, ZIP and DMG
-        run: ./scripts/build_desktop_macos.sh
+      - name: Require complete signing inputs for a Developer ID release
+        if: inputs.release_tag != '' && vars.HACBOX_MACOS_SIGNED_RELEASE == 'true'
+        run: |
+          : "${HACBOX_MACOS_SIGN_IDENTITY:?Developer ID identity is missing}"
+          : "${HACBOX_MACOS_NOTARY_PROFILE:?Notary keychain profile is missing}"
+          test -s "${HACBOX_MACOS_APP_PROFILE:?Host provisioning profile is missing}"
+          test -s "${HACBOX_MACOS_TRANSPARENT_PROFILE:?Extension provisioning profile is missing}"
+      - name: Package app, ZIP and DMG
+        run: ./scripts/build_desktop_macos.sh --arch arm64
       - name: Verify distribution and launch the packaged desktop
         id: smoke
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          (cd desktop/dist && shasum -a 256 -c ./*-macos-"$ARCH".*.sha256)
-          ditto -x -k desktop/dist/*-macos-"$ARCH".zip "$RUNNER_TEMP/app test"
-          app="$RUNNER_TEMP/app test/HacBox.app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          node scripts/test_desktop_macos.mjs "$app"
+        run: ./scripts/test_macos_distribution.sh desktop/dist/*-macos-arm64.zip
       - name: Show the faulting thread if the desktop crashed
         if: failure() && steps.smoke.outcome == 'failure'
         run: |
@@ -128,38 +142,9 @@ jobs:
         if: inputs.release_tag != ''
         uses: actions/upload-artifact@v4
         with:
-          name: hacbox-desktop-macos-${{ matrix.arch }}
+          name: hacbox-desktop-macos-arm64
           path: |
-            desktop/dist/HacBox-v*-macos-*.zip
-            desktop/dist/HacBox-v*-macos-*.dmg
+            desktop/dist/HacBox-v*-macos-arm64.zip
+            desktop/dist/HacBox-v*-macos-arm64.dmg
           if-no-files-found: error
           compression-level: 0
-
-  cross-build:
-    name: Cross-build ARM64 on Intel
-    # Validate the alternate toolchain and bundle without depending on a
-    # second architecture at runtime. Release jobs still require both natives.
-    if: github.event_name == 'push' && inputs.release_tag == ''
-    runs-on: macos-26-intel
-    timeout-minutes: 75
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.x'
-          cache: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Install ARM64 target for the pinned compiler
-        working-directory: desktop
-        run: rustup target add aarch64-apple-darwin
-      - name: Cross-build and verify the optimized Apple Silicon bundle
-        run: |
-          ./scripts/build_desktop_macos.sh --arch arm64
-          (cd desktop/dist && shasum -a 256 -c ./*-macos-arm64.*.sha256)

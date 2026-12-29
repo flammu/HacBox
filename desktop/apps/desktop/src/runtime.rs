@@ -771,6 +771,8 @@ pub struct RuntimeController {
     startup_autoconnect_done: AtomicBool,
     autostart_sync: Mutex<AutostartSync>,
     service_recovery: Mutex<ServiceRecovery>,
+    #[cfg(target_os = "macos")]
+    mac_network_busy: AtomicBool,
     last_applied_color_scheme: Mutex<Option<rune::ColorScheme>>,
     suppress_stopped_status_events: Arc<AtomicUsize>,
     apps_seq: AtomicU64,
@@ -949,15 +951,22 @@ impl RuntimeController {
         live_stats: LiveStatsHandles,
     ) -> Arc<Self> {
         let paths = services.paths.clone();
-        let tray = TrayController::start(app_handle.clone(), bus.clone());
+        let tray = TrayController::start(
+            app_handle.clone(),
+            bus.clone(),
+            launch.isolates_macos_proxy(services.platform),
+        );
 
-        let core = CoreClient::new(CoreClientConfig {
-            data_dir: paths.data_dir.clone(),
-            ruleset_dir: paths.ruleset_dir.clone(),
-            core_binary_path: paths.core_binary_path.clone(),
-            platform: services.platform,
-            auto_reconnect: true,
-        });
+        let core = CoreClient::with_desktop_isolation(
+            CoreClientConfig {
+                data_dir: paths.data_dir.clone(),
+                ruleset_dir: paths.ruleset_dir.clone(),
+                core_binary_path: paths.core_binary_path.clone(),
+                platform: services.platform,
+                auto_reconnect: true,
+            },
+            launch.is_isolated_test_run(),
+        );
 
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let sys_proxy = {
@@ -1108,6 +1117,8 @@ impl RuntimeController {
             startup_autoconnect_done: AtomicBool::new(false),
             autostart_sync: Mutex::default(),
             service_recovery: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            mac_network_busy: AtomicBool::new(false),
             last_applied_color_scheme: Mutex::new(None),
             suppress_stopped_status_events: Arc::new(AtomicUsize::new(0)),
             apps_seq: AtomicU64::new(0),
@@ -2783,6 +2794,13 @@ impl RuntimeController {
                 });
             }
             AppCommand::SyncLocalTool { id, enable, scope } => {
+                if self.isolated_run && PlatformKind::current() == PlatformKind::MacOS {
+                    self.app_handle.update(move |st, _| {
+                        st.finish_tool_sync(&id);
+                        st.push_toast(ToastTone::Warning, st.strings().macos_isolated);
+                    });
+                    return;
+                }
                 let acquired = self.syncing_tools.lock().unwrap().insert(id.clone());
                 if !acquired {
                     return;
@@ -3526,6 +3544,15 @@ impl RuntimeController {
                     }
                 });
             }
+            AppCommand::ManageMacNetwork {
+                transparent,
+                action,
+            } => {
+                #[cfg(target_os = "macos")]
+                self.manage_mac_network(transparent, action);
+                #[cfg(not(target_os = "macos"))]
+                let _ = (transparent, action);
+            }
             AppCommand::InstallService => self.begin_service_install(false),
             AppCommand::UninstallService => {
                 let this = Arc::clone(self);
@@ -3542,10 +3569,17 @@ impl RuntimeController {
                 });
             }
             AppCommand::RefreshPrivilegeStatus => {
-                if let Ok(priv_status) = self.core.privilege_status() {
-                    self.app_handle
-                        .update(move |st, _| st.privilege = priv_status);
-                }
+                let this = Arc::clone(self);
+                thread::spawn(move || {
+                    match this
+                        .core
+                        .refresh_privilege_status()
+                        .and_then(|_| this.core.get_state())
+                    {
+                        Ok(snap) => this.publish_snapshot(snap),
+                        Err(err) => this.toast(ToastTone::Error, err.to_string()),
+                    }
+                });
             }
             AppCommand::SetAutostart(enabled) => {
                 let mut sync = self.autostart_sync.lock().unwrap();
@@ -4407,12 +4441,7 @@ impl RuntimeController {
         else {
             return;
         };
-        let bridge_supported = matches!(
-            PlatformKind::current(),
-            PlatformKind::Windows | PlatformKind::Linux
-        );
-        let other_intake_active =
-            settings.tun_enabled || (bridge_supported && settings.win_bridge_enabled);
+        let other_intake_active = settings.tun_enabled || settings.win_bridge_enabled;
         let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
         let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
 
@@ -4513,12 +4542,7 @@ impl RuntimeController {
         else {
             return;
         };
-        let bridge_supported = matches!(
-            PlatformKind::current(),
-            PlatformKind::Windows | PlatformKind::Linux
-        );
-        let other_intake_active =
-            settings.system_proxy_enabled || (bridge_supported && settings.win_bridge_enabled);
+        let other_intake_active = settings.system_proxy_enabled || settings.win_bridge_enabled;
         let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
         let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
 
@@ -5227,6 +5251,9 @@ impl Drop for TestBatcher {
         self.shutdown();
     }
 }
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 #[cfg(test)]
 mod tests {

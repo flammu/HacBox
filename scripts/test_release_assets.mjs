@@ -94,18 +94,27 @@ test('inventory paginates, rejects failed HTTP requests, malformed JSON and wron
   assert.equal((await read(() => ({tag}))).previous.tag, tag)
 })
 
-test('macOS packages stay architecture-specific across three-platform reruns', async () => {
+test('macOS publishes only the Apple Silicon ZIP and DMG across three-platform reruns', async () => {
   const macos = {...options, platform: 'macos'}
-  const pkgs = local(['macos-arm64.zip', 'macos-arm64.dmg', 'macos-x64.zip', 'macos-x64.dmg'])
+  const pkgs = local(['macos-arm64.zip', 'macos-arm64.dmg'])
   const windows = published(prepare(options, winPkgs, empty))
   const others = published(prepare(linux, bundles, windows))
   const merged = prepare(macos, pkgs, others)
-  assert.equal(merged.get(sums).trim().split('\n').length, 9)
-  assert.equal([...merged.keys()].filter(n => n.endsWith('.sha256')).length, 4)
+  assert.equal(merged.get(sums).trim().split('\n').length, 7)
+  assert.equal([...merged.keys()].filter(n => n.endsWith('.sha256')).length, 2)
   assert.throws(() => prepare(macos, local(['macos-arm64.zip']), empty), /Unexpected local/)
-  const rerun = prepare(options, winPkgs, published(merged))
+  const retired = local(['macos-x64.zip', 'macos-x64.dmg'])
+  assert.throws(() => prepare(macos, new Map([...pkgs, ...retired]), empty), /Unexpected local/)
+  const historical = published(merged)
+  for (const [name, bytes] of retired) {
+    const key = 'darwin-x64-' + name.split('.').at(-1)
+    historical.previous.assets[key] = {name, size: bytes.length, sha256: 'a'.repeat(64)}
+    historical.remote.push({name, size: bytes.length, state: 'uploaded'})
+  }
+  const rerun = prepare(options, winPkgs, historical)
   assert.equal(merged.get(sums), rerun.get(sums))
-  const files = new Map([...pkgs, ...merged])
+  assert.deepEqual(published(rerun).previous.assets, published(merged).previous.assets)
+  const files = new Map([...pkgs, ...retired, ...merged])
   const assets = [...files].map(([name, bytes], id) => ({
     id: id + 1, name, size: bytes.length, state: 'uploaded',
     browser_download_url: 'https://github.com/hacrubin/HacBox/releases/download/' + tag + '/' + name
@@ -113,20 +122,31 @@ test('macOS packages stay architecture-specific across three-platform reruns', a
   const feed = await buildUpdateFeed([{tag_name: tag, assets}], {
     fetchText: async url => files.get(url.split('/').at(-1)).toString()
   })
-  for (const arch of ['arm64', 'x64']) {
-    const target = 'darwin-' + arch
-    const packages = feed.desktop[target].assets
-    assert.deepEqual(Object.keys(packages).sort(), [target + '-dmg', target + '-zip'])
-    for (const ext of ['zip', 'dmg']) {
-      const key = target + '-' + ext
-      assert.equal(packages[key].name, file('macos-' + arch + '.' + ext))
-      assert.equal(packages[key].sha256, published(merged).previous.assets[key].sha256)
-    }
+  assert.equal(feed.desktop['darwin-x64'], undefined)
+  const packages = feed.desktop['darwin-arm64'].assets
+  assert.deepEqual(Object.keys(packages).sort(), ['darwin-arm64-dmg', 'darwin-arm64-zip'])
+  for (const ext of ['zip', 'dmg']) {
+    const key = 'darwin-arm64-' + ext
+    assert.equal(packages[key].name, file('macos-arm64.' + ext))
+    assert.equal(packages[key].sha256, published(merged).previous.assets[key].sha256)
+  }
+})
+
+const workflow = name => readFileSync(new URL('../.github/workflows/' + name + '.yml', import.meta.url), 'utf8')
+
+test('macOS CI, release and Pages agree on the Apple Silicon target', () => {
+  const build = workflow('macos')
+  const publish = workflow('desktop-release')
+  const pages = workflow('pages')
+  assert.match(build, /build_desktop_macos\.sh --arch arm64/)
+  for (const yml of [build, publish]) assert.match(yml, /name: hacbox-desktop-macos-arm64\s/)
+  assert.match(pages, /"darwin-arm64"/)
+  for (const yml of [build, publish, pages]) {
+    assert.doesNotMatch(yml, /macos-\d+-intel|darwin-x64|macos-x64|x86_64-apple-darwin/)
   }
 })
 
 test('all desktop jobs share the tag lock and merger. Android propagates zipalign failure', () => {
-  const workflow = name => readFileSync(new URL('../.github/workflows/' + name + '.yml', import.meta.url), 'utf8')
   const desktop = workflow('desktop-release')
   assert.equal(desktop.match(/group: desktop-assets-.*github.ref_name/g)?.length, 3)
   assert.match(desktop, /node scripts\/desktop_release_assets\.mjs windows/)

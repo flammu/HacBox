@@ -50,6 +50,14 @@ impl RemoteMcpUpdate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacNetworkAction {
+    Register,
+    Remove,
+    Enable,
+    ApplyPreset,
+}
+
 /// Every user- or lifecycle-initiated asynchronous action executed off the Rune UI thread.
 #[derive(Debug, Clone)]
 pub enum AppCommand {
@@ -301,6 +309,10 @@ pub enum AppCommand {
     },
     AuthorizeBridge {
         enable_after: bool,
+    },
+    ManageMacNetwork {
+        transparent: bool,
+        action: MacNetworkAction,
     },
     InstallService,
     RetryServiceRecovery,

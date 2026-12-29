@@ -11,7 +11,7 @@ const sumsName = 'SHA256SUMS-desktop.txt'
 const packages = {
   windows: ['win-x64.zip', 'win-x64.msi'],
   linux: ['linux-x64.AppImage', 'linux-x64.deb', 'linux-x64.tar.gz'],
-  macos: ['macos-arm64.zip', 'macos-arm64.dmg', 'macos-x64.zip', 'macos-x64.dmg']
+  macos: ['macos-arm64.zip', 'macos-arm64.dmg']
 }
 
 function check(ok, message) {
@@ -54,6 +54,11 @@ export function prepare({tag, platform, singBoxVersion, sourceCommit, requireWin
     check(previous?.tag === tag && prior && typeof prior === 'object' && !Array.isArray(prior) &&
       Object.keys(prior).length > 0, 'Invalid previous metadata')
     for (const [key, entry] of Object.entries(prior)) {
+      // A rerun of a historical tag can include the retired Mac target.
+      // Only drop its exact old filenames. Validate every remaining entry.
+      const retired = /^darwin-x64-(zip|dmg)$/.exec(key)
+      if (retired && ['macos', 'darwin'].some(os =>
+        entry?.name === 'HacBox-' + tag + '-' + os + '-x64.' + retired[1])) continue
       check(key && entry && typeof entry.name === 'string' && entry.name.startsWith('HacBox-' + tag + '-') &&
         !/[/\\\s]/.test(entry.name) && classify(entry.name) === key &&
         Number.isSafeInteger(entry.size) && entry.size > 0 &&

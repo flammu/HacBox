@@ -35,6 +35,19 @@ func TestMacLegacyProxySettings(t *testing.T) {
 				got.SystemProxyEnabled != (mode == "system") || got.MixedPort != 12080 {
 				t.Fatal("unexpected settings after macOS migration")
 			}
+			called := false
+			approved, err := OpenWithNetworkCheck(dir, func(st model.AppSettings) bool {
+				called = true
+				return st.TunEnabled != st.WinBridgeEnabled
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = approved.Settings()
+			if called != (mode != "system") || !got.AutoConnect || got.TunEnabled != (mode == "tun") ||
+				got.WinBridgeEnabled != (mode == "bridge") || got.MixedPort != 12080 {
+				t.Fatal("approved mode must survive a normal macOS restart")
+			}
 		})
 	}
 }

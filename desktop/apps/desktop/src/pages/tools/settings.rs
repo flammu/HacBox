@@ -325,9 +325,193 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
             theme,
             &PrismSettingRowSpec::new("settings-macos-proxy-row", s.macos_proxy_modes)
                 .glyph(HacGlyph::LocalProxy)
+                .subtitle(if state.launch.is_isolated_test_run() {
+                    s.macos_isolated_proxy
+                } else {
+                    match (state.tun_supported(), state.bridge_supported()) {
+                        (true, true)
+                            if state.privilege.tun_ready
+                                && state.privilege.win_bridge_available =>
+                        {
+                            s.settings_privilege_ready
+                        }
+                        (true, true) => s.macos_approval,
+                        (true, false) => s.macos_extension_missing,
+                        (false, true) => s.macos_tun_missing,
+                        (false, false) => s.macos_unsigned,
+                    }
+                })
                 .show_chevron(false),
-            None,
+            Some(prism_pill_button(
+                theme,
+                "mac-refresh-privilege",
+                s.refresh,
+                Some(HacGlyph::Sync),
+                PrismButtonVariant::Secondary,
+                PrismButtonSize::Sm,
+                false,
+                |st: &mut HacAppState| st.dispatch(AppCommand::RefreshPrivilegeStatus),
+            )),
         ),
+    }
+}
+
+fn mac_network_row(
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    transparent: bool,
+) -> El {
+    use crate::commands::MacNetworkAction;
+    let p = &state.privilege;
+    let (key, title, glyph, ready, enabled, registered) = if transparent {
+        (
+            "mac-extension",
+            s.macos_network_extension,
+            HacGlyph::Apps,
+            p.win_bridge_available,
+            state.settings.win_bridge_enabled || state.status.win_bridge_active,
+            p.win_bridge_installed || p.win_bridge_available,
+        )
+    } else {
+        (
+            "mac-tun",
+            s.macos_tun_service,
+            HacGlyph::Bolt,
+            p.tun_ready,
+            state.settings.tun_enabled || state.status.tun_active,
+            p.service_installed,
+        )
+    };
+    let mut actions = row().center_y().gap(6.0);
+    let isolated = state.launch.is_isolated_test_run();
+    if !ready {
+        actions = actions.child(prism_pill_button(
+            theme,
+            format!("{key}-install"),
+            if registered {
+                s.macos_repair
+            } else {
+                s.macos_install
+            },
+            None,
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Sm,
+            enabled || isolated,
+            move |st: &mut HacAppState| {
+                st.dispatch(AppCommand::ManageMacNetwork {
+                    transparent,
+                    action: MacNetworkAction::Register,
+                })
+            },
+        ));
+    }
+    // A user can revoke a network extension without removing its profile.
+    // Allow explicit cleanup even when the provider no longer reports ready.
+    if registered {
+        actions = actions.child(prism_pill_button(
+            theme,
+            format!("{key}-remove"),
+            s.macos_remove,
+            None,
+            PrismButtonVariant::Danger,
+            PrismButtonSize::Sm,
+            enabled || isolated,
+            move |st: &mut HacAppState| {
+                st.dispatch(AppCommand::ManageMacNetwork {
+                    transparent,
+                    action: MacNetworkAction::Remove,
+                })
+            },
+        ));
+    }
+    let status = if isolated {
+        s.macos_isolated
+    } else if enabled {
+        s.macos_in_use
+    } else if ready {
+        s.settings_privilege_ready
+    } else if registered {
+        s.macos_approval
+    } else {
+        s.macos_not_installed
+    };
+    prism_setting_row_static(
+        theme,
+        &PrismSettingRowSpec::new(key, title)
+            .glyph(glyph)
+            .subtitle(status)
+            .show_chevron(false),
+        Some(actions),
+    )
+}
+
+fn append_mac_network_settings(
+    rows: &mut Vec<El>,
+    state: &HacAppState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+) {
+    for (transparent, supported) in [
+        (false, state.tun_supported()),
+        (true, state.bridge_supported()),
+    ] {
+        if supported {
+            rows.push(hairline_divider_inset(theme, 52.0, 18.0));
+            rows.push(mac_network_row(state, theme, s, transparent));
+        }
+    }
+
+    let isolated = state.launch.is_isolated_test_run();
+    rows.push(hairline_divider_inset(theme, 52.0, 18.0));
+    rows.push(prism_setting_row_static(
+        theme,
+        &PrismSettingRowSpec::new("mac-tools", s.macos_tools)
+            .glyph(HacGlyph::LocalProxy)
+            .subtitle(if isolated {
+                s.macos_isolated
+            } else {
+                s.macos_tools_hint
+            })
+            .show_chevron(false),
+        Some(prism_pill_button(
+            theme,
+            "mac-tools-refresh",
+            s.refresh,
+            Some(HacGlyph::Sync),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Sm,
+            false,
+            |st: &mut HacAppState| {
+                st.dispatch(AppCommand::RefreshAppBundles {
+                    force: true,
+                    scope: "tun".into(),
+                })
+            },
+        )),
+    ));
+    for item in state.app_bundles.iter().filter(|item| item.supports_sync) {
+        let id = item.id.clone();
+        let enable = !item.sync_active;
+        rows.push(hairline_divider_inset(theme, 52.0, 18.0));
+        rows.push(prism_switch_row(
+            theme,
+            format!("mac-tool-{id}"),
+            None,
+            item.name.clone(),
+            item.sync_target.as_deref(),
+            item.sync_active,
+            isolated || state.syncing_tools.contains(&id),
+            move |st: &mut HacAppState| {
+                if st.begin_tool_sync(&id) {
+                    st.dispatch(AppCommand::SyncLocalTool {
+                        id: id.clone(),
+                        enable,
+                        scope: "tun".into(),
+                    });
+                }
+            },
+        ));
     }
 }
 
@@ -699,6 +883,9 @@ pub fn view_settings(
 
     sys_rows.push(hairline_divider_inset(theme, 52.0, 18.0));
     sys_rows.push(view_privilege_compact_row(state, theme, s));
+    if state.platform == PlatformKind::MacOS {
+        append_mac_network_settings(&mut sys_rows, state, theme, s);
+    }
 
     let system_group = col()
         .key("settings-sec-system")
@@ -1008,7 +1195,7 @@ pub fn view_settings(
                 "settings-strict-route",
                 Some(HacGlyph::Route),
                 s.strict_route_label,
-                None,
+                (state.platform == PlatformKind::MacOS).then_some(s.macos_strict_route),
                 state.settings.strict_route,
                 false,
                 |st: &mut HacAppState| {
@@ -1454,9 +1641,9 @@ pub fn view_settings(
                     "settings-fakedns",
                     Some(HacGlyph::Bolt),
                     s.enable_fake_dns_label,
-                    None,
+                    (!state.tun_supported()).then_some(s.macos_unavailable),
                     state.settings.enable_fake_dns,
-                    false,
+                    !state.tun_supported(),
                     |st: &mut HacAppState| {
                         st.settings.enable_fake_dns = !st.settings.enable_fake_dns;
                         save_single_field(st, "enableFakeDns", true);

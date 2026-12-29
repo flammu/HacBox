@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -282,8 +281,8 @@ func TestDelayedPendingRecoveryAfterWakeTimeout(t *testing.T) {
 }
 
 func TestIPv6OnlyDoesNotPrematurelyRecoverOrThrash(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("IPv4-first Windows sing-tun alignment check applies to Windows")
+	if !platformRequiresIPv4DefaultRoute() {
+		t.Skip("the platform's default interface monitor supports IPv6-only recovery")
 	}
 	s := newTestPowerServer(t)
 	defer close(s.stopCh)

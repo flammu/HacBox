@@ -1253,9 +1253,12 @@ fn build_intake_rows_styled(
     // - While running or transitioning (`!is_stopped`): switches stay crisp (never grayed-out
     //   by `disabled = is_busy`) and mirror live/target intake state without bouncing during
     //   hot-reloads. macOS keeps local proxy mode available when System Proxy is off.
+    let isolated = state.launch.isolates_macos_proxy(state.platform);
     let sys_armed = is_stopped && state.settings.system_proxy_enabled;
-    let sys_checked = !is_stopped && state.settings.system_proxy_enabled;
-    let sys_badge = if is_running && state.settings.system_proxy_enabled {
+    let sys_checked = !isolated && !is_stopped && state.settings.system_proxy_enabled;
+    let sys_badge = if isolated {
+        Some((s.macos_isolated_tag.to_string(), StatusTone::Neutral))
+    } else if is_running && state.settings.system_proxy_enabled {
         let sys_badge_state = if state.status.system_proxy_waiting.unwrap_or(false) {
             ProxyHealthBadge::WaitingNetwork
         } else {
@@ -1292,7 +1295,7 @@ fn build_intake_rows_styled(
         s.system_proxy,
         sys_badge,
         sys_checked,
-        false,
+        isolated,
         standalone_cards,
         None::<fn(&mut HacAppState)>,
         |st: &mut HacAppState| {
@@ -1342,7 +1345,11 @@ fn build_intake_rows_styled(
             .count()
             + state.settings.win_bridge_bundles.len();
         let wb_armed = is_stopped && state.settings.win_bridge_enabled;
-        let wb_checked = !is_stopped && state.settings.win_bridge_enabled;
+        // When macOS approval is revoked after disconnecting, the user must
+        // still be able to turn the saved mode off before repairing it.
+        let bridge_revoked =
+            state.platform == PlatformKind::MacOS && !state.privilege.win_bridge_available;
+        let wb_checked = (!is_stopped || bridge_revoked) && state.settings.win_bridge_enabled;
         let wb_badge = if is_running {
             match wb_state {
                 WinBridgeState::WaitingNetwork => {
@@ -1419,9 +1426,15 @@ fn build_intake_rows_styled(
                     return;
                 }
                 let running = st.status.state == CoreState::Running;
-                if running && st.settings.win_bridge_enabled {
-                    let will_disconnect =
-                        !st.settings.system_proxy_enabled && !st.settings.tun_enabled;
+                if st.settings.win_bridge_enabled
+                    && (running
+                        || (st.platform == PlatformKind::MacOS
+                            && !st.privilege.win_bridge_available))
+                {
+                    let disconnect_if_last = st.platform != PlatformKind::MacOS;
+                    let will_disconnect = disconnect_if_last
+                        && !st.settings.system_proxy_enabled
+                        && !st.settings.tun_enabled;
                     st.settings.win_bridge_enabled = false;
                     if will_disconnect {
                         st.status.state = CoreState::Stopping;
@@ -1429,7 +1442,7 @@ fn build_intake_rows_styled(
                     st.dispatch(AppCommand::SetWinBridge {
                         enabled: false,
                         auto_connect: false,
-                        disconnect_if_last: true,
+                        disconnect_if_last,
                     });
                 } else {
                     if st.win_bridge_needs_auth() {
@@ -1451,7 +1464,7 @@ fn build_intake_rows_styled(
         ));
     }
 
-    if !state.tun_supported() {
+    if state.platform == PlatformKind::MacOS {
         let address = format!("127.0.0.1:{}", effective_mixed_port(state));
         let t = &theme.tokens;
         let radius = if standalone_cards { 22.0 } else { 14.0 };
@@ -1476,12 +1489,15 @@ fn build_intake_rows_styled(
                 .border(1.0, t.card_border);
         }
         rows.push(local);
+    }
+    if !state.tun_supported() {
         return rows;
     }
 
     // TUN Mode third (inline amber badge only when unprivileged; label opens AppProxy TUN tab)
     let tun_armed = is_stopped && state.settings.tun_enabled;
-    let tun_checked = !is_stopped && state.settings.tun_enabled;
+    let tun_revoked = state.platform == PlatformKind::MacOS && !state.privilege.tun_ready;
+    let tun_checked = (!is_stopped || tun_revoked) && state.settings.tun_enabled;
     let tun_badge = if !state.privilege.tun_ready {
         Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
     } else if tun_armed {
@@ -1530,8 +1546,12 @@ fn build_intake_rows_styled(
                 return;
             }
             let running = st.status.state == CoreState::Running;
-            if running && st.settings.tun_enabled {
-                let will_disconnect = !st.settings.system_proxy_enabled
+            if st.settings.tun_enabled
+                && (running || (st.platform == PlatformKind::MacOS && !st.privilege.tun_ready))
+            {
+                let disconnect_if_last = st.platform != PlatformKind::MacOS;
+                let will_disconnect = disconnect_if_last
+                    && !st.settings.system_proxy_enabled
                     && !(st.bridge_supported() && st.settings.win_bridge_enabled);
                 st.settings.tun_enabled = false;
                 if will_disconnect {
@@ -1540,7 +1560,7 @@ fn build_intake_rows_styled(
                 st.dispatch(AppCommand::SetTun {
                     enabled: false,
                     auto_connect: false,
-                    disconnect_if_last: true,
+                    disconnect_if_last,
                 });
             } else {
                 if !st.privilege.tun_ready {

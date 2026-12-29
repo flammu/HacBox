@@ -13,6 +13,7 @@ import (
 // No live system preferences are read or written by these tests.
 func fakeMacProxy(t *testing.T) (*macProxyManager, map[string]macNetworkService) {
 	t.Helper()
+	t.Setenv("HACBOX_ISOLATED_DESKTOP", "")
 	services := map[string]macNetworkService{
 		"wifi-id": {true, macProxyConfig{
 			"HTTPEnable": 1.0, "HTTPProxy": "proxy.example.org", "HTTPPort": 8181.0,
@@ -41,6 +42,87 @@ func fakeMacProxy(t *testing.T) (*macProxyManager, map[string]macNetworkService)
 		return nil
 	}
 	return m, services
+}
+
+func TestMacProxyIsolatedProfileCannotReplayJournal(t *testing.T) {
+	m, _ := fakeMacProxy(t)
+	if err := m.enable(t.Context(), 2080, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HACBOX_ISOLATED_DESKTOP", "1")
+	m.services = func() (map[string]macNetworkService, error) { t.Fatal("read host services"); return nil, nil }
+	m.apply = func(map[string]macProxyChange) error { t.Fatal("modified host services"); return nil }
+	if err := m.enable(t.Context(), 2081, nil); !errors.Is(err, ErrMacProxyIsolated) {
+		t.Fatalf("allowed isolated proxy changes: %v", err)
+	}
+	if err := m.refresh(t.Context(), 2080, nil); !errors.Is(err, ErrMacProxyIsolated) {
+		t.Fatalf("allowed isolated wake reapplication: %v", err)
+	}
+	for _, stale := range []bool{true, false} {
+		if err := m.clear(t.Context(), stale, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(m.recordPath()); err != nil {
+		t.Fatal("isolated core consumed the recovery record")
+	}
+}
+
+func TestMacProxyWakeRequiresUnchangedOwnership(t *testing.T) {
+	m, services := fakeMacProxy(t)
+	original := maps.Clone(services)
+	ctx := t.Context()
+	bypass := []string{"localhost", "<local>"}
+	if err := m.refresh(ctx, 2080, bypass); !errors.Is(err, ErrProxyChanged) {
+		t.Fatalf("refreshed without journal: %v", err)
+	}
+	for _, port := range []int{2080, 3090} {
+		if err := m.enable(ctx, port, bypass); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply := m.apply
+	count := 0
+	m.apply = func(changes map[string]macProxyChange) error {
+		count++
+		for _, change := range changes {
+			if !reflect.DeepEqual(change.From, change.To) {
+				t.Fatal("refresh should only republish unchanged preferences")
+			}
+		}
+		return apply(changes)
+	}
+	if err := m.refresh(ctx, 3090, bypass); err != nil || count != 1 {
+		t.Fatalf("failed to republish owned settings: %v", err)
+	}
+	if err := m.refresh(ctx, 2080, bypass); !errors.Is(err, ErrProxyChanged) {
+		t.Fatalf("accepted obsolete port: %v", err)
+	}
+	if err := m.refresh(ctx, 3090, []string{"other"}); !errors.Is(err, ErrProxyChanged) {
+		t.Fatalf("accepted obsolete bypass list: %v", err)
+	}
+	for key, value := range map[string]any{
+		"HTTPEnable": false, "HTTPSProxy": "user.example.org", "SOCKSPort": 8080.0,
+		"ExceptionsList": []any{"user.example.org"}, "ProxyAutoConfigEnable": true,
+		"ProxyAutoDiscoveryEnable": true, "ExcludeSimpleHostnames": false,
+	} {
+		cfg := services["wifi-id"].Proxy
+		previous := cfg[key]
+		cfg[key] = value
+		if err := m.refresh(ctx, 3090, bypass); !errors.Is(err, ErrProxyChanged) || count != 1 {
+			t.Fatalf("wake ignored an edit to %s: %v", key, err)
+		}
+		cfg[key] = previous
+	}
+	services["new-location"] = macNetworkService{true, macProxyConfig{}}
+	if err := m.refresh(ctx, 3090, bypass); !errors.Is(err, ErrProxyChanged) || count != 1 {
+		t.Fatalf("wake claimed a new service: %v", err)
+	}
+	delete(services, "new-location")
+	m.apply = apply
+	if err := m.clear(ctx, false, 3090); err != nil || !reflect.DeepEqual(services, original) {
+		t.Fatalf("refresh or port change replaced original settings: %v", err)
+	}
 }
 
 func TestMacProxyRoundTrip(t *testing.T) {
@@ -102,8 +184,64 @@ func TestMacProxyCrashAndExternalChanges(t *testing.T) {
 	if wifi["HTTPSProxy"] != "changed.example.org" || wifi["HTTPProxy"] != "proxy.example.org" || wifi["SOCKSEnable"] != nil {
 		t.Fatalf("lost external edits or retained owned proxy: %v", wifi)
 	}
+	if !wifi.enabled("ProxyAutoConfigEnable") || !reflect.DeepEqual(wifi["ExceptionsList"], []any{"intranet.example.org"}) || wifi["ExcludeSimpleHostnames"] != nil {
+		t.Fatalf("shared settings not restored after a partial takeover: %v", wifi)
+	}
 	if !reflect.DeepEqual(services["lan-id"].Proxy, macProxyConfig{"ExceptionsList": []any{"keep.this"}}) {
 		t.Fatal("location switch left stale settings or clobbered bypass list")
+	}
+}
+
+func TestMacProxyPartialRestorePreservesIndividualChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(macProxyConfig)
+		want macProxyConfig
+	}{
+		{"disabled protocol", func(cfg macProxyConfig) {
+			cfg["HTTPEnable"] = false
+			cfg["ProxyAutoConfigEnable"] = false
+			cfg["ExcludeSimpleHostnames"] = true
+		}, macProxyConfig{
+			"HTTPEnable": false, "HTTPProxy": "127.0.0.1", "HTTPPort": 2080.0,
+			"ProxyAutoConfigEnable": 1.0, "ExceptionsList": []any{"intranet.example.org"},
+		}},
+		{"one protocol left", func(cfg macProxyConfig) {
+			cfg["HTTPSPort"] = 9000.0
+			cfg["SOCKSEnable"] = 0.0
+			cfg["ExceptionsList"] = []any{"edited.example.org"}
+			cfg["ProxyAutoDiscoveryEnable"] = 1.0
+			delete(cfg, "ProxyAutoConfigEnable")
+		}, macProxyConfig{
+			"HTTPEnable": 1.0, "HTTPProxy": "proxy.example.org", "HTTPPort": 8181.0,
+			"HTTPSEnable": 1.0, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 9000.0,
+			"SOCKSEnable": 0.0, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 2080.0,
+			"ProxyAutoDiscoveryEnable": 1.0, "ExceptionsList": []any{"edited.example.org"},
+		}},
+		{"complete takeover", func(cfg macProxyConfig) {
+			for _, p := range macProtocols {
+				cfg[p+"Proxy"] = "other.example.org"
+			}
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, services := fakeMacProxy(t)
+			if err := m.enable(t.Context(), 2080, []string{"localhost", "<local>"}); err != nil {
+				t.Fatal(err)
+			}
+			live := services["wifi-id"].Proxy
+			tc.edit(live)
+			want := tc.want
+			if want == nil {
+				want = maps.Clone(live)
+			}
+			if err := m.clear(t.Context(), false, 2080); err != nil {
+				t.Fatal(err)
+			}
+			if got := services["wifi-id"].Proxy; !reflect.DeepEqual(got, want) {
+				t.Fatalf("after restore = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -132,6 +270,26 @@ func TestMacProxyInterruptedCommitAndFailedCleanup(t *testing.T) {
 	m.apply = apply
 	if err := m.clear(ctx, true, 0); err != nil || !reflect.DeepEqual(services, original) {
 		t.Fatalf("recovery failed: %v", err)
+	}
+}
+
+func TestMacProxyRejectedStageDoesNotUndoExternalWriter(t *testing.T) {
+	m, services := fakeMacProxy(t)
+	calls := 0
+	m.apply = func(changes map[string]macProxyChange) error {
+		calls++
+		// Another writer selected the same endpoint between snapshot and commit.
+		services["wifi-id"] = macNetworkService{true, maps.Clone(changes["wifi-id"].To)}
+		return ErrProxyChanged
+	}
+	if err := m.enable(t.Context(), 2080, nil); !errors.Is(err, ErrProxyChanged) {
+		t.Fatalf("expected a changed configuration: %v", err)
+	}
+	if calls != 1 || m.active != 0 {
+		t.Fatalf("tried to undo another writer: %d calls, active %d", calls, m.active)
+	}
+	if _, err := os.Stat(m.recordPath()); !os.IsNotExist(err) {
+		t.Fatal("retained an uncommitted recovery record")
 	}
 }
 

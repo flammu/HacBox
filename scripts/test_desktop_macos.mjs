@@ -13,8 +13,41 @@ import { promisify } from 'node:util'
 const execute = promisify(execFile)
 
 assert.equal(process.platform, 'darwin', 'Run on macOS with a native HacBox.app')
+assert.equal(process.arch, 'arm64', 'Use native ARM64 Node.js on Apple Silicon')
 const contents = resolve(process.argv[2], 'Contents')
 const bin = name => join(contents, 'MacOS', name)
+const isolated = {...process.env, HACBOX_ISOLATED_DESKTOP: '1', RUNE_LOGIN_ITEM: 'memory'}
+async function verifyArm64(file) {
+  const {stdout} = await execute('/usr/bin/lipo', ['-archs', file])
+  assert.equal(stdout.trim(), 'arm64', file)
+}
+await verifyArm64(bin('HacBox'))
+for (const [file, id] of [
+  [bin('hacbox-core'), 'core'],
+  [bin('hacbox-update'), 'update'],
+  [bin('hacbox-cli'), 'cli'],
+  [join(contents, 'Library/LaunchServices/hacbox-tun-helper'), 'tun']
+]) {
+  await verifyArm64(file)
+  const {stderr} = await execute('/usr/bin/codesign', ['--display', '--verbose=2', file])
+  assert.ok(stderr.includes('Identifier=com.hacrubin.hacbox.' + id + '\n'), file)
+  await execute('/usr/bin/codesign', ['--verify', '--strict', file])
+}
+const plist = join(contents, 'Library/LaunchDaemons/com.hacrubin.hacbox.tun.plist')
+const program = execFileSync('/usr/bin/plutil', ['-extract', 'BundleProgram', 'raw', plist], {encoding: 'utf8'}).trim()
+assert.equal(program, 'Contents/Library/LaunchServices/hacbox-tun-helper')
+assert.equal(execFileSync('/usr/bin/plutil', ['-extract', 'ProgramArguments.0', 'raw', plist], {encoding: 'utf8'}).trim(), 'hacbox-tun-helper')
+assert.equal(execFileSync('/usr/bin/plutil', ['-extract', 'Label', 'raw', plist], {encoding: 'utf8'}).trim(), 'com.hacrubin.hacbox.tun')
+const extension = join(contents, 'Library/SystemExtensions/com.hacrubin.hacbox.transparent.systemextension')
+if (existsSync(extension)) {
+  await verifyArm64(join(extension, 'Contents/MacOS/com.hacrubin.hacbox.transparent'))
+  const {stderr} = await execute('/usr/bin/codesign', ['--display', '--verbose=2', extension])
+  assert.match(stderr, /^Identifier=com\.hacrubin\.hacbox\.transparent$/m)
+  await execute('/usr/bin/codesign', ['--verify', '--strict', extension])
+  for (const root of [contents, join(extension, 'Contents')]) {
+    assert.ok(statSync(join(root, 'embedded.provisionprofile')).size > 0)
+  }
+}
 for (const file of ['rulesets/geosite-cn.srs', 'sb-dashboard/index.html', 'HacBox.icns', 'licenses/LICENSE', 'licenses/NOTICE']) {
   assert.ok(statSync(join(contents, 'Resources', file)).size > 0, file)
 }
@@ -32,7 +65,7 @@ async function checkCore() {
   const reservation = createServer()
   const mixedPort = await listen(reservation)
   await new Promise(resolve => reservation.close(resolve))
-  const core = spawn(bin('hacbox-core'), ['--stdio', '--data-dir', data], {stdio: ['pipe', 'pipe', 'inherit']})
+  const core = spawn(bin('hacbox-core'), ['--stdio', '--data-dir', data], {env: isolated, stdio: ['pipe', 'pipe', 'inherit']})
   const closed = once(core, 'close')
   const lines = createInterface({ input: core.stdout })[Symbol.asyncIterator]()
   let id = 0
@@ -52,6 +85,21 @@ async function checkCore() {
     assert.ok((await call('ping')).pong)
     const state = await call('state/get')
     assert.equal(state.privilege.platform, process.platform)
+    assert.equal(state.settings.systemProxyEnabled, false)
+    const enableProxy = () => call('settings/update', {
+      settings: {systemProxyEnabled: true}, fields: ['systemProxyEnabled']
+    })
+    await assert.rejects(enableProxy(), /isolated/)
+    await assert.rejects(call('core/reclaimSystemProxy'), /isolated/)
+    const privilege = await call('privilege/status', {refresh: true})
+    assert.equal(!!privilege.tunSupported, false)
+    assert.equal(privilege.tunReady, false)
+    assert.equal(privilege.winBridgeSupported, false)
+    assert.equal(!!privilege.winBridgeInstalled, false)
+    assert.equal(privilege.winBridgeAvailable, false)
+    await assert.rejects(call('privilege/install'), /isolated/)
+    await assert.rejects(call('privilege/uninstall'), /isolated/)
+    await assert.rejects(call('apps/syncLocalTool', {id: 'npm_pnpm', enable: true}), /isolated/)
     const settings = {
       systemProxyEnabled: false, autoConnect: false, startMinimized: true, outboundMode: 'DIRECT', mixedPort,
       agentControl: {enabled: true, permission: 'readonly'}
@@ -70,7 +118,11 @@ async function checkCore() {
     assert.equal(current.tunEnabled, false)
     assert.equal(current.winBridgeEnabled, false)
     assert.equal(current.systemProxyEnabled, false)
-    assert.equal((await call('core/start')).status.state, 'RUNNING')
+    const started = await call('core/start')
+    assert.equal(started.status.state, 'RUNNING')
+    assert.equal(started.status.systemProxyActive, false)
+    await assert.rejects(enableProxy(), /isolated/)
+    assert.equal((await call('state/get')).settings.systemProxyEnabled, false)
     for (const protocol of ['http', 'socks5h']) {
       // Ignore shell proxy variables and curlrc. Even localhost must traverse
       // the packaged mixed listener, with no request leaving the runner.
@@ -95,7 +147,9 @@ async function checkDesktop(...args) {
   // The desktop must start the bundled core and use the profile just saved via RPC.
   const endpoint = join(data, 'agent-endpoint.json')
   assert.ok(!existsSync(endpoint))
-  const gui = spawn(bin('HacBox'), ['--data-dir', data, '--renderer', 'cpu', ...args], {stdio: 'inherit'})
+  const gui = spawn(bin('HacBox'), ['--data-dir', data, ...args], {
+    env: {...process.env, RUNE_LOGIN_ITEM: 'memory'}, stdio: 'inherit'
+  })
   const closed = once(gui, 'close')
   try {
     for (let n = 0; n < 150 && !existsSync(endpoint); n++) {
@@ -137,10 +191,22 @@ async function checkDesktop(...args) {
 try {
   const version = cli('--version').trim()
   assert.match(version, /^hacbox-cli [0-9]+\.[0-9]+\.[0-9]+/)
+  const packaged = execFileSync('/usr/bin/plutil', ['-extract', 'HacBoxVersion', 'raw', join(contents, 'Info.plist')], {encoding: 'utf8'}).trim()
+  assert.equal(version.split(' ')[1], packaged)
+  for (const flag of ['--macos-transparent', '--macos-tun-service']) {
+    await assert.rejects(execute(bin('HacBox'), [flag, 'invalid'], {env: isolated, timeout: 10000}), {code: 2})
+  }
+  // A direct launch cannot initiate an update. The helper must require
+  // the signed parent and must never accept an externally supplied target.
+  const update = JSON.parse(execFileSync(bin('hacbox-update'), ['--apply'], {
+    input: '{}\n', encoding: 'utf8', timeout: 10000, env: isolated
+  }))
+  assert.equal(update.status, 'manual')
   console.log(version)
   await checkCore()
   await checkDesktop()
-  await checkDesktop('--login')
+  await checkDesktop('--renderer', 'cpu')
+  await checkDesktop('--login', '--renderer', 'cpu')
   assert.ok(!existsSync(join(data, 'macos-proxy.json')), 'unexpected system proxy recovery record')
   console.log('Bundle startup, HTTP, SOCKS5, CLI and RPC passed.')
 } finally {

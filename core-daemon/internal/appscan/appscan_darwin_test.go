@@ -59,6 +59,22 @@ func TestMacOSBundleDiscovery(t *testing.T) {
 	if len(apps) != 1 || apps[0].BundleID != "org.example.TestApp" || !strings.HasPrefix(apps[0].IconData, "data:image/png;base64,") {
 		t.Fatal("binary plist and cached icon must be readable")
 	}
+	links := t.TempDir()
+	for name, target := range map[string]string{
+		"Visible.app": bundle, "Duplicate.app": bundle, "NotAnApp.app": root, "Utilities": filepath.Dir(bundle),
+	} {
+		if err := os.Symlink(target, filepath.Join(links, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonical, err := filepath.EvalSymlinks(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps = scanBundles([]string{links}, "")
+	if len(apps) != 1 || apps[0].InstallDir != canonical {
+		t.Fatalf("expected one canonical app without directory traversal, got %+v", apps)
+	}
 	for _, leaf := range []string{"", ".", "..", "../Other", "/bin/sh", "sub/name"} {
 		if bundleLeaf(leaf) {
 			t.Errorf("accepted invalid bundle field %q", leaf)

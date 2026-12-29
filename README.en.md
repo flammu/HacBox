@@ -52,7 +52,7 @@
 - **Multi-Platform Traffic Intake**:
   - **Windows**: System Proxy, **Transparent Per-App Proxy (WinDivert)** without a virtual network adapter (with curated app bundles, flexible process/path matching, 1-click proxy sync for dev CLI tools, and automatic sleep/network recovery), plus **TUN Mode** with per-app filtering.
   - **Linux**: System Proxy, **Transparent Per-App Proxy**, and **TUN Mode**.
-  - **macOS** supports the system proxy, a local HTTP / SOCKS port and process rules for traffic sent to HacBox. TUN and transparent interception are unavailable.
+  - **macOS** supports system and local HTTP / SOCKS proxies, process rules and developer tool settings. Builds with the corresponding signed components also support TUN and per-app transparent proxying after [system approval](desktop/README.md#macos).
   - **Android**: **VPN (TUN)** with seamless Wi-Fi / cellular switching and adaptive IPv6, **Per-App Proxy** (Bypass / Allowlist lists persisted independently), Local Mixed Proxy, Home Screen Shortcut toggle, and a Quick Settings Tile.
 
 ### Embedded Tailscale, AI Agent Integration (CLI / MCP) & Modular Cloud Sync
@@ -89,7 +89,7 @@ Enable **Policy Group Mode** and bind per-app routing rules to dedicated policy 
 4. **Ensure Traffic Intake Captures the App**
    - **Android**: Use **VPN (TUN)** mode and make sure the app is not bypassed under **Per-App Proxy**.
    - **Windows / Linux**: Enable **Transparent Proxy** (with the app/process selected) or **TUN Mode**.
-   - On **macOS**, enable the system proxy or configure your app to use `127.0.0.1` and the mixed port shown in HacBox.
+   - On **macOS**, enable the system proxy or configure your app to use `127.0.0.1` and the mixed port shown in HacBox. For TUN or transparent proxying, install and approve the corresponding component in Settings. You can use one of these two modes at a time.
 
 > **Tip**: Back on the Dashboard, tap the policy group title at the top to switch between groups and inspect each exit's live IP and city landmark. You can also bind separate **Routing Profiles** to individual subscriptions when editing a subscription. See the full [HacBox User Guide](https://hacrubin.github.io/HacBox/docs/) for detailed walkthroughs.
 
@@ -104,7 +104,7 @@ Download the latest packages and APKs from [GitHub Releases](https://github.com/
 | **Android** | `HacBox-v*-arm64-v8a.apk` | Android 8.0+ (API 26+) |
 | **Windows** | `HacBox-v*-win-x64.zip` | Windows 10 / 11 (x64), portable ZIP with in-app updates |
 | **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | Linux x64 distributions |
-| **macOS (preview)** | [Build from source](desktop/README.md#macos) | macOS 13 or later on Apple Silicon or Intel. Builds a ZIP and a DMG for the host architecture. |
+| **macOS (preview)** | [Build from source](desktop/README.md#macos) | macOS 13 or later on Apple Silicon (ARM64). Builds a ZIP and a DMG. |
 
 ---
 

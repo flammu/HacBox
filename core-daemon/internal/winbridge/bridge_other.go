@@ -1,4 +1,4 @@
-//go:build !windows && !linux
+//go:build !windows && !linux && !darwin
 
 package winbridge
 
@@ -7,8 +7,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
-// Bridge reserves the same lifecycle for a future macOS NETransparentProxyProvider.
-// The provider must own the flow lifetime and report failures to the starting generation.
+// Bridge reserves the same lifecycle on unsupported platforms.
 type Bridge struct{}
 
 // New creates an inactive platform stub.

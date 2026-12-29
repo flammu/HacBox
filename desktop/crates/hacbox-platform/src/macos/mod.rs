@@ -1,15 +1,21 @@
-//! macOS app bundle, login item, and manual updates. The user-owned Go core
+//! macOS app bundle, login item, privileged network services and updates. The user-owned Go core
 //! manages system proxy changes for both the GUI and headless CLI.
 
 #[cfg(target_os = "macos")]
 mod watcher;
 #[cfg(target_os = "macos")]
 pub use watcher::MacOsSystemProxyWatcher;
+#[cfg(target_os = "macos")]
+mod network_host;
+#[cfg(target_os = "macos")]
+mod update;
+#[cfg(target_os = "macos")]
+pub use network_host::{dispatch_network_host, manage_transparent_proxy};
 
 use std::path::{Path, PathBuf};
 
 use crate::{
-    AppPaths, AutostartHost, CpuArch, DesktopTarget, PlatformError, PlatformKind, PlatformResult,
+    AppPaths, AutostartHost, DesktopTarget, PlatformError, PlatformKind, PlatformResult,
     PrivilegeUiHost, UpdateApplier, UpdateApplyOutcome, UpdateApplyRequest,
 };
 
@@ -59,10 +65,7 @@ impl PrivilegeUiHost for MacOsHost {
     }
 
     fn desktop_target(&self) -> DesktopTarget {
-        match CpuArch::current() {
-            CpuArch::Arm64 => DesktopTarget::MacOsArm64,
-            CpuArch::X64 => DesktopTarget::MacOsX64,
-        }
+        DesktopTarget::MacOsArm64
     }
 
     fn service_display_name(&self) -> &'static str {
@@ -70,20 +73,29 @@ impl PrivilegeUiHost for MacOsHost {
     }
 
     fn elevation_mechanism(&self) -> &'static str {
-        "SystemConfiguration"
+        "SMAppService / NetworkExtension"
     }
 
     fn supports_win_bridge(&self) -> bool {
-        false
+        // This is a platform hint only. The core verifies the signed package
+        // and publishes approval separately before exposing any controls.
+        bundled_component("Library/SystemExtensions").is_some_and(|p| p.is_dir())
     }
 
     fn supports_tun_service(&self) -> bool {
-        false
+        bundled_component("Library/LaunchServices/hacbox-tun-helper").is_some_and(|p| p.is_file())
     }
 
     fn requires_user_session_sysproxy(&self) -> bool {
         false
     }
+}
+
+fn bundled_component(relative: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    let contents = bin.parent()?;
+    (bin.ends_with("MacOS") && contents.ends_with("Contents")).then(|| contents.join(relative))
 }
 
 #[cfg(target_os = "macos")]
@@ -133,10 +145,21 @@ impl AutostartHost for MacOsHost {
 
 impl UpdateApplier for MacOsHost {
     fn can_auto_apply(&self, _package_path: &Path) -> bool {
-        false
+        #[cfg(target_os = "macos")]
+        {
+            update::supported(_package_path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn apply_update(&self, req: &UpdateApplyRequest) -> PlatformResult<UpdateApplyOutcome> {
+        #[cfg(target_os = "macos")]
+        if self.can_auto_apply(&req.package_path) {
+            return update::apply(req);
+        }
         Ok(UpdateApplyOutcome::ManualInstallRequired {
             package_path: req.package_path.clone(),
             reason:
@@ -186,6 +209,7 @@ mod tests {
     fn manual_install_preserves_the_verified_package_path() {
         let req = UpdateApplyRequest {
             package_path: "/Users/test/Updates/HacBox.dmg".into(),
+            sha256: String::new(),
             target_version: "0.3.3".into(),
             updates_dir: "/Users/test/Updates".into(),
             data_dir: "/Users/test/Data".into(),
@@ -206,7 +230,7 @@ mod tests {
         assert_eq!(paths.core_binary_path, Path::new("/opt/bin/hacbox-core"));
         assert!(!MacOsHost.supports_win_bridge());
         assert!(!MacOsHost.supports_tun_service());
-        assert_eq!(MacOsHost.desktop_target().arch(), CpuArch::current());
+        assert_eq!(MacOsHost.desktop_target(), DesktopTarget::MacOsArm64);
         assert!(!MacOsHost.can_auto_apply(Path::new("HacBox.zip")));
     }
 }

@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { inventory, prepare } from './desktop_release_assets.mjs'
 import { buildUpdateFeed } from './generate_update_feed.mjs'
 
-const tag = 'v0.3.0'
+const tag = 'v0.3.3'
 const options = {tag, platform: 'windows', sourceCommit: 'abc', singBoxVersion: '1.14.6'}
 const linux = {...options, platform: 'linux'}
 const file = suffix => 'HacBox-' + tag + '-' + suffix
@@ -94,12 +94,44 @@ test('inventory paginates, rejects failed HTTP requests, malformed JSON and wron
   assert.equal((await read(() => ({tag}))).previous.tag, tag)
 })
 
-test('both jobs share the tag lock and merger. Android propagates zipalign failure', () => {
+test('macOS packages stay architecture-specific across three-platform reruns', async () => {
+  const macos = {...options, platform: 'macos'}
+  const pkgs = local(['macos-arm64.zip', 'macos-arm64.dmg', 'macos-x64.zip', 'macos-x64.dmg'])
+  const windows = published(prepare(options, winPkgs, empty))
+  const others = published(prepare(linux, bundles, windows))
+  const merged = prepare(macos, pkgs, others)
+  assert.equal(merged.get(sums).trim().split('\n').length, 9)
+  assert.equal([...merged.keys()].filter(n => n.endsWith('.sha256')).length, 4)
+  assert.throws(() => prepare(macos, local(['macos-arm64.zip']), empty), /Unexpected local/)
+  const rerun = prepare(options, winPkgs, published(merged))
+  assert.equal(merged.get(sums), rerun.get(sums))
+  const files = new Map([...pkgs, ...merged])
+  const assets = [...files].map(([name, bytes], id) => ({
+    id: id + 1, name, size: bytes.length, state: 'uploaded',
+    browser_download_url: 'https://github.com/hacrubin/HacBox/releases/download/' + tag + '/' + name
+  }))
+  const feed = await buildUpdateFeed([{tag_name: tag, assets}], {
+    fetchText: async url => files.get(url.split('/').at(-1)).toString()
+  })
+  for (const arch of ['arm64', 'x64']) {
+    const target = 'darwin-' + arch
+    const packages = feed.desktop[target].assets
+    assert.deepEqual(Object.keys(packages).sort(), [target + '-dmg', target + '-zip'])
+    for (const ext of ['zip', 'dmg']) {
+      const key = target + '-' + ext
+      assert.equal(packages[key].name, file('macos-' + arch + '.' + ext))
+      assert.equal(packages[key].sha256, published(merged).previous.assets[key].sha256)
+    }
+  }
+})
+
+test('all desktop jobs share the tag lock and merger. Android propagates zipalign failure', () => {
   const workflow = name => readFileSync(new URL('../.github/workflows/' + name + '.yml', import.meta.url), 'utf8')
   const desktop = workflow('desktop-release')
-  assert.equal(desktop.match(/group: desktop-assets-.*github.ref_name/g)?.length, 2)
+  assert.equal(desktop.match(/group: desktop-assets-.*github.ref_name/g)?.length, 3)
   assert.match(desktop, /node scripts\/desktop_release_assets\.mjs windows/)
   assert.match(desktop, /node scripts\/desktop_release_assets\.mjs linux/)
+  assert.match(desktop, /node scripts\/desktop_release_assets\.mjs macos/)
   assert.match(desktop, /export REQUIRE_WINDOWS=true/)
   for (const name of ['release','ci']) {
     const line = workflow(name).split('\n').find(l => l.includes('/zipalign"'))

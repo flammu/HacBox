@@ -6,12 +6,16 @@ on:
     branches: ['**']
     paths:
       - '.github/workflows/macos.yml'
-      - 'desktop/**'
-      - 'core-daemon/**'
-      - 'core-shared/**'
+      # Leave unrelated pushes to the project's existing manual CI.
+      - 'desktop/**/macos/**'
+      - 'core-daemon/**/*darwin*'
+      - 'core-daemon/internal/sysproxy/macos*.go'
+      - 'core-daemon/internal/sysproxy/testdata/preferences.m'
       - 'scripts/*desktop_macos.*'
       - 'scripts/desktop_release_assets.mjs'
       - 'scripts/generate_update_feed.mjs'
+      - 'scripts/test_release_assets.mjs'
+      - 'scripts/test_update_feed.mjs'
       - '.github/workflows/desktop-release.yml'
   workflow_call:
     inputs:
@@ -32,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
+          - os: macos-15
             arch: arm64
           - os: macos-15-intel
             arch: x64
@@ -117,10 +121,9 @@ jobs:
     # second architecture at runtime. Release jobs still require both natives.
     if: github.event_name == 'push' && inputs.release_tag == ''
     runs-on: macos-26-intel
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
-      HACBOX_CARGO_PROFILE: dev
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
@@ -136,7 +139,7 @@ jobs:
       - name: Install ARM64 target for the pinned compiler
         working-directory: desktop
         run: rustup target add aarch64-apple-darwin
-      - name: Cross-build and verify the Apple Silicon bundle
+      - name: Cross-build and verify the optimized Apple Silicon bundle
         run: |
           ./scripts/build_desktop_macos.sh --arch arm64
           (cd desktop/dist && shasum -a 256 -c ./*-macos-arm64.*.sha256)

@@ -2,6 +2,16 @@ name: CI
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'release-notes/**'
+      - '.github/ISSUE_TEMPLATE/**'
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,6 +26,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -122,6 +134,7 @@ jobs:
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload Debug APK artifact
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: HacBox-arm64-v8a-debug
@@ -142,6 +155,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26
         uses: actions/setup-go@v5
@@ -195,6 +210,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # Pure-Rust Rune desktop requires ZERO -dev C headers on Linux (runtime dlopen + pure-Rust rune-dbus).
       - name: Set up Rust 1.99.1

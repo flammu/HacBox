@@ -12,7 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
-	"time"
+	"syscall"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
@@ -33,17 +33,20 @@ type macProxyChange struct {
 }
 
 type macProxyRecord struct {
-	Port   int                       `json:"port"`
-	Bypass []string                  `json:"bypass"`
-	Before map[string]macProxyConfig `json:"before"`
+	RestorePending bool                      `json:"restorePending,omitempty"`
+	Port           int                       `json:"port"`
+	Bypass         []string                  `json:"bypass"`
+	Before         map[string]macProxyConfig `json:"before"`
 }
 
 type macProxyManager struct {
-	dir       string
-	active    int
-	services  func() (map[string]macNetworkService, error)
-	apply     func(map[string]macProxyChange) error
-	reachable func(context.Context, int) bool
+	dir        string // user-wide, independent of the selected profile
+	legacyPath string
+	owner      *os.File
+	active     int
+	services   func() (map[string]macNetworkService, error)
+	apply      func(map[string]macProxyChange) error
+	reachable  func(context.Context, int) bool
 }
 
 var macProtocols = []string{"HTTP", "HTTPS", "SOCKS"}
@@ -185,13 +188,38 @@ func (r *macProxyRecord) restore(before, live macProxyConfig) macProxyConfig {
 	return result
 }
 
+// Every core of the same user controls the same network preferences. Older
+// builds stored the journal in the selected profile. Recover it in place.
+func (m *macProxyManager) setDataDir(configDir, profile string) {
+	if m.owner != nil {
+		return // Never move a live session away from its locked journal.
+	}
+	m.dir, m.legacyPath = "", ""
+	if filepath.IsAbs(configDir) {
+		m.dir = filepath.Join(configDir, "HacBox")
+	}
+	if profile != "" && filepath.Clean(profile) != m.dir {
+		m.legacyPath = filepath.Join(profile, "macos-proxy.json")
+	}
+}
+
 func (m *macProxyManager) recordPath() string {
 	return filepath.Join(m.dir, "macos-proxy.json")
 }
 
-func (m *macProxyManager) readRecord() (macProxyRecord, error) {
+func (m *macProxyManager) recoveryPath() string {
+	path := m.recordPath()
+	if m.active == 0 && m.legacyPath != "" {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			return m.legacyPath
+		}
+	}
+	return path
+}
+
+func readMacProxyRecord(path string) (macProxyRecord, error) {
 	var record macProxyRecord
-	raw, err := os.ReadFile(m.recordPath())
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return record, err
 	}
@@ -201,18 +229,46 @@ func (m *macProxyManager) readRecord() (macProxyRecord, error) {
 	return record, nil
 }
 
-func (m *macProxyManager) locked(fn func() error) error {
-	if m.dir == "" {
-		return errors.New("missing macOS proxy data directory")
-	}
-	if err := os.MkdirAll(m.dir, 0700); err != nil {
-		return err
-	}
-	lock, err := userfile.LockWait(m.recordPath()+".lock", true, 2*time.Second)
+func (r *macProxyRecord) save(path string) error {
+	raw, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	return userfile.Replace(path, raw)
+}
+
+func (m *macProxyManager) releaseOwner() {
+	if m.owner != nil {
+		_ = m.owner.Close()
+		m.owner = nil
+	}
+}
+
+// macMu serializes calls in this process. Hold the cross-process lock for
+// the whole session, including any gap while a listener is being restarted.
+// On a crash the OS releases it and the next core can recover the journal.
+func (m *macProxyManager) locked(fn func() error) error {
+	if m.owner == nil {
+		if m.dir == "" {
+			return errors.New("missing macOS proxy configuration directory")
+		}
+		if err := os.MkdirAll(m.dir, 0700); err != nil {
+			return err
+		}
+		lock, err := userfile.Lock(m.recordPath()+".lock", true)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return fmt.Errorf("another HacBox core owns the macOS system proxy: %w", ErrProxyRecoveryDeferred)
+		}
+		if err != nil {
+			return err
+		}
+		m.owner = lock
+	}
+	defer func() {
+		if m.active == 0 {
+			m.releaseOwner()
+		}
+	}()
 	return fn()
 }
 
@@ -246,11 +302,7 @@ func (m *macProxyManager) enable(ctx context.Context, port int, bypass []string)
 		if !record.valid() {
 			return errors.New("unsupported macOS proxy configuration")
 		}
-		raw, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
-		if err := userfile.Replace(m.recordPath(), raw); err != nil {
+		if err := record.save(m.recordPath()); err != nil {
 			return fmt.Errorf("save original macOS proxies: %w", err)
 		}
 		if err := m.apply(changes); err != nil {
@@ -276,14 +328,14 @@ func (m *macProxyManager) refresh(ctx context.Context, port int, bypass []string
 		return ErrMacProxyIsolated
 	}
 	return m.locked(func() error {
-		record, err := m.readRecord()
+		record, err := readMacProxyRecord(m.recordPath())
 		if os.IsNotExist(err) {
 			return ErrProxyChanged
 		}
 		if err != nil {
 			return err
 		}
-		if record.Port != port || (len(bypass) != 0 && !slices.Equal(bypass, record.Bypass)) {
+		if record.RestorePending || record.Port != port || (len(bypass) != 0 && !slices.Equal(bypass, record.Bypass)) {
 			return ErrProxyChanged
 		}
 		services, err := m.services()
@@ -320,15 +372,17 @@ func (m *macProxyManager) clear(ctx context.Context, staleOnly bool, targetPort 
 	if os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
 		return nil
 	}
-	if _, err := os.Stat(m.recordPath()); os.IsNotExist(err) {
-		m.active = 0
-		return nil
+	if m.owner == nil && m.dir != "" {
+		if _, err := os.Stat(m.recoveryPath()); os.IsNotExist(err) {
+			return nil
+		}
 	}
 	return m.locked(func() error { return m.restoreLocked(ctx, staleOnly, targetPort) })
 }
 
 func (m *macProxyManager) restoreLocked(ctx context.Context, staleOnly bool, targetPort int) error {
-	record, err := m.readRecord()
+	path := m.recoveryPath()
+	record, err := readMacProxyRecord(path)
 	if os.IsNotExist(err) {
 		m.active = 0
 		return nil
@@ -360,11 +414,20 @@ func (m *macProxyManager) restoreLocked(ctx context.Context, staleOnly bool, tar
 			changes[id] = macProxyChange{From: service.Proxy, To: next}
 		}
 	}
-	if len(changes) > 0 {
+	// Commit changes the stored preferences before Apply publishes them.
+	// Mark the restore first so a crash between those calls is retryable
+	// even when the next read shows no remaining on-disk differences.
+	if len(changes) > 0 && !record.RestorePending {
+		record.RestorePending = true
+		if err := record.save(path); err != nil {
+			return fmt.Errorf("journal macOS proxy restoration: %w", err)
+		}
+	}
+	if record.RestorePending {
 		if err := m.apply(changes); err != nil {
 			return err // leave the journal intact for the next recovery attempt
 		}
 	}
 	m.active = 0
-	return os.Remove(m.recordPath())
+	return os.Remove(path)
 }

@@ -33,7 +33,7 @@ TUN 和透明代理互斥。关闭单个模式后，混合端口可继续使用�
 - **命令行**默认关闭本地访问。启用后可用 `/Applications/HacBox.app/Contents/MacOS/hacbox-cli status --json` 检查状态。更多操作见 [CLI 与 MCP 指南](agent-setup.md)。
 - **更新**会校验包的 SHA-256。目录可写的 Developer ID 安装可自动应用同团队签名、同架构的新版本 ZIP。更新助手再次校验文件、版本与签名，等旧界面退出后交换应用目录。新版启动失败或在前 10 秒内退出会触发回滚。结果保存在数据目录的 `updates/last-apply-result.json` 和 `updates/apply-update.log`。临时签名、DMG 或目录无法写入时，请退出应用并手动替换完整的 `.app`。
 
-系统代理按网络服务分别保存。断开时会恢复仍由 HacBox 控制的 HTTP、HTTPS、SOCKS、PAC、自动发现及绕过设置，保留用户中途修改的字段。恢复文件 `macos-proxy.json` 位于数据目录，默认是 `~/Library/Application Support/HacBox`。请勿将文件发给他人。
+系统代理按网络服务分别保存。断开时会恢复仍由 HacBox 控制的 HTTP、HTTPS、SOCKS、PAC、自动发现及绕过设置，保留用户中途修改的字段。同一用户的所有数据目录共用恢复文件 `~/Library/Application Support/HacBox/macos-proxy.json`，同一时间只能有一个核心接管系统代理。请勿将恢复文件发给他人。
 
 异常退出后，重新打开应用会尝试恢复代理。如果原端口仍有程序监听，恢复会推迟。确认界面和后台核心都已退出后，可手动重试
 
@@ -41,7 +41,7 @@ TUN 和透明代理互斥。关闭单个模式后，混合端口可继续使用�
 /Applications/HacBox.app/Contents/MacOS/hacbox-core --recover-sysproxy
 ```
 
-使用自定义数据目录的核心需带上原来的 `--data-dir` 参数。恢复失败时请保留原有的公司网络和 PAC 配置，核对系统设置中各个网络服务的代理选项。
+如果需要恢复旧版本保存在自定义数据目录里的记录，请带上原来的 `--data-dir` 参数。如果设置已写入磁盘但未生效，HacBox 会保留恢复文件，下次重试时让系统应用当前设置。恢复失败时请保留原有的公司网络和 PAC 配置，核对系统设置中各个网络服务的代理选项。
 
 ## 构建与分发
 

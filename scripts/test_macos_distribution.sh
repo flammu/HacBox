@@ -47,4 +47,12 @@ export HACBOX_TEST_MACOS_ZIP="$ZIP" HACBOX_TEST_MACOS_APP="$app" RUNE_LOGIN_ITEM
 (cd core-daemon && go test -mod=readonly -count=1 ./cmd/hacbox-update)
 node scripts/test_desktop_macos.mjs "$app"
 node scripts/test_macos_network.mjs "$app/Contents/MacOS/hacbox-core"
-(cd desktop && cargo test --locked -p hacbox-core-client packaged_macos_background)
+(
+  cd desktop
+  # Give the non-isolated core a clean user-wide proxy journal.
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  export HOME="$WORK/home"
+  mkdir "$HOME"
+  cargo test --locked -p hacbox-core-client packaged_macos_background
+  test ! -e "$HOME/Library/Application Support/HacBox/macos-proxy.json"
+)

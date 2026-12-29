@@ -34,7 +34,8 @@ func macListenerReachable(ctx context.Context, port int) bool {
 func SetDataDir(dir string) {
 	macMu.Lock()
 	defer macMu.Unlock()
-	macProxy.dir = dir
+	configDir, _ := os.UserConfigDir()
+	macProxy.setDataDir(configDir, dir)
 }
 
 func Enable(host string, port int, bypass []string, _ string) error {

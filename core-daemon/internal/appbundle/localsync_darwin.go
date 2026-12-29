@@ -290,6 +290,12 @@ func (f toolField) inSection(name string) bool {
 	return strings.EqualFold(name, f.section)
 }
 
+// pip reads options with ConfigParser. A deeper indent continues the previous
+// value, so keep the marker and assignment at the option's original indent.
+func pipIndent(line string) string {
+	return line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+}
+
 // The marker immediately precedes the generated line (or its new section).
 // A user-edited line, absent line or renamed section is no longer ours.
 func (f toolField) reconcile(lines []string, prefix string, action toolAction, port int) ([]string, int, bool, error) {
@@ -298,7 +304,11 @@ func (f toolField) reconcile(lines []string, prefix string, action toolAction, p
 		if name, ok := toolSection(line); ok {
 			section = name
 		}
-		rest, ok := strings.CutPrefix(line, prefix)
+		indent := ""
+		if f.section == "global" {
+			indent = pipIndent(line)
+		}
+		rest, ok := strings.CutPrefix(line, indent+prefix)
 		if !ok {
 			continue
 		}
@@ -317,15 +327,15 @@ func (f toolField) reconcile(lines []string, prefix string, action toolAction, p
 			inSection = idx < len(lines) && lines[idx] == "["+f.section+"]"
 			idx++
 		}
-		owned := inSection && idx < len(lines) && lines[idx] == f.line(oldPort)
+		owned := inSection && idx < len(lines) && lines[idx] == indent+f.line(oldPort)
 		if !owned {
 			oldPort = 0
 		}
 		switch action {
 		case updateTool:
 			if owned {
-				lines[i] = prefix + strconv.Itoa(port) + " " + tail
-				lines[idx] = f.line(port)
+				lines[i] = indent + prefix + strconv.Itoa(port) + " " + tail
+				lines[idx] = indent + f.line(port)
 			}
 		case disableTool, enableTool:
 			switch {
@@ -347,6 +357,8 @@ func (f toolField) reconcile(lines []string, prefix string, action toolAction, p
 
 func (f toolField) install(lines []string, prefix string, created bool, port int) ([]string, error) {
 	section, header, key := "", -1, -1
+	indent := ""
+	previousOption, previousIndent := -1, 0
 	for i, line := range lines {
 		if name, ok := toolSection(line); ok {
 			section = name
@@ -363,6 +375,23 @@ func (f toolField) install(lines []string, prefix string, created bool, port int
 				return nil, errors.New("inline Cargo http configuration cannot be safely edited")
 			}
 		}
+		if f.section == "global" && f.inSection(section) {
+			text := strings.TrimSpace(line)
+			if text == "" || strings.HasPrefix(text, "#") || strings.HasPrefix(text, ";") {
+				continue
+			}
+			next := pipIndent(line)
+			if previousOption >= 0 && len(next) > previousIndent {
+				if previousOption == key {
+					return nil, errors.New("multiline pip proxy setting")
+				}
+				continue
+			}
+			if previousOption < 0 || f.matches(line) {
+				indent = next
+			}
+			previousOption, previousIndent = i, len(next)
+		}
 		if f.inSection(section) && f.matches(line) {
 			if key != -1 || strings.HasSuffix(strings.TrimSpace(line), "\\") ||
 				(f.quoted && (strings.Contains(line, "\"\"\"") || strings.Contains(line, "'''"))) {
@@ -371,21 +400,21 @@ func (f toolField) install(lines []string, prefix string, created bool, port int
 			key = i
 		}
 	}
-	marker := prefix + strconv.Itoa(port) + " "
+	marker := indent + prefix + strconv.Itoa(port) + " "
 	kind := "add"
 	if len(lines) == 0 && created {
 		kind = "create"
 	}
 	switch {
 	case key >= 0:
-		return slices.Replace(lines, key, key+1, marker+"replace "+lines[key], f.line(port)), nil
+		return slices.Replace(lines, key, key+1, marker+"replace "+lines[key], indent+f.line(port)), nil
 	case header == -1 && f.section != "":
 		if kind != "create" {
 			kind = "section"
 		}
 		return append(lines, marker+kind, "["+f.section+"]", f.line(port)), nil
 	default:
-		return slices.Insert(lines, header+1, marker+kind, f.line(port)), nil
+		return slices.Insert(lines, header+1, marker+kind, indent+f.line(port)), nil
 	}
 }
 
@@ -411,6 +440,7 @@ func (t macTool) edit(raw []byte, exists bool, action toolAction, port int) ([]b
 		if strings.ContainsAny(line, "\r\n") {
 			return nil, 0, false, errors.New("mixed line endings in tool configuration")
 		}
+		line = strings.TrimLeft(line, " \t")
 		if action == enableTool && strings.HasPrefix(line, "# HacBox proxy ") && !strings.HasPrefix(line, t.marker) {
 			return nil, 0, false, errors.New("another HacBox profile manages this tool")
 		}

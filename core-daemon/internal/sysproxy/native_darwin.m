@@ -99,22 +99,32 @@ static int stageChanges(SCPreferencesRef prefs, NSDictionary *changes) {
     return 0;
 }
 
+static int publishChanges(SCPreferencesRef prefs, NSDictionary *changes) {
+    // An empty batch retries publication after a committed restore.
+    // Apply the current preferences without rewriting user edits.
+    if (changes.count) {
+        int status = stageChanges(prefs, changes);
+        if (status) return status;
+        if (!SCPreferencesCommitChanges(prefs)) return SCError() ?: kSCStatusFailed;
+    }
+    if (!SCPreferencesApplyChanges(prefs)) return SCError() ?: kSCStatusFailed;
+    return 0;
+}
+
 // Ask macOS to authorize only the preferences operation. No privileged
 // subprocess, setuid binary or permanent system daemon is needed.
 int hacbox_set_proxies(const char *json) {
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:json length:strlen(json)];
         NSDictionary *changes = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-        if (!changes.count) return kSCStatusInvalidArgument;
+        if (![changes isKindOfClass:NSDictionary.class]) return kSCStatusInvalidArgument;
         AuthorizationRef auth = NULL;
         OSStatus status = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment,
                                                kAuthorizationFlagDefaults, &auth);
         if (status != errAuthorizationSuccess) return status;
         SCPreferencesRef prefs = SCPreferencesCreateWithAuthorization(NULL, CFSTR("HacBox"), NULL, auth);
         if (prefs && SCPreferencesLock(prefs, false)) {
-            status = stageChanges(prefs, changes);
-            if (!status && (!SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs)))
-                status = SCError() ?: kSCStatusFailed;
+            status = publishChanges(prefs, changes);
             SCPreferencesUnlock(prefs);
         } else {
             status = SCError() ?: kSCStatusFailed;

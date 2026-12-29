@@ -92,7 +92,7 @@ func (platform macTunPlatform) OpenInterface(opts *tun.Options, _ option.TunPlat
 		_ = client.Close()
 		return nil, err
 	}
-	device, ok := raw.(tun.DarwinTUN)
+	device, ok := raw.(macTunDevice)
 	if !ok {
 		_ = raw.Close()
 		_ = client.Close()
@@ -101,7 +101,7 @@ func (platform macTunPlatform) OpenInterface(opts *tun.Options, _ option.TunPlat
 	if opts.InterfaceMonitor != nil {
 		opts.InterfaceMonitor.RegisterMyInterface(name)
 	}
-	return &leasedTunnel{DarwinTUN: device, lease: client, done: make(chan struct{}), onLost: platform.onLost}, nil
+	return &leasedTunnel{macTunDevice: device, lease: client, done: make(chan struct{}), onLost: platform.onLost}, nil
 }
 
 type macLease interface {
@@ -111,7 +111,7 @@ type macLease interface {
 }
 
 type leasedTunnel struct {
-	tun.DarwinTUN
+	macTunDevice
 	lease    macLease
 	done     chan struct{}
 	once     sync.Once
@@ -120,7 +120,7 @@ type leasedTunnel struct {
 }
 
 func (t *leasedTunnel) Start() error {
-	if err := t.DarwinTUN.Start(); err != nil {
+	if err := t.macTunDevice.Start(); err != nil {
 		return errors.Join(err, t.Close())
 	}
 	if err := t.lease.Activate(); err != nil {
@@ -152,7 +152,7 @@ func (t *leasedTunnel) release(lost error) error {
 	notify := false
 	t.once.Do(func() {
 		close(t.done)
-		t.closeErr = errors.Join(t.lease.Close(), t.DarwinTUN.Close())
+		t.closeErr = errors.Join(t.lease.Close(), t.macTunDevice.Close())
 		notify = lost != nil
 	})
 	if notify {

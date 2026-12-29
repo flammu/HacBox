@@ -102,7 +102,7 @@ func TestMacTunnelRejectsUnexpectedProfile(t *testing.T) {
 }
 
 type simulatedTunnel struct {
-	tun.DarwinTUN
+	macTunDevice
 	startErr error
 	closed   atomic.Int32
 }
@@ -131,7 +131,7 @@ func TestMacTunnelStartupAndDisconnectCleanup(t *testing.T) {
 			lease.activateErr = errors.New("route collision")
 		}
 		var notified atomic.Int32
-		tunnel := &leasedTunnel{DarwinTUN: raw, lease: lease, done: make(chan struct{}), onLost: func(error) { notified.Add(1) }}
+		tunnel := &leasedTunnel{macTunDevice: raw, lease: lease, done: make(chan struct{}), onLost: func(error) { notified.Add(1) }}
 		err := tunnel.Start()
 		if (err != nil) != (step == "stack" || step == "activation") || (lease.activations.Load() == 0) != (step == "stack") {
 			t.Fatalf("wrong startup order for %s", step)
@@ -147,5 +147,29 @@ func TestMacTunnelStartupAndDisconnectCleanup(t *testing.T) {
 		if raw.closed.Load() != 1 || lease.closed.Load() != 1 || (notified.Load() != 0) != (step == "lost") {
 			t.Fatalf("unexpected cleanup for %s", step)
 		}
+	}
+}
+
+// Construct the same stacks as sing-box without starting them or opening a utun.
+func TestMacTunnelLeasedStacks(t *testing.T) {
+	stacks := []string{"system"}
+	if tun.WithGVisor {
+		stacks = append(stacks, "gvisor", "mixed")
+	}
+	for _, name := range stacks {
+		t.Run(name, func(t *testing.T) {
+			device := &leasedTunnel{macTunDevice: &simulatedTunnel{}}
+			_, err := tun.NewStack(name, tun.StackOptions{
+				Context: t.Context(),
+				Tun:     device,
+				TunOptions: tun.Options{
+					MTU:          1500,
+					Inet4Address: []netip.Prefix{netip.MustParsePrefix(protocol.IPv4)},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

@@ -16,7 +16,6 @@ assert.equal(process.platform, 'darwin', 'Run on macOS with a native HacBox.app'
 assert.equal(process.arch, 'arm64', 'Use native ARM64 Node.js on Apple Silicon')
 const contents = resolve(process.argv[2], 'Contents')
 const bin = name => join(contents, 'MacOS', name)
-const isolated = {...process.env, HACBOX_ISOLATED_DESKTOP: '1', RUNE_LOGIN_ITEM: 'memory'}
 async function verifyArm64(file) {
   const {stdout} = await execute('/usr/bin/lipo', ['-archs', file])
   assert.equal(stdout.trim(), 'arm64', file)
@@ -52,6 +51,8 @@ for (const file of ['rulesets/geosite-cn.srs', 'sb-dashboard/index.html', 'HacBo
   assert.ok(statSync(join(contents, 'Resources', file)).size > 0, file)
 }
 const data = mkdtempSync(join(tmpdir(), 'HacBox smoke 测试 '))
+const desktopEnv = {...process.env, HOME: data, RUNE_LOGIN_ITEM: 'memory'}
+const isolated = {...desktopEnv, HACBOX_ISOLATED_DESKTOP: '1'}
 const cli = (...args) => execFileSync(bin('hacbox-cli'), ['--data-dir', data, ...args], {encoding: 'utf8', timeout: 10000})
 const origin = createServer((req, res) => res.end('HacBox local smoke test'))
 async function listen(server) {
@@ -148,7 +149,7 @@ async function checkDesktop(...args) {
   const endpoint = join(data, 'agent-endpoint.json')
   assert.ok(!existsSync(endpoint))
   const gui = spawn(bin('HacBox'), ['--data-dir', data, ...args], {
-    env: {...process.env, RUNE_LOGIN_ITEM: 'memory'}, stdio: 'inherit'
+    env: desktopEnv, stdio: 'inherit'
   })
   const closed = once(gui, 'close')
   try {
@@ -208,6 +209,7 @@ try {
   await checkDesktop('--renderer', 'cpu')
   await checkDesktop('--login', '--renderer', 'cpu')
   assert.ok(!existsSync(join(data, 'macos-proxy.json')), 'unexpected system proxy recovery record')
+  assert.ok(!existsSync(join(data, 'Library', 'Application Support', 'HacBox', 'macos-proxy.json')), 'unexpected shared proxy recovery record')
   console.log('Bundle startup, HTTP, SOCKS5, CLI and RPC passed.')
 } finally {
   origin.close()

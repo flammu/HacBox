@@ -211,6 +211,7 @@ async function check() {
       if (name === 'node') await checkDatagram(mixedPort, call)
       assert.equal((await call('core/stop')).status.state, 'STOPPED')
       assert.equal(existsSync(join(data, 'macos-proxy.json')), false)
+      assert.equal(existsSync(join(data, 'Library', 'Application Support', 'HacBox', 'macos-proxy.json')), false)
       await call('rule/delete', {ruleId})
       console.log('macOS routing', name, actual.join(', '))
     }

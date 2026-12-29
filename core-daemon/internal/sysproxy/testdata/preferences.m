@@ -1,5 +1,9 @@
-// Test the production field projection and optimistic concurrency check without
-// asking for privileges. This program never commits or applies preferences.
+// Use a private preferences session and stub both OS writes. The first
+// publication fails after the commit, then succeeds on a fresh attempt.
+#import <SystemConfiguration/SystemConfiguration.h>
+static int commits, applications;
+#define SCPreferencesCommitChanges(prefs) (++commits > 0)
+#define SCPreferencesApplyChanges(prefs) (++applications > 1)
 #include "../native_darwin.m"
 #include <assert.h>
 
@@ -34,7 +38,11 @@ int main(int argc, const char **argv) {
         assert([live[@"ProxyAutoConfigURLString"] isEqual:before[@"ProxyAutoConfigURLString"]]);
         assert(stageChanges(prefs, changes) == 1); // stale snapshot, no second write
         NSDictionary *restore = @{@"test-id": @{@"from": to, @"to": from}};
-        assert(stageChanges(prefs, restore) == 0);
+        assert(publishChanges(prefs, restore) != 0);
+        assert(commits == 1 && applications == 1);
+        assert([proxySettings(prefs) isEqual:before]);
+        assert(publishChanges(prefs, @{}) == 0);
+        assert(commits == 1 && applications == 2);
         assert([proxySettings(prefs) isEqual:before]);
         CFRelease(prefs);
     }

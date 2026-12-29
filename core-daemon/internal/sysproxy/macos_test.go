@@ -27,8 +27,9 @@ func fakeMacProxy(t *testing.T) (*macProxyManager, map[string]macNetworkService)
 		services:  func() (map[string]macNetworkService, error) { return services, nil },
 		reachable: func(context.Context, int) bool { return false },
 	}
+	t.Cleanup(m.releaseOwner)
 	m.apply = func(changes map[string]macProxyChange) error {
-		if _, err := os.Stat(m.recordPath()); err != nil {
+		if _, err := os.Stat(m.recoveryPath()); err != nil {
 			t.Fatalf("missing write-ahead journal: %v", err)
 		}
 		for id, change := range changes {
@@ -168,6 +169,7 @@ func TestMacProxyCrashAndExternalChanges(t *testing.T) {
 	if err := m.enable(ctx, 2080, DefaultBypassDomains); err != nil {
 		t.Fatal(err)
 	}
+	m.releaseOwner()
 	m.active = 0 // new process
 	m.reachable = func(context.Context, int) bool { return true }
 	if err := m.clear(ctx, true, 0); !errors.Is(err, ErrProxyRecoveryDeferred) {
@@ -345,5 +347,107 @@ func TestMacProxyCheck(t *testing.T) {
 	cfg["ProxyAutoDiscoveryEnable"] = 1.0
 	if !errors.Is(cfg.check(port), ErrProxyChanged) {
 		t.Fatal("external proxy not detected")
+	}
+}
+
+func TestMacProxyRestoreRetriesPublicationAfterCommit(t *testing.T) {
+	m, services := fakeMacProxy(t)
+	original := maps.Clone(services)
+	if err := m.enable(t.Context(), 2080, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Model two different stores: Commit updates the service preferences,
+	// Apply publishes them to clients. The first two publications fail.
+	effective := maps.Clone(services)
+	commit := m.apply
+	failure := errors.New("apply failed after commit")
+	attempts := 0
+	m.apply = func(changes map[string]macProxyChange) error {
+		attempts++
+		if attempts == 1 {
+			if err := commit(changes); err != nil {
+				return err
+			}
+		} else if len(changes) != 0 {
+			t.Fatal("retry rewrote the already restored preferences")
+		}
+		if attempts <= 2 {
+			return failure
+		}
+		effective = maps.Clone(services)
+		return nil
+	}
+	for i := range 2 {
+		if err := m.clear(t.Context(), i != 0, 2080); !errors.Is(err, failure) {
+			t.Fatalf("attempt %d: %v", i+1, err)
+		}
+		rec, err := readMacProxyRecord(m.recordPath())
+		if err != nil || !rec.RestorePending || !reflect.DeepEqual(services, original) || effective["wifi-id"].Proxy.check(2080) != nil {
+			t.Fatalf("lost pending publication after commit: %v", err)
+		}
+		// Nothing in memory survives to tell the new core to retry Apply.
+		m.releaseOwner()
+		m.active = 0
+	}
+	services["lan-id"] = macNetworkService{true, macProxyConfig{"HTTPProxy": "new.example.org"}}
+	if err := m.clear(t.Context(), true, 0); err != nil || !reflect.DeepEqual(effective, services) || attempts != 3 {
+		t.Fatalf("pending publication did not recover current preferences: %v", err)
+	}
+	if _, err := os.Stat(m.recordPath()); !os.IsNotExist(err) {
+		t.Fatal("journal retained after successful publication")
+	}
+}
+
+func TestMacProxySharedOwnershipAcrossProfiles(t *testing.T) {
+	config := t.TempDir()
+	a, services := fakeMacProxy(t)
+	original := maps.Clone(services)
+	b, _ := fakeMacProxy(t)
+	a.setDataDir(config, t.TempDir())
+	b.setDataDir(config, t.TempDir())
+	b.services, b.apply = a.services, a.apply
+	if a.recordPath() != b.recordPath() || a.legacyPath == b.legacyPath {
+		t.Fatal("profiles must share one recovery journal")
+	}
+	if err := a.enable(t.Context(), 2080, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Even if the listener is momentarily down, the owner still holds the lock.
+	if err := b.enable(t.Context(), 2081, nil); err == nil {
+		t.Fatal("second profile claimed an active proxy")
+	}
+	for _, staleOnly := range []bool{true, false} {
+		if err := b.clear(t.Context(), staleOnly, 0); err == nil || services["wifi-id"].Proxy.check(2080) != nil {
+			t.Fatal("second profile cleared a live session")
+		}
+	}
+	if err := a.clear(t.Context(), false, 2080); err != nil || !reflect.DeepEqual(services, original) {
+		t.Fatalf("first profile lost the original proxy: %v", err)
+	}
+	if err := b.enable(t.Context(), 2081, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an abrupt exit. A different profile must be able to restore.
+	b.releaseOwner()
+	if err := a.clear(t.Context(), true, 0); err != nil || !reflect.DeepEqual(services, original) {
+		t.Fatalf("cross-profile crash recovery: %v", err)
+	}
+}
+
+func TestMacProxyRecoversLegacyCustomDirectory(t *testing.T) {
+	m, services := fakeMacProxy(t)
+	original := maps.Clone(services)
+	profile := m.dir
+	if err := m.enable(t.Context(), 2080, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.releaseOwner()
+	m.active = 0
+	m.setDataDir(t.TempDir(), profile)
+	if err := m.clear(t.Context(), true, 0); err != nil || !reflect.DeepEqual(services, original) {
+		t.Fatalf("legacy proxy was not restored: %v", err)
+	}
+	if _, err := os.Stat(m.legacyPath); !os.IsNotExist(err) {
+		t.Fatal("legacy journal was not consumed")
 	}
 }

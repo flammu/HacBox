@@ -294,6 +294,7 @@ func TestMacToolSyncAmbiguousKeysAreLeftAlone(t *testing.T) {
 	home, data := toolHome(t)
 	for _, tc := range []struct{ id, path, raw string }{
 		{"git", ".gitconfig", "[http]\nproxy = one\nproxy = two\n"},
+		{"python_uv", ".config/pip/pip.conf", "[global]\nproxy = http://old.invalid\n    extra\n"},
 		{"cargo_go", ".cargo/config.toml", "http.proxy = \"http://other.invalid\"\n"},
 		{"npm_pnpm", ".npmrc", "proxy=http://old.invalid\nregistry=test\r\n"},
 	} {
@@ -302,5 +303,51 @@ func TestMacToolSyncAmbiguousKeysAreLeftAlone(t *testing.T) {
 		if err := ApplyLocalToolSync(tc.id, data, true, 2080); err == nil || readUserConfig(t, path) != tc.raw {
 			t.Errorf("ambiguous %s config was not protected", tc.id)
 		}
+	}
+}
+
+func TestMacToolSyncIndentedPipOptions(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("requires Python 3")
+	}
+	for _, tc := range []struct{ name, indent, proxy string }{
+		{"insert", "    ", ""},
+		{"replace", "\t", "\tproxy: http://old.invalid\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, data := toolHome(t)
+			path := filepath.Join(home, ".config/pip/pip.conf")
+			raw := "[global]\n\n  ; options\n" + tc.proxy + tc.indent + "timeout = 15\n" +
+				tc.indent + "index-url = https://packages.example.org/simple\n"
+			writeUserConfig(t, path, raw)
+			if err := ApplyLocalToolSync("python_uv", data, true, 2080); err != nil {
+				t.Fatal(err)
+			}
+			if err := ApplyLocalToolSync("python_uv", t.TempDir(), true, 4080); err == nil {
+				t.Fatal("another profile took over an indented proxy")
+			}
+			for _, port := range []int{2080, 3080} {
+				ResyncActiveLocalTools(data, port)
+				if ok, url := InspectLocalToolSync("python_uv", data); !ok || url != toolURL(port) {
+					t.Fatalf("unexpected pip proxy: %v %q", ok, url)
+				}
+				cmd := exec.Command(python, "-I", "-c", `
+import configparser, sys
+cfg = configparser.RawConfigParser()
+cfg.read_file(sys.stdin)
+items = dict(cfg["global"])
+assert items == {"proxy": sys.argv[1], "timeout": "15",
+                 "index-url": "https://packages.example.org/simple"}, items
+`, toolURL(port))
+				cmd.Stdin = strings.NewReader(readUserConfig(t, path))
+				if msg, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("pip options changed: %v: %s", err, msg)
+				}
+			}
+			if err := ApplyLocalToolSync("python_uv", data, false, 0); err != nil || readUserConfig(t, path) != raw {
+				t.Fatalf("failed to restore pip.conf: %v", err)
+			}
+		})
 	}
 }

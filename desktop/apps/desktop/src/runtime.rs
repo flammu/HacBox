@@ -1146,7 +1146,7 @@ impl RuntimeController {
 
         // Start event-driven read-only OS system proxy watcher across all supported
         // platforms (Win32 RegNotifyChangeKeyValue, Linux gsettings/kioslaverc inotify,
-        // macOS snapshot verification). Always safe even in `--data-dir` preview mode because
+        // macOS SCDynamicStore). Always safe even in `--data-dir` preview mode because
         // checks are strictly read-only.
         {
             let ctrl_watch = Arc::clone(&controller);
@@ -4893,7 +4893,11 @@ fn build_platform_sys_proxy_watcher() -> Arc<dyn SystemProxyWatcher> {
     {
         Arc::new(hacbox_linux_runtime::LinuxSystemProxyWatcher::new())
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(hacbox_platform::macos::MacOsSystemProxyWatcher::default())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         Arc::new(hacbox_platform::NoopSystemProxyWatcher)
     }

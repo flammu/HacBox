@@ -1,6 +1,11 @@
 //! macOS app bundle, login item, and manual updates. The user-owned Go core
 //! manages system proxy changes for both the GUI and headless CLI.
 
+#[cfg(target_os = "macos")]
+mod watcher;
+#[cfg(target_os = "macos")]
+pub use watcher::MacOsSystemProxyWatcher;
+
 use std::path::{Path, PathBuf};
 
 use crate::{

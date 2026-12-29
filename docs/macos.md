@@ -56,7 +56,7 @@ bash scripts/sync-rune-patch.sh
 cargo run --locked -p hacbox-desktop -- --data-dir "$(mktemp -d)"
 ```
 
-临时目录只隔离应用数据。调试时选本地代理，避免修改系统网络设置。打包后的自检可在仓库根目录执行 `node scripts/test_desktop_macos.mjs "/path/to/HacBox.app"`，它会启动独立配置，检查 CLI、内核和桌面程序，并向本地 HTTP 服务发起代理请求。
+临时目录只隔离应用数据。调试时选本地代理，避免修改系统网络设置。打包后的自检可在仓库根目录执行 `node scripts/test_desktop_macos.mjs "/path/to/HacBox.app"`，它会启动独立配置，检查 CLI、内核和桌面程序，并分别通过 HTTP 和 SOCKS5 访问本地测试服务。代理写入和恢复测试使用独立的临时网络配置，不会提交到系统。
 
 ### 在测试 Mac 上手动验收
 

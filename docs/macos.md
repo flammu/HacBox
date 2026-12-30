@@ -9,14 +9,19 @@
 | 方式 | 适用场景 | 所需条件 |
 | --- | --- | --- |
 | 本地代理 | 在目标应用里填写 `127.0.0.1` 和混合端口，默认 `2080`。点击首页的“本地代理”复制 HTTP 或 SOCKS5 地址 | 所有构建 |
-| 系统代理 | 使用当前网络位置中启用的网络服务，让遵循系统代理设置的应用接入 | 所有构建，macOS 可能要求授权更改代理设置 |
-| TUN | 使用虚拟网卡和临时 DNS，按应用、目标网段和路由规则处理 TCP 与 UDP | 管理员批准安装 [TUN 后台服务](../desktop/installer/macos/TUN.md) |
+| 系统代理 | 使用当前网络位置中启用的网络服务，让遵循系统代理设置的应用接入 | 可单独使用。网络后台服务就绪后，日常开关通常无需重复授权 |
+| TUN | 使用虚拟网卡和临时 DNS，按应用、目标网段和路由规则处理 TCP 与 UDP | 管理员批准安装[网络后台服务](../desktop/installer/macos/TUN.md) |
 
-关闭单个模式后，混合端口可继续使用。点击“断开”才会停止本地监听。若启动时保存的模式不可用，请检查代理范围后再连接。
+仪表盘与 Windows 使用同一套开关逻辑。未连接时，打开任一可用模式会自动连接。关闭最后一个模式会停止代理内核和本地监听，左下角与仪表盘的按钮都回到“连接”。如果还有其他模式开启，两处仍显示“断开”。
 
-1. 在“设置 → 系统与性能 → TUN 后台服务”中点击“安装并授权”，在 macOS 的系统对话框中确认管理员授权。仅后台服务以 root 身份运行。
-2. 刷新权限状态，确认“已就绪”后启用 TUN。升级后如提示未就绪，在同一位置选择“重新授权”。应用更新不会自动替换特权服务。
-3. 卸载应用前，断开连接、关闭 TUN 和开发工具代理，在设置中移除 TUN 后台服务。
+直接点击“断开”会保留当前模式供下次连接，应用和管理进程可以继续运行。只需要混合端口时，选择本地代理预设，或在所有模式关闭时点击“连接”。菜单栏和 Windows 托盘一样，模式开关只切换模式，连接和断开由单独的按钮控制。
+
+### 网络后台服务
+
+1. 先断开连接，进入“设置 → 系统与性能 → 网络后台服务”，点击“安装并授权”。管理员批准后，服务可管理 TUN 和指向本机的系统代理，只有服务以 root 身份运行。
+2. 从旧版 TUN 服务升级时，请点击“重新授权”。刷新权限状态，确认“已就绪”后再连接。更新应用不会自动替换该服务。核心或服务的签名变化后需要重新授权。
+3. 未安装或尚未完成重新授权时，系统代理仍可单独使用。核心先尝试使用现有权限，macOS 拒绝访问时才请求授权。TUN 需要服务就绪。
+4. 卸载应用前，先断开连接并关闭开发工具代理，再从设置中移除网络后台服务。
 
 按应用透明代理需要获 Apple 授权的 [Network Extension](../desktop/installer/macos/transparent/README.md) 和描述文件。发布包不包含该扩展。要按进程分流，可在 TUN 或进入代理端口的流量上使用路由规则。
 
@@ -33,9 +38,10 @@
 - **命令行**默认关闭本地访问。启用后可用 `/Applications/HacBox.app/Contents/MacOS/hacbox-cli status --json` 检查状态。更多操作见 [CLI 与 MCP 指南](agent-setup.md)。
 - **更新**使用发布清单或 GitHub Releases 上的 ARM64 ZIP 和 SHA-256。应用重启后会联网重新核对缓存包的发布信息。安装目录可写时，更新助手复核文件摘要、架构、版本和应用包完整性，等旧界面退出后交换应用目录。新版启动失败或在前 10 秒内退出会触发回滚。结果保存在数据目录的 `updates/last-apply-result.json` 和 `updates/apply-update.log`。若下载的是 DMG 或安装目录无法写入，请退出应用并手动替换完整的 `.app`。
 
-系统代理按网络服务分别保存。断开时会恢复仍由 HacBox 控制的 HTTP、HTTPS、SOCKS、PAC、自动发现及绕过设置，保留用户中途修改的字段。同一用户的所有数据目录共用恢复文件 `~/Library/Application Support/HacBox/macos-proxy.json`，同一时间只能有一个核心接管系统代理。请勿将恢复文件发给他人。
+系统代理按网络服务分别保存。断开时会恢复仍由 HacBox 控制的 HTTP、HTTPS、SOCKS、PAC、自动发现及绕过设置，保留用户中途修改的字段。同一用户同时只能有一个核心接管系统代理。请勿将恢复文件发给他人。
 
-异常退出后，重新打开应用会尝试恢复代理。如果原端口仍有程序监听，恢复会推迟。确认界面和后台核心都已退出后，可手动重试
+- 使用网络后台服务时，恢复记录存放在仅 root 可访问的 `/private/var/db/com.hacrubin.hacbox.network/`。核心异常退出后，服务通过 XPC 断开事件恢复代理。若服务异常退出，launchd 会重新启动它并尝试恢复。请等待恢复完成后再升级或移除服务。
+- 直接修改系统代理时，同一用户的所有数据目录共用 `~/Library/Application Support/HacBox/macos-proxy.json`。异常退出后，重新打开应用会尝试恢复代理。如果原端口仍有程序监听，恢复会推迟。确认界面和后台核心都已退出后，可用以下命令重试这份用户记录。
 
 ```bash
 /Applications/HacBox.app/Contents/MacOS/hacbox-core --recover-sysproxy
@@ -84,12 +90,12 @@ cargo run --locked -p hacbox-desktop -- --data-dir "$(mktemp -d)"
 ```bash
 ./scripts/test_macos_distribution.sh desktop/dist/*-macos-arm64.zip
 bash desktop/installer/macos/transparent/build.sh --check
-(cd core-daemon && go test -race ./internal/mactun/... ./cmd/hacbox-tun-helper ./cmd/hacbox-update ./internal/winbridge/... ./internal/sysproxy)
+(cd core-daemon && go test -race ./internal/mactun/... ./cmd/hacbox-tun-helper ./cmd/hacbox-update ./internal/winbridge/... ./internal/sysproxy/...)
 ```
 
 ### 实机验收
 
 1. 在 Apple Silicon Mac 上从“应用程序”启动，检查窗口、菜单栏、登录启动、后台接回和退出。仅在导入二维码时请求摄像头权限，拒绝后仍可通过文本导入。
 2. 验证 HTTP 和 SOCKS5 分流及开发工具配置恢复。在测试网络记录原代理、PAC 和绕过列表，检查断开、异常退出、切换 Wi-Fi 及唤醒后的恢复，再手动修改单个协议验证修改得到保留。
-3. 按 [TUN 验收清单](../desktop/installer/macos/TUN.md#验收)测试管理员批准、拒绝、移除、IPv4/IPv6、TCP/UDP、DNS、旁路、规则变更和异常回收。
+3. 按[网络后台服务验收清单](../desktop/installer/macos/TUN.md#验收)测试管理员批准、拒绝、移除、IPv4/IPv6、TCP/UDP、DNS、旁路、规则变更和异常回收。
 4. 在可恢复的安装目录用两个发布版本测试应用内更新。确认错误架构、版本、应用包或校验值无法替换应用，正常更新能启动，模拟启动失败会回滚。核对结果文件，再确认 TUN 的重新授权和移除流程。

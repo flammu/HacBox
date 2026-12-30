@@ -2320,6 +2320,23 @@ impl HacAppState {
         self.status.state == CoreState::Running
     }
 
+    pub fn connection_busy(&self) -> bool {
+        matches!(self.status.state, CoreState::Starting | CoreState::Stopping)
+    }
+
+    /// All dashboard styles and the sidebar operate on the same core session.
+    pub fn toggle_connection(&mut self) {
+        if self.connection_busy() {
+            return;
+        }
+        self.status.state = if self.is_running() {
+            CoreState::Stopping
+        } else {
+            CoreState::Starting
+        };
+        self.dispatch(AppCommand::ToggleConnect);
+    }
+
     pub fn active_profile(&self) -> Option<&ProxyProfile> {
         let target_id = if self.status.active_profile_id > 0 {
             self.status.active_profile_id

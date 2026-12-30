@@ -39,7 +39,7 @@ func serviceFilesReady() bool {
 // The RPC supplies neither a path nor the identity to approve.
 func Manage(install bool) error {
 	if !Supported() {
-		return errors.New("TUN requires a regular, non-isolated HacBox.app session")
+		return errors.New("the network service requires a regular, non-isolated HacBox.app session")
 	}
 	if !install && !Installed() {
 		return nil
@@ -61,15 +61,15 @@ func Manage(install bool) error {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return fmt.Errorf("TUN administrator approval: %w", ctx.Err())
+			return fmt.Errorf("network service administrator approval: %w", ctx.Err())
 		}
 		if strings.Contains(stderr.String(), "(-128)") {
-			return errors.New("TUN administrator approval cancelled")
+			return errors.New("network service administrator approval cancelled")
 		}
-		return fmt.Errorf("TUN service: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("network service: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	if install != Installed() {
-		return errors.New("TUN service installation did not complete")
+		return errors.New("network service installation did not complete")
 	}
 	return nil
 }

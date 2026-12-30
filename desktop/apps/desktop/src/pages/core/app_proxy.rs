@@ -37,7 +37,7 @@ use rune::{
 
 use super::{embedded_subheader, micro_icon_button};
 use crate::app_state::{HacAppState, NavPage};
-use crate::commands::AppCommand;
+use crate::commands::{AppCommand, ProxyMode};
 
 fn is_win_bridge_scope(state: &HacAppState) -> bool {
     if !state.bridge_supported() {
@@ -340,7 +340,7 @@ fn build_scope_control_card(
                 if next {
                     st.settings.tun_enabled = false;
                 }
-                st.dispatch(AppCommand::ToggleWinBridge);
+                st.dispatch(AppCommand::ToggleProxyMode(ProxyMode::Transparent));
             },
         )];
 
@@ -527,19 +527,25 @@ fn build_scope_control_card(
     }
 
     if !state.privilege.tun_ready {
+        let service_busy = state.platform == PlatformKind::MacOS
+            && crate::commands::mac_network_in_use(false, &state.settings, &state.status);
         let (priv_desc, install_label) = match state.platform {
             PlatformKind::Windows if state.privilege.service_installed => {
                 (s.priv_mismatch_win, s.priv_update_win)
             }
             PlatformKind::Windows => (s.priv_need_win, s.priv_install_win),
             PlatformKind::Linux => (s.priv_need_linux, s.priv_install_linux),
-            PlatformKind::MacOS => (s.macos_tun_hint, s.macos_install),
+            PlatformKind::MacOS => s.macos_network_approval(state.privilege.service_installed),
         };
         children.push(el().w_full().px(16.0).pb(14.0).child(inline_alert_banner(
             theme,
             AlertTone::Warning,
             Some(s.tun_need_auth_tag),
-            priv_desc,
+            if service_busy {
+                s.macos_network_in_use
+            } else {
+                priv_desc
+            },
             Some(prism_pill_button(
                 theme,
                 "app-proxy-tun-install-svc",
@@ -547,7 +553,7 @@ fn build_scope_control_card(
                 Some(HacGlyph::Key),
                 PrismButtonVariant::Primary,
                 PrismButtonSize::Sm,
-                false,
+                service_busy,
                 |st: &mut HacAppState| {
                     st.dispatch(if st.platform == PlatformKind::MacOS {
                         AppCommand::ManageMacNetwork {

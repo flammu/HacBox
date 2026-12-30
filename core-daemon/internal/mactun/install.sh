@@ -9,6 +9,8 @@ tools=/Library/PrivilegedHelperTools
 jobs=/Library/LaunchDaemons
 helper=$tools/$label
 job=$jobs/$label.plist
+state=/private/var/db/com.hacrubin.hacbox.network
+journal=$state/macos-proxy.json
 
 fail() { echo "$1" >&2; exit 1; }
 [ "$(/usr/bin/id -u)" = 0 ] || fail "Administrator approval is required."
@@ -23,6 +25,10 @@ for dir in "$tools" "$jobs"; do
     mode=$(/usr/bin/stat -f '%Lp' "$dir")
     [ $((0$mode & 022)) = 0 ] || fail "Writable service directory."
 done
+if [ -e "$state" ] || [ -L "$state" ]; then
+    [ -d "$state" ] && [ ! -L "$state" ] && [ "$(/usr/bin/stat -f '%u' "$state")" = 0 ] &&
+        [ "$(/usr/bin/stat -f '%Lp' "$state")" = 700 ] || fail "Unsafe network service state directory."
+fi
 for file in "$helper" "$job"; do
     [ ! -L "$file" ] || fail "Refusing to replace a symbolic link."
     if [ -e "$file" ]; then
@@ -32,13 +38,13 @@ done
 work=$(/usr/bin/mktemp -d "$tools/.hacbox.XXXXXXXX")
 trap '/bin/rm -rf "$work"' EXIT
 if [ "$1" = install ]; then
-    [ -f "$2" ] && [ ! -L "$2" ] || fail "Missing HacBox TUN helper."
+    [ -f "$2" ] && [ ! -L "$2" ] || fail "Missing HacBox network helper."
     case "$4" in ''|0|*[!0-9]*) exit 2 ;; esac
     case "$5" in *[!0-9a-f]*) exit 2 ;; esac
     [ "${#5}" = 40 ] || exit 2
     /usr/bin/install -o root -g wheel -m 0755 "$2" "$work/helper"
     digest=$(/usr/bin/shasum -a 256 < "$work/helper")
-    [ "${digest%% *}" = "$3" ] || fail "HacBox TUN helper changed during approval."
+    [ "${digest%% *}" = "$3" ] || fail "HacBox network helper changed during approval."
     /usr/bin/codesign --verify --strict -R='identifier "com.hacrubin.hacbox.tun"' "$work/helper"
     /bin/cat >"$work/manifest" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -48,6 +54,7 @@ if [ "$1" = install ]; then
     <key>ProgramArguments</key>
     <array><string>$helper</string><string>$4</string><string>$5</string></array>
     <key>MachServices</key><dict><key>$label</key><true/></dict>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
     <key>ProcessType</key><string>Background</string>
 </dict>
 </plist>
@@ -59,14 +66,24 @@ fi
 # Preserve a working job if replacement fails. Only touch this job's files.
 if [ -f "$helper" ]; then /bin/cp -p "$helper" "$work/old-helper"; fi
 if [ -f "$job" ]; then /bin/cp -p "$job" "$work/old.plist"; fi
+# Keep the recovery owner running until the system proxy is restored.
+[ ! -e "$journal" ] || fail "Disconnect the system proxy and wait for recovery before changing the network service."
 loaded=0
 if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
     [ -f "$job" ] || fail "Remove the previous HacBox service using its original app first."
     /bin/launchctl bootout "system/$label"
     loaded=1
 fi
+if [ -e "$journal" ]; then
+    if [ "$loaded" = 1 ]; then /bin/launchctl bootstrap system "$job"; fi
+    fail "The network service is still restoring the system proxy."
+fi
 if [ "$1" = remove ]; then
     /bin/rm -f "$job" "$helper"
+    if [ -d "$state" ]; then
+        /bin/rm -f "$journal.lock"
+        /bin/rmdir "$state" 2>/dev/null || true
+    fi
     exit 0
 fi
 if /bin/mv -f "$work/helper" "$helper" && /bin/mv -f "$work/job.plist" "$job" &&
@@ -77,4 +94,4 @@ fi
 if [ -f "$work/old-helper" ]; then /bin/mv "$work/old-helper" "$helper"; fi
 if [ -f "$work/old.plist" ]; then /bin/mv "$work/old.plist" "$job"; fi
 if [ "$loaded" = 1 ]; then /bin/launchctl bootstrap system "$job"; fi
-fail "Could not register the HacBox TUN service. Check Login Items in System Settings."
+fail "Could not register the HacBox network service. Check Login Items in System Settings."

@@ -16,6 +16,9 @@ func TestIsolationBlocksXPCBeforeBundleProbe(t *testing.T) {
 	if Supported() || Ping() == nil {
 		t.Fatal("isolated service probe")
 	}
+	if session, err := AcquireProxy(2080, nil); session != nil || err != nil {
+		t.Fatal("isolated proxy request contacted the service")
+	}
 	client, fd, err := Prepare(protocol.Config{MTU: 1500})
 	if client != nil || fd != -1 || err == nil {
 		t.Fatal("isolated device request")

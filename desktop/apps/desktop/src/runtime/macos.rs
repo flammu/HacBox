@@ -1,5 +1,5 @@
 use super::*;
-use crate::commands::MacNetworkAction;
+use crate::commands::{MacNetworkAction, mac_network_in_use};
 
 impl RuntimeController {
     pub(super) fn manage_mac_network(
@@ -32,14 +32,17 @@ impl RuntimeController {
     ) -> Result<(), String> {
         let install = action != MacNetworkAction::Remove;
         let before = self.core.get_state().map_err(|e| e.to_string())?;
-        let busy = if transparent {
-            before.settings.win_bridge_enabled || before.status.win_bridge_active
-        } else {
-            before.settings.tun_enabled || before.status.tun_active
-        };
-        if busy {
-            self.app_handle.update(|st, _| {
-                st.push_toast(ToastTone::Warning, st.strings().macos_in_use);
+        if mac_network_in_use(transparent, &before.settings, &before.status) {
+            self.app_handle.update(move |st, _| {
+                let s = st.strings();
+                st.push_toast(
+                    ToastTone::Warning,
+                    if transparent {
+                        s.macos_in_use
+                    } else {
+                        s.macos_network_in_use
+                    },
+                );
             });
             return Ok(());
         }
@@ -73,14 +76,14 @@ impl RuntimeController {
             after.privilege.tun_ready
         };
         if install && !ready {
-            self.app_handle.update(|st, _| {
+            self.app_handle.update(move |st, _| {
                 let s = st.strings();
                 st.push_toast(
                     ToastTone::Warning,
                     if transparent {
                         s.macos_approval
                     } else {
-                        s.macos_tun_repair_hint
+                        s.macos_network_repair_hint
                     },
                 );
             });
@@ -108,14 +111,13 @@ impl RuntimeController {
                     ],
                     reload_if_running: true,
                 }
-            } else if transparent {
-                AppCommand::SetWinBridge {
-                    enabled: true,
-                    auto_connect: false,
-                    disconnect_if_last: false,
-                }
             } else {
-                AppCommand::SetTun {
+                AppCommand::SetProxyMode {
+                    mode: if transparent {
+                        ProxyMode::Transparent
+                    } else {
+                        ProxyMode::Tun
+                    },
                     enabled: true,
                     auto_connect: false,
                     disconnect_if_last: false,

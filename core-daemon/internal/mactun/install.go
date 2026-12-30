@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	// Reuse the original job for explicit upgrades from the TUN-only service.
 	label           = "com.hacrubin.hacbox.tun"
 	installedHelper = "/Library/PrivilegedHelperTools/" + label
 	installedJob    = "/Library/LaunchDaemons/" + label + ".plist"
@@ -32,7 +33,15 @@ const authorizeScript = `on run argv
     repeat with arg in argv
         set cmd to cmd & " " & quoted form of (contents of arg)
     end repeat
-    do shell script cmd with administrator privileges
+    set removing to (item 3 of argv is "remove")
+    if (user locale of (system info)) starts with "zh" then
+        set reason to "允许 HacBox 安装网络后台服务，管理 TUN 和指向本机的系统代理。"
+        if removing then set reason to "允许 HacBox 移除网络后台服务。"
+    else
+        set reason to "Allow HacBox to install its network service to manage TUN and the local system proxy."
+        if removing then set reason to "Allow HacBox to remove its network service."
+    end if
+    do shell script cmd with prompt reason with administrator privileges
 end run`
 
 func serviceArgs(install bool, exe, coreHash string, uid int) ([]string, error) {
@@ -41,13 +50,13 @@ func serviceArgs(install bool, exe, coreHash string, uid int) ([]string, error) 
 		!filepath.IsAbs(exe) || filepath.Clean(exe) != exe ||
 		filepath.Base(contents) != "Contents" || filepath.Ext(filepath.Dir(contents)) != ".app" ||
 		filepath.Join(contents, "MacOS", "hacbox-core") != exe {
-		return nil, errors.New("TUN requires the bundled, non-root HacBox core")
+		return nil, errors.New("the network service requires the bundled, non-root HacBox core")
 	}
 	hash, err := hex.DecodeString(coreHash)
 	if err != nil || len(hash) != 20 || coreHash != strings.ToLower(coreHash) {
 		return nil, errors.New("cannot identify the running HacBox core")
 	}
-	args := []string{"-e", authorizeScript, serviceScript, "HacBox-TUN"}
+	args := []string{"-e", authorizeScript, serviceScript, "HacBox-Network"}
 	if !install {
 		return append(args, "remove"), nil
 	}
@@ -55,7 +64,7 @@ func serviceArgs(install bool, exe, coreHash string, uid int) ([]string, error) 
 	info, err := os.Lstat(source)
 	const limit = 64 << 20
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 || info.Size() == 0 || info.Size() > limit {
-		return nil, errors.New("missing or invalid HacBox TUN helper")
+		return nil, errors.New("missing or invalid HacBox network helper")
 	}
 	f, err := os.Open(source)
 	if err != nil {
@@ -64,12 +73,12 @@ func serviceArgs(install bool, exe, coreHash string, uid int) ([]string, error) 
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil || !os.SameFile(info, opened) {
-		return nil, errors.New("HacBox TUN helper changed before authorization")
+		return nil, errors.New("HacBox network helper changed before authorization")
 	}
 	digest := sha256.New()
 	n, err := io.Copy(digest, io.LimitReader(f, limit+1))
 	if err != nil || n != info.Size() {
-		return nil, errors.New("could not read the complete TUN helper")
+		return nil, errors.New("could not read the complete network helper")
 	}
 	return append(args, "install", source, fmt.Sprintf("%x", digest.Sum(nil)), strconv.Itoa(uid), coreHash), nil
 }

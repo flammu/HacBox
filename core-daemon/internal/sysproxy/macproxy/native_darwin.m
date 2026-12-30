@@ -4,6 +4,7 @@
 #import <Security/Authorization.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #include <string.h>
+#include <unistd.h>
 
 // Neither the on-disk journal nor the Go bridge should see credentials,
 // PAC contents, scoped configuration, or any unrelated preference keys.
@@ -111,18 +112,30 @@ static int publishChanges(SCPreferencesRef prefs, NSDictionary *changes) {
     return 0;
 }
 
-// Ask macOS to authorize only the preferences operation. No privileged
-// subprocess, setuid binary or permanent system daemon is needed.
+// Try the caller's existing authority first. Only an unprivileged caller
+// denied the initial lock can ask macOS for an interactive authorization.
+// Never repeat a write that might already have committed.
 int hacbox_set_proxies(const char *json) {
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:json length:strlen(json)];
         NSDictionary *changes = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
         if (![changes isKindOfClass:NSDictionary.class]) return kSCStatusInvalidArgument;
+        SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("HacBox"), NULL);
+        if (prefs && SCPreferencesLock(prefs, false)) {
+            int result = publishChanges(prefs, changes);
+            SCPreferencesUnlock(prefs);
+            CFRelease(prefs);
+            return result;
+        }
+        int error = SCError() ?: kSCStatusFailed;
+        if (prefs) CFRelease(prefs);
+        if (geteuid() == 0 || error != kSCStatusAccessError) return error;
+
         AuthorizationRef auth = NULL;
         OSStatus status = AuthorizationCreate(NULL, kAuthorizationEmptyEnvironment,
-                                               kAuthorizationFlagDefaults, &auth);
+                                              kAuthorizationFlagDefaults, &auth);
         if (status != errAuthorizationSuccess) return status;
-        SCPreferencesRef prefs = SCPreferencesCreateWithAuthorization(NULL, CFSTR("HacBox"), NULL, auth);
+        prefs = SCPreferencesCreateWithAuthorization(NULL, CFSTR("HacBox"), NULL, auth);
         if (prefs && SCPreferencesLock(prefs, false)) {
             status = publishChanges(prefs, changes);
             SCPreferencesUnlock(prefs);

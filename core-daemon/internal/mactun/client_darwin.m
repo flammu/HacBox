@@ -100,7 +100,7 @@ bool hb_tun_alive(void *opaque) {
 char *hb_tun_call(void *opaque, int version, int op, const void *data, size_t length, int *fd) {
     @autoreleasepool {
         HBTunClient *client = (__bridge HBTunClient *)opaque;
-        if (!client.alive) return strdup("TUN helper disconnected");
+        if (!client.alive) return strdup("network service disconnected");
         xpc_object_t request = xpc_dictionary_create_empty();
         xpc_dictionary_set_int64(request, "version", version);
         xpc_dictionary_set_int64(request, "operation", op);
@@ -113,17 +113,17 @@ char *hb_tun_call(void *opaque, int version, int op, const void *data, size_t le
         });
         if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
             client.alive = NO;
-            return strdup("TUN helper timed out");
+            return strdup("network service timed out");
         }
         if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY || xpc_connection_get_euid(client.connection) != 0) {
             client.alive = NO;
-            return strdup("TUN helper connection or signature validation failed");
+            return strdup("network service connection or signature validation failed");
         }
         const char *error = xpc_dictionary_get_string(reply, "error");
         if (error) return strdup(error);
         if (xpc_dictionary_get_int64(reply, "version") != version ||
-            xpc_dictionary_get_int64(reply, "operation") != op) return strdup("incompatible TUN helper");
-        if (length) *fd = xpc_dictionary_dup_fd(reply, "tunnel");
+            xpc_dictionary_get_int64(reply, "operation") != op) return strdup("incompatible network service");
+        if (fd) *fd = xpc_dictionary_dup_fd(reply, "tunnel");
         return NULL;
     }
 }

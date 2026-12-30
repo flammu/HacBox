@@ -43,7 +43,7 @@ func RequestUninstallService(coreExecPath string) error {
 
 func changeMacService(coreExecPath string, install bool) error {
 	if os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
-		return errors.New("TUN is unavailable in an isolated desktop session")
+		return errors.New("The network service is unavailable in an isolated desktop session")
 	}
 	// Do not hold the status lock while the administrator dialog is open.
 	err := mactun.Manage(install)
@@ -60,9 +60,9 @@ func updateMacStatus(coreExecPath string) {
 	status := model.PrivilegeStatus{Platform: "darwin", CoreExecutablePath: coreExecPath, IsElevated: IsElevated()}
 	switch {
 	case os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1":
-		status.Message = "TUN is unavailable in an isolated desktop session."
+		status.Message = "The network service is unavailable in an isolated desktop session."
 	case status.IsElevated || !mactun.Supported():
-		status.Message = "TUN requires the complete HacBox.app running as a regular user."
+		status.Message = "The network service requires the complete HacBox.app running as a regular user."
 	default:
 		applyMacStatus(&status, mactun.Installed(), mactun.Ping)
 	}
@@ -80,11 +80,11 @@ func applyMacStatus(status *model.PrivilegeStatus, installed bool, ping func() e
 	status.ServiceRunning = false
 	status.TunReady = false
 	if !installed {
-		status.Message = "Install the HacBox TUN helper with administrator approval."
+		status.Message = "Approve the HacBox network service to manage TUN and the local system proxy."
 		return
 	}
 	if err := ping(); err != nil {
-		status.Message = "Reinstall the HacBox TUN helper to authorize this version: " + err.Error()
+		status.Message = "Reauthorize the HacBox network service for TUN and the local system proxy: " + err.Error()
 		return
 	}
 	status.ServiceRunning = true

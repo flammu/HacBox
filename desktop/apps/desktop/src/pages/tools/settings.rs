@@ -331,10 +331,8 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
                     s.macos_unavailable
                 } else if state.privilege.tun_ready {
                     s.settings_privilege_ready
-                } else if state.privilege.service_installed {
-                    s.macos_tun_repair_hint
                 } else {
-                    s.macos_tun_hint
+                    s.macos_network_optional
                 })
                 .show_chevron(false),
             Some(prism_pill_button(
@@ -357,24 +355,23 @@ fn mac_network_row(
     s: &'static UiStrings,
     transparent: bool,
 ) -> El {
-    use crate::commands::MacNetworkAction;
+    use crate::commands::{MacNetworkAction, mac_network_in_use};
     let p = &state.privilege;
-    let (key, title, glyph, ready, enabled, registered) = if transparent {
+    let busy = mac_network_in_use(transparent, &state.settings, &state.status);
+    let (key, title, glyph, ready, registered) = if transparent {
         (
             "mac-extension",
             s.macos_network_extension,
             HacGlyph::Apps,
             p.win_bridge_available,
-            state.settings.win_bridge_enabled || state.status.win_bridge_active,
             p.win_bridge_installed || p.win_bridge_available,
         )
     } else {
         (
             "mac-tun",
-            s.macos_tun_service,
+            s.macos_network_service,
             HacGlyph::Bolt,
             p.tun_ready,
-            state.settings.tun_enabled || state.status.tun_active,
             p.service_installed,
         )
     };
@@ -392,7 +389,7 @@ fn mac_network_row(
             None,
             PrismButtonVariant::Primary,
             PrismButtonSize::Sm,
-            enabled || isolated,
+            busy || isolated,
             move |st: &mut HacAppState| {
                 st.dispatch(AppCommand::ManageMacNetwork {
                     transparent,
@@ -411,7 +408,7 @@ fn mac_network_row(
             None,
             PrismButtonVariant::Danger,
             PrismButtonSize::Sm,
-            enabled || isolated,
+            busy || isolated,
             move |st: &mut HacAppState| {
                 st.dispatch(AppCommand::ManageMacNetwork {
                     transparent,
@@ -422,12 +419,16 @@ fn mac_network_row(
     }
     let status = if isolated {
         s.macos_isolated
-    } else if enabled {
+    } else if busy && !transparent {
+        s.macos_network_in_use
+    } else if busy {
         s.macos_in_use
+    } else if ready && !transparent {
+        s.macos_network_ready
     } else if ready {
         s.settings_privilege_ready
-    } else if registered && !transparent {
-        s.macos_tun_repair_hint
+    } else if !transparent {
+        s.macos_network_approval(registered).0
     } else if registered {
         s.macos_approval
     } else {

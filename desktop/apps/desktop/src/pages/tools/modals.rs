@@ -389,7 +389,7 @@ fn view_onboarding_modal(
                 HacGlyph::Bolt,
                 s.tun_mode,
                 if is_mac {
-                    s.macos_tun_service
+                    s.macos_network_service
                 } else if is_en {
                     "Full-Device NIC"
                 } else {
@@ -557,7 +557,7 @@ fn view_onboarding_modal(
             presets.push((
                 OnboardingPreset::TunOnly,
                 s.macos_tun_preset,
-                s.macos_tun_service,
+                s.macos_network_service,
                 s.macos_tun_scope,
                 true,
             ));
@@ -660,7 +660,7 @@ fn view_onboarding_modal(
                 AlertTone::Warning,
                 None,
                 if is_mac {
-                    if bridge_auth { s.macos_extension_hint } else { s.macos_tun_hint }
+                    if bridge_auth { s.macos_extension_hint } else { s.macos_network_approval(state.privilege.service_installed).0 }
                 } else if bridge_auth && state.privilege.service_installed {
                     s.bridge_update_linux
                 } else if is_en {
@@ -1033,10 +1033,10 @@ fn view_mode_guide_modal(
                     modes.push(GuideModeItem {
                         glyph: HacGlyph::Bolt,
                         title: s.tun_mode,
-                        badge: s.macos_tun_service,
+                        badge: s.macos_network_service,
                         badge_accent: Some(t.primary),
                         summary: s.macos_tun_scope,
-                        detail: s.macos_tun_hint,
+                        detail: s.macos_network_hint,
                     });
                 }
                 modes
@@ -1336,14 +1336,21 @@ fn view_privilege_prompt_modal(
 ) {
     let is_linux = state.platform == PlatformKind::Linux;
     let retry = matches!(state.modal, ActiveModal::ServiceRecovery);
+    let service_busy = state.platform == PlatformKind::MacOS
+        && !retry
+        && !for_winbridge
+        && crate::commands::mac_network_in_use(false, &state.settings, &state.status);
+    let (mac_desc, mac_cta) = if for_winbridge {
+        (s.macos_extension_hint, s.macos_install)
+    } else {
+        s.macos_network_approval(state.privilege.service_installed)
+    };
     let desc = if retry {
         s.service_retry_body
+    } else if service_busy {
+        s.macos_network_in_use
     } else if state.platform == PlatformKind::MacOS {
-        if for_winbridge {
-            s.macos_extension_hint
-        } else {
-            s.macos_tun_hint
-        }
+        mac_desc
     } else if is_linux {
         if for_winbridge {
             if state.privilege.service_installed {
@@ -1365,7 +1372,7 @@ fn view_privilege_prompt_modal(
     let cta_label = if retry {
         s.service_retry_button
     } else if state.platform == PlatformKind::MacOS {
-        s.macos_install
+        mac_cta
     } else if is_linux {
         if for_winbridge && state.privilege.service_installed {
             s.bridge_reinstall_linux
@@ -1403,7 +1410,7 @@ fn view_privilege_prompt_modal(
             Some(HacGlyph::Key),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            false,
+            service_busy,
             move |st: &mut HacAppState| {
                 if retry {
                     st.clear_service_retry();
@@ -1433,7 +1440,7 @@ fn view_privilege_prompt_modal(
             if for_winbridge {
                 s.macos_network_extension
             } else {
-                s.macos_tun_service
+                s.macos_network_service
             }
         } else {
             s.priv_prompt_title

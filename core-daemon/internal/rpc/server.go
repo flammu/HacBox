@@ -84,7 +84,7 @@ type sysProxyDriver struct {
 
 var defaultSysProxyDriver = sysProxyDriver{
 	isActive: sysproxy.IsActive,
-	enable:   sysproxy.Enable,
+	enable:   sysproxy.EnableForCore,
 	disable:  sysproxy.Disable,
 	syncUser: sysproxy.SyncUserProxy,
 }
@@ -5654,26 +5654,19 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		return desktopPrivileges(s.execPath), nil
 
-	case "privilege/install":
+	case "privilege/install", "privilege/uninstall":
 		if runtime.GOOS == "darwin" {
 			s.opMu.Lock()
 			defer s.opMu.Unlock()
-			if s.tunActive || s.store.Settings().TunEnabled {
-				return nil, errors.New("turn off TUN before updating its service")
+			if s.tunActive || s.sysProxyOps().isActive() {
+				return nil, errors.New("disconnect TUN and the system proxy before changing the network service")
 			}
 		}
-		if err := elevate.RequestInstallService(s.execPath, s.dataDir, s.rulesetDir); err != nil {
-			return nil, err
-		}
-		return desktopPrivileges(s.execPath), nil
-
-	case "privilege/uninstall":
-		if runtime.GOOS == "darwin" {
-			s.opMu.Lock()
-			defer s.opMu.Unlock()
-			if s.tunActive || s.store.Settings().TunEnabled {
-				return nil, errors.New("turn off TUN before removing its service")
+		if method == "privilege/install" {
+			if err := elevate.RequestInstallService(s.execPath, s.dataDir, s.rulesetDir); err != nil {
+				return nil, err
 			}
+			return desktopPrivileges(s.execPath), nil
 		}
 		// Migrate existing root-owned state before relaunching without setuid.
 		if os.Getuid() != os.Geteuid() {

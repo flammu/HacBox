@@ -14,12 +14,15 @@ import (
 )
 
 const (
-	Version       = 1
+	// v1 authorized TUN only. A proxy-capable service requires a new approval.
+	Version       = 2
 	Ping          = 1
 	Prepare       = 2
 	Activate      = 3
 	Release       = 4
 	Check         = 5
+	EnableProxy   = 6
+	RefreshProxy  = 7
 	MaxPayload    = 32 * 1024
 	MaxExclusions = 512
 	MaxRoutes     = 4096
@@ -34,18 +37,25 @@ type Config struct {
 	Exclude []netip.Prefix
 }
 
-func Decode(raw []byte) (Config, error) {
+func decodeRequest(raw []byte, dest any) error {
 	if len(raw) == 0 || len(raw) > MaxPayload {
-		return Config{}, errors.New("invalid tunnel request size")
+		return errors.New("invalid network request size")
 	}
-	var c Config
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	if err := d.Decode(&c); err != nil {
-		return Config{}, err
+	if err := d.Decode(dest); err != nil {
+		return errors.New("invalid network request")
 	}
 	if d.Decode(new(any)) != io.EOF {
-		return Config{}, errors.New("trailing tunnel request data")
+		return errors.New("trailing network request data")
+	}
+	return nil
+}
+
+func Decode(raw []byte) (Config, error) {
+	var c Config
+	if err := decodeRequest(raw, &c); err != nil {
+		return Config{}, err
 	}
 	return c, c.Validate()
 }

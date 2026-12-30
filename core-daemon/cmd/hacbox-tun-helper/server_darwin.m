@@ -3,10 +3,42 @@
 #import "../../internal/mactun/signing_darwin.h"
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <xpc/xpc.h>
+#include <arpa/inet.h>
+#include <libproc.h>
 #include <unistd.h>
 #include "_cgo_export.h"
 
 static xpc_connection_t listener;
+
+// Only inspect the authenticated requester's own TCP listeners. Both the
+// normal loopback bind and the optional "allow LAN" wildcard serve 127.0.0.1.
+bool hb_network_owns_listener(int pid, uint16_t port) {
+    if (pid <= 0 || port < 1024) return false;
+    int size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (size <= 0 || size > 8 * 1024 * 1024) return false;
+    size += 32 * sizeof(struct proc_fdinfo);
+    struct proc_fdinfo *fds = malloc(size);
+    if (!fds) return false;
+    int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, size);
+    bool found = false;
+    for (int i = 0; i < bytes / (int)sizeof(*fds); i++) {
+        if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+        struct socket_fdinfo fd;
+        if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &fd, sizeof(fd)) != sizeof(fd) ||
+            fd.psi.soi_kind != SOCKINFO_TCP || fd.psi.soi_protocol != IPPROTO_TCP) continue;
+        const struct tcp_sockinfo *tcp = &fd.psi.soi_proto.pri_tcp;
+        const struct in_sockinfo *in = &tcp->tcpsi_ini;
+        if (tcp->tcpsi_state != TSI_S_LISTEN || !(in->insi_vflag & INI_IPV4) ||
+            ntohs(in->insi_lport) != port) continue;
+        uint32_t addr = ntohl(in->insi_laddr.ina_46.i46a_addr4.s_addr);
+        if (addr == INADDR_LOOPBACK || addr == INADDR_ANY) {
+            found = true;
+            break;
+        }
+    }
+    free(fds);
+    return found;
+}
 
 // launchd supplies a local identity approved by an administrator. Never look
 // up a replacement core in a user-writable .app from this privileged process.
@@ -39,7 +71,7 @@ bool hb_tun_listen(int version, int release, int maxPayload, uid_t approvedUID, 
                 @autoreleasepool {
                     int fd = -1;
                     if (xpc_get_type(msg) == XPC_TYPE_ERROR) {
-                        free(hbTunRequest(session, release, NULL, 0, &fd));
+                        free(hbTunRequest(session, 0, release, NULL, 0, &fd));
                         return;
                     }
                     if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
@@ -50,13 +82,13 @@ bool hb_tun_listen(int version, int release, int maxPayload, uid_t approvedUID, 
                     size_t length = 0;
                     const void *data = xpc_dictionary_get_data(msg, "config", &length);
                     if (!activeConsoleUser(sender, approvedUID)) {
-                        free(hbTunRequest(session, release, NULL, 0, &fd));
-                        xpc_dictionary_set_string(reply, "error", "HacBox TUN requires the active console user");
+                        free(hbTunRequest(session, 0, release, NULL, 0, &fd));
+                        xpc_dictionary_set_string(reply, "error", "HacBox network service requires the active console user");
                     } else if (op <= 0 || op > INT_MAX || length > (size_t)maxPayload ||
                                xpc_dictionary_get_int64(msg, "version") != version) {
-                        xpc_dictionary_set_string(reply, "error", "incompatible TUN request");
+                        xpc_dictionary_set_string(reply, "error", "incompatible network service request");
                     } else {
-                        char *error = hbTunRequest(session, (int)op, (void *)data, (int)length, &fd);
+                        char *error = hbTunRequest(session, xpc_connection_get_pid(sender), (int)op, (void *)data, (int)length, &fd);
                         if (error) {
                             xpc_dictionary_set_string(reply, "error", error);
                             free(error);

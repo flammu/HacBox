@@ -38,7 +38,7 @@ func TestAuthorizationUsesFixedScriptAndExactBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(args, []string{"-e", authorizeScript, serviceScript, "HacBox-TUN", "install", source, fmt.Sprintf("%x", sha256.Sum256([]byte("test build"))), "501", testHash}) {
+	if !slices.Equal(args, []string{"-e", authorizeScript, serviceScript, "HacBox-Network", "install", source, fmt.Sprintf("%x", sha256.Sum256([]byte("test build"))), "501", testHash}) {
 		t.Fatal("unexpected arguments for administrator approval")
 	}
 	for _, bad := range []struct {
@@ -82,6 +82,7 @@ func TestServiceLifecycleInTemporaryDirectory(t *testing.T) {
 	// exercise AppleScript's exact argument quoting and native plist parser.
 	script := strings.NewReplacer(
 		"/Library/", "\"${FIXTURE}\"/",
+		"/private/var/db/", "\"${FIXTURE}\"/",
 		"/usr/bin/id -u", "echo 0",
 		"/usr/bin/stat -f '%u'", "echo_uid",
 		"/usr/bin/stat -f '%Lp'", "echo_mode",
@@ -90,11 +91,11 @@ func TestServiceLifecycleInTemporaryDirectory(t *testing.T) {
 		"/usr/bin/plutil", "check_plist",
 		"/bin/launchctl", "mock_launchctl",
 	).Replace(serviceScript)
-	if strings.Contains(script, "/Library/") || strings.Contains(script, "/bin/launchctl") || strings.Contains(script, "-o root") {
+	if strings.Contains(script, "/Library/") || strings.Contains(script, "/private/var/db/") || strings.Contains(script, "/bin/launchctl") || strings.Contains(script, "-o root") {
 		t.Fatal("unsubstituted system operation")
 	}
 	script = `echo_uid() { echo 0; }
-echo_mode() { echo 755; }
+echo_mode() { case "$1" in *.network) echo 700 ;; *) echo 755 ;; esac; }
 check_plist() {
     if [ "$(uname)" = Darwin ]; then /usr/bin/plutil "$@"; else test -s "$2"; fi
 }
@@ -114,7 +115,7 @@ mock_launchctl() {
 		params := append([]string{"-c", script}, args[3:]...)
 		cmd := exec.Command("/bin/sh", params...)
 		if runtime.GOOS == "darwin" {
-			promptFree := strings.Replace(authorizeScript, "do shell script cmd with administrator privileges", "return cmd", 1)
+			promptFree := strings.Replace(authorizeScript, "do shell script cmd with prompt reason with administrator privileges", "return cmd", 1)
 			if strings.Contains(promptFree, "do shell script") || strings.Contains(promptFree, "administrator privileges") {
 				t.Fatal("test must never request authorization")
 			}
@@ -147,6 +148,7 @@ mock_launchctl() {
 	run(args, true)
 	manifest := read(job)
 	if !strings.Contains(manifest, helper) || strings.Contains(manifest, source) ||
+		!strings.Contains(manifest, "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>") ||
 		!strings.Contains(manifest, "<string>501</string>") || !strings.Contains(manifest, testHash) || read(helper) != "test build" {
 		t.Fatal("launchd does not pin the approved installation")
 	}
@@ -179,9 +181,30 @@ mock_launchctl() {
 	if err != nil {
 		t.Fatal(err)
 	}
+	state := filepath.Join(root, "com.hacrubin.hacbox.network")
+	journal := filepath.Join(state, "macos-proxy.json")
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{journal, journal + ".lock"} {
+		if err := os.WriteFile(path, []byte("pending"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(remove, false)
+	run(next, false)
+	if read(journal) != "pending" || read(helper) != "new build" {
+		t.Fatal("service or recovery state changed while the proxy was active")
+	}
+	if _, err := os.Stat(filepath.Join(root, "loaded")); err != nil {
+		t.Fatal("stopped the recovery owner")
+	}
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
 	run(remove, true)
 	run(remove, true)
-	for _, path := range []string{job, helper, filepath.Join(root, "loaded")} {
+	for _, path := range []string{job, helper, filepath.Join(root, "loaded"), state} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("service remains at %s", path)
 		}

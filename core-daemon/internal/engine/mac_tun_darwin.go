@@ -28,7 +28,7 @@ import (
 // Only the TUN inbound receives a platform implementation for opening its FD.
 func newMacTunInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TunInboundOptions) (adapter.Inbound, error) {
 	if len(options.RouteAddressSet)+len(options.RouteExcludeAddressSet) != 0 {
-		return nil, errors.New("dynamic route sets are unsupported by the macOS TUN helper")
+		return nil, errors.New("dynamic route sets are unsupported by the macOS network helper")
 	}
 	platform := macTunPlatform{onLost: func(err error) {
 		logger.Error("macOS TUN session ended, waiting for network recovery: ", err)

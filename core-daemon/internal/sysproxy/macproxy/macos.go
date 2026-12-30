@@ -1,4 +1,6 @@
-package sysproxy
+// Package macproxy implements macOS proxy ownership and recovery for both
+// the ordinary user process and the privileged network service.
+package macproxy
 
 import (
 	"context"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"syscall"
 
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy/proxyerr"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
 
@@ -39,8 +42,23 @@ type macProxyRecord struct {
 	Before         map[string]macProxyConfig `json:"before"`
 }
 
-type macProxyManager struct {
-	dir        string // user-wide, independent of the selected profile
+// Session keeps a single system proxy lease alive on its authenticated peer.
+// The helper takes its own snapshot. No recovery data crosses the connection.
+type Session interface {
+	Refresh(port int, bypass []string) error
+	Alive() bool
+	Close() error
+}
+
+// Acquire returns (nil, nil) only if no compatible service is available
+// before any change was requested. An ambiguous write must never be replayed.
+type Acquire func(port int, bypass []string) (Session, error)
+
+// Manager is serialized by its caller. A one-shot tool and the network
+// service both write locally. Only a long-lived core can hold a session.
+type Manager struct {
+	session    Session
+	dir        string // user-wide, or a private system directory in the helper
 	legacyPath string
 	owner      *os.File
 	active     int
@@ -50,9 +68,8 @@ type macProxyManager struct {
 }
 
 var macProtocols = []string{"HTTP", "HTTPS", "SOCKS"}
-var ErrMacProxyIsolated = errors.New("system proxy changes are disabled in an isolated desktop. Reopen HacBox without --data-dir to use the system proxy")
 
-func macTargetPort(target string) (int, error) {
+func TargetPort(target string) (int, error) {
 	host, raw, err := net.SplitHostPort(target)
 	port, e := strconv.Atoi(raw)
 	if err != nil || e != nil || host != "127.0.0.1" || port < 1 || port > 65535 {
@@ -136,14 +153,14 @@ func (cfg macProxyConfig) targets(proto string, port int) bool {
 
 func (cfg macProxyConfig) check(port int) error {
 	if cfg.enabled("ProxyAutoConfigEnable") || cfg.enabled("ProxyAutoDiscoveryEnable") {
-		return ErrProxyChanged
+		return proxyerr.Changed
 	}
 	var err error
 	for _, p := range macProtocols {
 		if !cfg.enabled(p + "Enable") {
-			err = errProxyNotApplied
+			err = proxyerr.NotApplied
 		} else if !cfg.targets(p, port) {
-			return ErrProxyChanged
+			return proxyerr.Changed
 		}
 	}
 	return err
@@ -190,7 +207,7 @@ func (r *macProxyRecord) restore(before, live macProxyConfig) macProxyConfig {
 
 // Every core of the same user controls the same network preferences. Older
 // builds stored the journal in the selected profile. Recover it in place.
-func (m *macProxyManager) setDataDir(configDir, profile string) {
+func (m *Manager) SetDataDir(configDir, profile string) {
 	if m.owner != nil {
 		return // Never move a live session away from its locked journal.
 	}
@@ -203,11 +220,11 @@ func (m *macProxyManager) setDataDir(configDir, profile string) {
 	}
 }
 
-func (m *macProxyManager) recordPath() string {
+func (m *Manager) recordPath() string {
 	return filepath.Join(m.dir, "macos-proxy.json")
 }
 
-func (m *macProxyManager) recoveryPath() string {
+func (m *Manager) recoveryPath() string {
 	path := m.recordPath()
 	if m.active == 0 && m.legacyPath != "" {
 		if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -237,17 +254,27 @@ func (r *macProxyRecord) save(path string) error {
 	return userfile.Replace(path, raw)
 }
 
-func (m *macProxyManager) releaseOwner() {
+func (m *Manager) releaseOwner() {
 	if m.owner != nil {
 		_ = m.owner.Close()
 		m.owner = nil
 	}
 }
 
+func (m *Manager) ActivePort() int {
+	if m.session != nil && !m.session.Alive() {
+		// A terminated service recovers from its own private journal.
+		_ = m.session.Close()
+		m.session, m.active = nil, 0
+		m.releaseOwner()
+	}
+	return m.active
+}
+
 // macMu serializes calls in this process. Hold the cross-process lock for
 // the whole session, including any gap while a listener is being restarted.
 // On a crash the OS releases it and the next core can recover the journal.
-func (m *macProxyManager) locked(fn func() error) error {
+func (m *Manager) locked(fn func() error) error {
 	if m.owner == nil {
 		if m.dir == "" {
 			return errors.New("missing macOS proxy configuration directory")
@@ -257,7 +284,7 @@ func (m *macProxyManager) locked(fn func() error) error {
 		}
 		lock, err := userfile.Lock(m.recordPath()+".lock", true)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return fmt.Errorf("another HacBox core owns the macOS system proxy: %w", ErrProxyRecoveryDeferred)
+			return fmt.Errorf("another HacBox core owns the macOS system proxy: %w", proxyerr.Deferred)
 		}
 		if err != nil {
 			return err
@@ -272,15 +299,29 @@ func (m *macProxyManager) locked(fn func() error) error {
 	return fn()
 }
 
-func (m *macProxyManager) enable(ctx context.Context, port int, bypass []string) error {
+func (m *Manager) Enable(ctx context.Context, port int, bypass []string) error {
+	return m.EnableWithService(ctx, port, bypass, nil)
+}
+
+func (m *Manager) EnableWithService(ctx context.Context, port int, bypass []string, acquire Acquire) error {
 	if os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
-		return ErrMacProxyIsolated
+		return proxyerr.Isolated
 	}
 	return m.locked(func() error {
 		// Finish interrupted operations before taking another snapshot. Never
 		// replace the original settings with a second copy of our own proxy.
 		if err := m.restoreLocked(ctx, m.active == 0, m.active); err != nil {
 			return err
+		}
+		if acquire != nil {
+			session, err := acquire(port, bypass)
+			if err != nil {
+				return err
+			}
+			if session != nil {
+				m.session, m.active = session, port
+				return nil
+			}
 		}
 		services, err := m.services()
 		if err != nil {
@@ -306,7 +347,7 @@ func (m *macProxyManager) enable(ctx context.Context, port int, bypass []string)
 			return fmt.Errorf("save original macOS proxies: %w", err)
 		}
 		if err := m.apply(changes); err != nil {
-			if errors.Is(err, ErrProxyChanged) {
+			if errors.Is(err, proxyerr.Changed) {
 				// The locked comparison in stageChanges failed before commit.
 				// A coincidentally matching endpoint belongs to the other writer.
 				return errors.Join(err, os.Remove(m.recordPath()))
@@ -323,20 +364,29 @@ func (m *macProxyManager) enable(ctx context.Context, port int, bypass []string)
 // preferences are intact. Republish only those preferences we still own.
 // A user edit, location change or delayed request for an old port requires
 // an explicit enable before HacBox may take control again.
-func (m *macProxyManager) refresh(ctx context.Context, port int, bypass []string) error {
+func (m *Manager) Refresh(ctx context.Context, port int, bypass []string) error {
 	if os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
-		return ErrMacProxyIsolated
+		return proxyerr.Isolated
 	}
 	return m.locked(func() error {
+		if m.session != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if port != m.active {
+				return proxyerr.Changed
+			}
+			return m.session.Refresh(port, bypass)
+		}
 		record, err := readMacProxyRecord(m.recordPath())
 		if os.IsNotExist(err) {
-			return ErrProxyChanged
+			return proxyerr.Changed
 		}
 		if err != nil {
 			return err
 		}
 		if record.RestorePending || record.Port != port || (len(bypass) != 0 && !slices.Equal(bypass, record.Bypass)) {
-			return ErrProxyChanged
+			return proxyerr.Changed
 		}
 		services, err := m.services()
 		if err != nil {
@@ -352,12 +402,12 @@ func (m *macProxyManager) refresh(ctx context.Context, port int, bypass []string
 			if _, owned := record.Before[id]; !owned || live.check(port) != nil ||
 				live.enabled("ExcludeSimpleHostnames") != desired.enabled("ExcludeSimpleHostnames") ||
 				!reflect.DeepEqual(live["ExceptionsList"], desired["ExceptionsList"]) {
-				return ErrProxyChanged
+				return proxyerr.Changed
 			}
 			changes[id] = macProxyChange{From: live, To: live}
 		}
 		if len(changes) == 0 {
-			return errProxyNotApplied
+			return proxyerr.NotApplied
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -366,7 +416,7 @@ func (m *macProxyManager) refresh(ctx context.Context, port int, bypass []string
 	})
 }
 
-func (m *macProxyManager) clear(ctx context.Context, staleOnly bool, targetPort int) error {
+func (m *Manager) Clear(ctx context.Context, staleOnly bool, targetPort int) error {
 	// An isolated profile may contain a copied journal. Leave both it and
 	// the host's network preferences untouched, including during startup.
 	if os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
@@ -380,7 +430,18 @@ func (m *macProxyManager) clear(ctx context.Context, staleOnly bool, targetPort 
 	return m.locked(func() error { return m.restoreLocked(ctx, staleOnly, targetPort) })
 }
 
-func (m *macProxyManager) restoreLocked(ctx context.Context, staleOnly bool, targetPort int) error {
+func (m *Manager) restoreLocked(ctx context.Context, staleOnly bool, targetPort int) error {
+	if m.session != nil {
+		if targetPort != 0 && targetPort != m.active {
+			return proxyerr.Changed
+		}
+		if staleOnly {
+			return proxyerr.Deferred
+		}
+		err := m.session.Close()
+		m.session, m.active = nil, 0
+		return err
+	}
 	path := m.recoveryPath()
 	record, err := readMacProxyRecord(path)
 	if os.IsNotExist(err) {
@@ -391,10 +452,10 @@ func (m *macProxyManager) restoreLocked(ctx context.Context, staleOnly bool, tar
 		return err
 	}
 	if targetPort != 0 && targetPort != record.Port {
-		return ErrProxyChanged
+		return proxyerr.Changed
 	}
 	if staleOnly && m.reachable(ctx, record.Port) {
-		return ErrProxyRecoveryDeferred
+		return proxyerr.Deferred
 	}
 	if err := ctx.Err(); err != nil {
 		return err

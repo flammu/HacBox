@@ -11,7 +11,7 @@ import (
 )
 
 // Report packaging separately from approval. The Mac core runs as a normal
-// user and authenticates the installed TUN service over XPC.
+// user and authenticates the installed network service over XPC.
 func desktopPrivileges(exe string) model.PrivilegeStatus {
 	p := elevate.Status(exe)
 	if runtime.GOOS == "darwin" {
@@ -28,9 +28,9 @@ func macOSNetworkModeError(st model.AppSettings, p model.PrivilegeStatus) error 
 	case st.TunEnabled && st.WinBridgeEnabled:
 		return errors.New("TUN and transparent proxy are mutually exclusive")
 	case st.TunEnabled && !p.TunSupported:
-		return errors.New("TUN is unavailable on macOS in this build. Use the complete HacBox app with its TUN helper")
+		return errors.New("TUN is unavailable on macOS in this build. Use the complete HacBox app with its network helper")
 	case st.TunEnabled && !p.TunReady:
-		return errors.New("install or reapprove the HacBox TUN service with administrator permission before enabling TUN")
+		return errors.New("install or reapprove the HacBox network service with administrator permission before enabling TUN")
 	case st.WinBridgeEnabled && (p.WinBridgeSupported == nil || !*p.WinBridgeSupported):
 		return errors.New("transparent proxy is unavailable on macOS without a provisioned network extension")
 	case st.WinBridgeEnabled && !p.WinBridgeAvailable:

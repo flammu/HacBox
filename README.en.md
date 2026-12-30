@@ -52,7 +52,7 @@
 - **Multi-Platform Traffic Intake**:
   - **Windows**: System Proxy, **Transparent Per-App Proxy (WinDivert)** without a virtual network adapter (with curated app bundles, flexible process/path matching, 1-click proxy sync for dev CLI tools, and automatic sleep/network recovery), plus **TUN Mode** with per-app filtering.
   - **Linux**: System Proxy, **Transparent Per-App Proxy**, and **TUN Mode**.
-  - **macOS** supports system and local HTTP / SOCKS proxies, process rules and developer tool settings. **TUN Mode** requires administrator approval to install the [TUN helper](desktop/README.md#macos).
+  - **macOS** supports system and local HTTP / SOCKS proxies, process rules and developer tool settings. The [network service](desktop/README.md#macos) enables **TUN Mode** and reduces permission prompts for system proxy changes.
   - **Android**: **VPN (TUN)** with seamless Wi-Fi / cellular switching and adaptive IPv6, **Per-App Proxy** (Bypass / Allowlist lists persisted independently), Local Mixed Proxy, Home Screen Shortcut toggle, and a Quick Settings Tile.
 
 ### Embedded Tailscale, AI Agent Integration (CLI / MCP) & Modular Cloud Sync
@@ -89,7 +89,7 @@ Enable **Policy Group Mode** and bind per-app routing rules to dedicated policy 
 4. **Ensure Traffic Intake Captures the App**
    - **Android**: Use **VPN (TUN)** mode and make sure the app is not bypassed under **Per-App Proxy**.
    - **Windows / Linux**: Enable **Transparent Proxy** (with the app/process selected) or **TUN Mode**.
-   - On **macOS**, enable the system proxy or configure your app to use `127.0.0.1` and the mixed port shown in HacBox. To use TUN, install the TUN helper in Settings and approve the macOS administrator prompt.
+   - On **macOS**, enable the system proxy or configure your app to use `127.0.0.1` and the mixed port shown in HacBox. To use TUN or avoid repeated permission prompts, disconnect and approve the network service in Settings. Reauthorize it after upgrading from the TUN-only service.
 
 > **Tip**: Back on the Dashboard, tap the policy group title at the top to switch between groups and inspect each exit's live IP and city landmark. You can also bind separate **Routing Profiles** to individual subscriptions when editing a subscription. See the full [HacBox User Guide](https://hacrubin.github.io/HacBox/docs/) for detailed walkthroughs.
 

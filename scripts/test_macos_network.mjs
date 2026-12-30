@@ -166,18 +166,34 @@ async function check() {
     // isolated smoke test. No registration or network mutations are needed.
     const privilege = await call('privilege/status', {refresh: true})
     assert.equal(privilege.platform, 'darwin')
-    const bundled = basename(dirname(binary)) === 'MacOS'
-    const signature = bundled ? (await promisify(execFile)('/usr/bin/codesign', ['-dvv', binary])).stderr : ''
-    const signed = /^TeamIdentifier=[A-Z0-9]{10}$/m.test(signature)
-    const extension = resolve(dirname(binary), '../Library/SystemExtensions/com.hacrubin.hacbox.transparent.systemextension')
-    assert.equal(!!privilege.tunSupported, signed && bundled, 'TUN package detection')
-    assert.equal(!!privilege.winBridgeSupported, signed && bundled && existsSync(extension), 'Network Extension package detection')
-    if (!signed || !bundled) {
-      assert.equal(privilege.tunReady, false)
-      assert.equal(privilege.winBridgeAvailable, false)
-      for (const field of ['tunEnabled', 'winBridgeEnabled']) {
-        await assert.rejects(update({[field]: true}), /unavailable on macOS/)
+    const bundleRoot = resolve(dirname(binary), '../..')
+    const bundled = bundleRoot.endsWith('.app') && binary === join(bundleRoot, 'Contents/MacOS/hacbox-core')
+    const helper = join(bundleRoot, 'Contents/Library/LaunchServices/hacbox-tun-helper')
+    const extension = join(bundleRoot, 'Contents/Library/SystemExtensions/com.hacrubin.hacbox.transparent.systemextension')
+    // The network service verifies local code identities. A provisioned
+    // Network Extension has the additional Apple team requirement.
+    const packaged = bundled && existsSync(helper)
+    const codesign = promisify(execFile).bind(null, '/usr/bin/codesign')
+    if (packaged) {
+      for (const [path, id] of [
+        [bundleRoot, 'com.hacrubin.hacbox'],
+        [binary, 'com.hacrubin.hacbox.core'],
+        [helper, 'com.hacrubin.hacbox.tun']
+      ]) {
+        await codesign(['--verify', '--strict', '--deep', '-R=identifier "' + id + '"', path])
       }
+    }
+    const signature = bundled ? (await codesign(['-dvv', binary])).stderr : ''
+    const hasExtension = bundled && /^TeamIdentifier=[A-Z0-9]{10}$/m.test(signature) && existsSync(extension)
+    assert.equal(!!privilege.tunSupported, packaged, 'Network service package detection')
+    assert.equal(!!privilege.winBridgeSupported, hasExtension, 'Network Extension package detection')
+    if (!packaged) assert.equal(privilege.tunReady, false)
+    if (!privilege.tunReady) {
+      await assert.rejects(update({tunEnabled: true}), packaged ? /approve/ : /unavailable on macOS/)
+    }
+    if (!hasExtension) {
+      assert.equal(privilege.winBridgeAvailable, false)
+      await assert.rejects(update({winBridgeEnabled: true}), /unavailable on macOS/)
     }
     console.log('macOS component discovery passed')
     await update({

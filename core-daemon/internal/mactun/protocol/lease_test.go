@@ -97,20 +97,20 @@ func (d *fakeDevice) Check() error {
 func TestLeaseHealthLossKeepsForeignResolvers(t *testing.T) {
 	s, d := fakeServer("")
 	raw, _ := json.Marshal(Config{MTU: 1500})
-	if _, err := s.Handle(1, Prepare, raw); err != nil {
+	if _, err := s.Handle(1, 101, Prepare, raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Handle(1, Activate, nil); err != nil {
+	if _, err := s.Handle(1, 101, Activate, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Handle(2, Check, nil); err == nil {
+	if _, err := s.Handle(2, 101, Check, nil); err == nil {
 		t.Fatal("foreign lease health check accepted")
 	}
-	if _, err := s.Handle(1, Check, nil); err != nil {
+	if _, err := s.Handle(1, 101, Check, nil); err != nil {
 		t.Fatal(err)
 	}
 	d.dns["helper"] = "other VPN"
-	if _, err := s.Handle(1, Check, nil); err == nil {
+	if _, err := s.Handle(1, 101, Check, nil); err == nil {
 		t.Fatal("missed DNS ownership loss")
 	}
 	if s.active || d.dns["helper"] != "other VPN" || d.dns["system"] != "user" || d.dns["corporate"] != "vpn" {
@@ -141,18 +141,18 @@ func TestRollbackOnPartialFailure(t *testing.T) {
 		{"", []string{"open", "route", "dns", "close"}},
 	} {
 		s, d := fakeServer(tc.failed)
-		fd, err := s.Handle(1, Prepare, request)
+		fd, err := s.Handle(1, 101, Prepare, request)
 		if err == nil {
 			if fd != 42 || !slices.Equal(d.log, []string{"open"}) {
 				t.Fatalf("early interception: %v", d.log)
 			}
-			_, err = s.Handle(1, Activate, nil)
+			_, err = s.Handle(1, 101, Activate, nil)
 		}
 		if (err != nil) != (tc.failed != "") {
 			t.Fatalf("%s: %v", tc.failed, err)
 		}
-		_, _ = s.Handle(1, Release, nil)
-		_, _ = s.Handle(1, Release, nil)
+		_, _ = s.Handle(1, 101, Release, nil)
+		_, _ = s.Handle(1, 101, Release, nil)
 		if !slices.Equal(d.log, tc.want) || len(d.dns) != 2 || d.dns["system"] != "user" || d.dns["corporate"] != "vpn" {
 			t.Fatalf("unexpected rollback after %s: %v, %v", tc.failed, d.log, d.dns)
 		}
@@ -162,45 +162,45 @@ func TestRollbackOnPartialFailure(t *testing.T) {
 func TestConnectionOwnsLease(t *testing.T) {
 	s, d := fakeServer("")
 	raw, _ := json.Marshal(Config{MTU: 9000})
-	if _, err := s.Handle(1, Activate, nil); err == nil {
+	if _, err := s.Handle(1, 101, Activate, nil); err == nil {
 		t.Fatal("activate without a lease")
 	}
-	if _, err := s.Handle(1, Prepare, raw); err != nil {
+	if _, err := s.Handle(1, 101, Prepare, raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Handle(2, Prepare, raw); err == nil {
+	if _, err := s.Handle(2, 101, Prepare, raw); err == nil {
 		t.Fatal("concurrent lease")
 	}
-	if _, err := s.Handle(2, Activate, nil); err == nil {
+	if _, err := s.Handle(2, 101, Activate, nil); err == nil {
 		t.Fatal("foreign activation")
 	}
-	if _, err := s.Handle(1, Release, nil); err != nil {
+	if _, err := s.Handle(1, 101, Release, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Handle(2, Prepare, raw); err != nil {
+	if _, err := s.Handle(2, 101, Prepare, raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Handle(2, Activate, nil); err != nil {
+	if _, err := s.Handle(2, 101, Activate, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Handle(2, Activate, nil); err == nil {
+	if _, err := s.Handle(2, 101, Activate, nil); err == nil {
 		t.Fatal("duplicate activation")
 	}
-	_, _ = s.Handle(1, Release, nil)
+	_, _ = s.Handle(1, 101, Release, nil)
 	if !s.active || s.owner != 2 {
 		t.Fatal("a stale disconnect released the new owner")
 	}
 	d.dns["helper"] = "replacement"
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
-		wg.Go(func() { _, _ = s.Handle(2, Release, nil) })
+		wg.Go(func() { _, _ = s.Handle(2, 101, Release, nil) })
 		wg.Go(func() { _ = s.Shutdown() })
 	}
 	wg.Wait()
 	if !slices.Equal(d.log, []string{"open", "close", "open", "route", "dns", "close"}) || d.dns["helper"] != "replacement" {
 		t.Fatalf("double release or overwritten replacement: %+v", d)
 	}
-	if _, err := s.Handle(3, Prepare, raw); err == nil {
+	if _, err := s.Handle(3, 101, Prepare, raw); err == nil {
 		t.Fatal("accepted lease after shutdown")
 	}
 }
@@ -208,10 +208,10 @@ func TestConnectionOwnsLease(t *testing.T) {
 func TestInvalidPeerAndCommandsNeverOpenDevice(t *testing.T) {
 	s, d := fakeServer("")
 	for _, op := range []int{Ping, Prepare, Release, Activate, 0, 5} {
-		if _, err := s.Handle(0, op, nil); err == nil {
+		if _, err := s.Handle(0, 101, op, nil); err == nil {
 			t.Fatalf("accepted unauthenticated op %d", op)
 		}
-		if _, err := s.Handle(1, op, []byte("invalid")); err == nil {
+		if _, err := s.Handle(1, 101, op, []byte("invalid")); err == nil {
 			t.Fatalf("accepted bad payload for op %d", op)
 		}
 	}
@@ -223,19 +223,19 @@ func TestInvalidPeerAndCommandsNeverOpenDevice(t *testing.T) {
 func TestLaunchDaemonIdleExitRespectsPreparedLease(t *testing.T) {
 	s, _ := fakeServer("")
 	raw, _ := json.Marshal(Config{MTU: 1500})
-	if _, err := s.Handle(1, Prepare, raw); err != nil {
+	if _, err := s.Handle(1, 101, Prepare, raw); err != nil {
 		t.Fatal(err)
 	}
 	if s.StopIfIdle(time.Now().Add(time.Hour)) {
 		t.Fatal("retired a prepared descriptor")
 	}
-	if _, err := s.Handle(1, Activate, nil); err != nil {
+	if _, err := s.Handle(1, 101, Activate, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s.StopIfIdle(time.Now().Add(time.Hour)) {
 		t.Fatal("retired an active descriptor")
 	}
-	if _, err := s.Handle(1, Release, nil); err != nil {
+	if _, err := s.Handle(1, 101, Release, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s.StopIfIdle(time.Now().Add(-time.Hour)) {
@@ -244,7 +244,7 @@ func TestLaunchDaemonIdleExitRespectsPreparedLease(t *testing.T) {
 	if !s.StopIfIdle(time.Now().Add(time.Hour)) {
 		t.Fatal("idle service stayed resident")
 	}
-	if _, err := s.Handle(2, Prepare, raw); err == nil {
+	if _, err := s.Handle(2, 101, Prepare, raw); err == nil {
 		t.Fatal("accepted a lease during exit")
 	}
 }

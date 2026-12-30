@@ -1,6 +1,6 @@
 //go:build darwin && cgo
 
-package sysproxy
+package macproxy
 
 /*
 #cgo LDFLAGS: -framework Foundation -framework SystemConfiguration -framework Security
@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"unsafe"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy/proxyerr"
 )
 
 func macReadProxyJSON(effective C.int, out any) error {
@@ -50,7 +52,7 @@ func macApplyChanges(changes map[string]macProxyChange) error {
 	case 0:
 		return nil
 	case 1:
-		return ErrProxyChanged
+		return proxyerr.Changed
 	default:
 		return fmt.Errorf("macOS could not apply proxy settings (SystemConfiguration status %d)", status)
 	}

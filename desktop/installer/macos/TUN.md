@@ -1,14 +1,14 @@
-# macOS TUN 后台服务
+# macOS 网络后台服务
 
 ## 安装和升级
 
-在 macOS 13 或更高版本的 Apple Silicon Mac 上，将完整的 `HacBox.app` 放入“应用程序”，以当前登录用户身份打开。所有安装包都包含 TUN 助手。使用本地代理或系统代理时无需安装该服务。
+在 macOS 13 或更高版本的 Apple Silicon Mac 上，将完整的 `HacBox.app` 放入“应用程序”，以当前登录用户身份打开。网络后台服务为 TUN 提供权限，也可代管系统代理，避免在日常切换时反复授权。只使用本地代理或系统代理时可以不安装，此时更改系统代理可能需要 macOS 授权。
 
-1. 进入 HacBox 的“设置 → 系统与性能 → TUN 后台服务”，选择“安装并授权”。
+1. 断开连接，进入 HacBox 的“设置 → 系统与性能 → 网络后台服务”，选择“安装并授权”。已经安装旧版 TUN 服务的用户请选择“重新授权”。
 2. 在 macOS 对话框中完成管理员授权。若 macOS 另行提示检查后台项目，请在系统设置中确认。
-3. 回到 HacBox 刷新权限状态。显示“已就绪”后启用 TUN 并连接。
-4. 应用更新只替换应用包。核心或助手变化后，请关闭 TUN 并选择“重新授权”，再恢复连接。若旧版曾用 SMAppService 注册同名服务，请先在旧版中移除它。
-5. 要卸载服务，关闭 TUN，在同一设置行选择“移除”并确认管理员授权。移除成功后再删除应用。
+3. 回到 HacBox 刷新权限状态。显示“已就绪”后可分别启用 TUN 和系统代理，也可同时使用。
+4. 应用更新只替换应用包。核心或助手变化后，请断开并选择“重新授权”，再恢复连接。若旧版曾用 SMAppService 注册同名服务，请先在旧版中移除它。
+5. 要卸载服务，断开连接并等待代理恢复完成，在同一设置行选择“移除”并确认管理员授权。移除成功后再删除应用。
 
 界面和核心始终以普通用户身份运行。独立二进制和使用 `--data-dir` 隔离启动的桌面实例无法申请或使用这项权限。
 
@@ -18,15 +18,20 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| `Contents/MacOS/hacbox-core` | 应用内的普通用户核心，负责请求授权和使用隧道 |
+| `Contents/MacOS/hacbox-core` | 应用内的普通用户核心，负责请求授权并持有 TUN 和系统代理的独立 XPC 连接 |
 | `Contents/Library/LaunchServices/hacbox-tun-helper` | 应用内的服务源文件，复制后复核 SHA-256 和本地签名 |
 | `/Library/PrivilegedHelperTools/com.hacrubin.hacbox.tun` | root 持有的服务副本，按需运行 |
 | `/Library/LaunchDaemons/com.hacrubin.hacbox.tun.plist` | 系统级 launchd 配置，记录固定服务路径、获准用户 UID 和核心代码目录哈希 |
+| `/private/var/db/com.hacrubin.hacbox.network/macos-proxy.json` | 服务独立保存的系统代理恢复记录，所在目录仅 root 可访问 |
 
-管理员授权只适用于安装时的核心和用户。核心与服务通过 [XPC 对端要求](https://developer.apple.com/documentation/xpc/xpc_connection_set_peer_code_signing_requirement(_:_:)) 核对标识和代码目录哈希，核心还检查服务以 root 身份运行。服务只接受获准用户在当前控制台发起的请求。它只接收 MTU、IPv6 开关、严格路由开关和有限数量的旁路网段，不读取用户配置文件，不运行外部命令。
+为兼容已有安装，服务沿用原来的文件名和 launchd 标识。旧版 TUN 协议无法请求系统代理操作。管理员授权只适用于安装时的核心和用户。核心与服务通过 [XPC 对端要求](https://developer.apple.com/documentation/xpc/xpc_connection_set_peer_code_signing_requirement(_:_:)) 核对标识和代码目录哈希，核心还检查服务以 root 身份运行。服务只接受获准用户在当前控制台发起的请求，不读取用户配置文件，不运行外部命令。
+
+TUN 请求限于 MTU、IPv6 开关、严格路由开关和有数量限制的旁路网段。系统代理请求限于端口和绕过列表。服务核对发起请求的核心进程确实监听这个 TCP 端口，将 HTTP、HTTPS 和 SOCKS 地址固定到 `127.0.0.1`，独立读取网络服务 ID 和原始设置。普通用户无法通过请求指定恢复内容或文件路径。
 
 ## 网络行为与限制
 
+- 仪表盘关闭最后一个模式会断开连接。关闭 TUN 时，若仍开启系统代理，核心保留系统代理会话。直接断开会保留模式预设。菜单栏的模式开关与连接控制相互独立。
+- 系统代理按网络服务 ID 恢复，保留用户中途修改的协议或绕过设置。核心退出时 XPC 连接失效，服务恢复原设置。服务异常退出时 launchd 会重新启动服务并尝试恢复。如果提交后应用设置失败，服务保留记录并重试，恢复期间暂缓升级和移除。
 - 系统分配空闲的 `utun` 接口。IPv4 使用 `172.19.0.1/30`，启用 IPv6 时增加 `fdfe:dcba:9877::1/126`。MTU 范围为 1280 至 9000。如果本机地址与隧道重叠，启动将失败。请先检查其他 VPN 或虚拟机的网段。
 - 核心通过 XPC 接收文件描述符。用户态协议栈就绪后，服务才添加分段路由和 DNS。保留物理默认路由，使用最长前缀匹配。更具体的已有路由仍然优先。遇到会覆盖现有非默认路由的冲突时，严格模式拒绝启动，普通模式保留原路由并跳过冲突网段。隧道 DNS 地址冲突会直接阻止启动。
 - 解析器指向 `172.19.0.2` 和可选的 `fdfe:dcba:9877::2`，通过 [SystemConfiguration 临时键](https://developer.apple.com/documentation/systemconfiguration/scdynamicstoreaddtemporaryvalue(_:_:_:)) 发布。此方式保留各网络服务的持久 DNS 设置。更具体的域名解析规则、限定接口的流量和应用自带的加密解析器仍受各自策略影响。严格路由不提供 Windows WFP 级别的全局阻断保证。
@@ -40,7 +45,7 @@
 
 ```sh
 cd core-daemon
-go test -race ./cmd/hacbox-tun-helper ./internal/mactun/... ./internal/elevate
+go test -race ./cmd/hacbox-tun-helper ./internal/mactun/... ./internal/sysproxy/... ./internal/elevate
 go test ./internal/engine ./internal/rpc -run 'Test(MacTunnel|DarwinGateway|IPv6OnlyDoesNotPrematurelyRecoverOrThrash|RoutePause|ConsecutiveSuspendResume)'
 ```
 
@@ -51,6 +56,7 @@ ifconfig
 netstat -rn -f inet
 netstat -rn -f inet6
 scutil --dns
+scutil --proxy
 ```
 
 1. 先拒绝授权，验证 TUN 不会启动。再从界面申请并批准，验证状态刷新成功，普通用户仍拥有 GUI 和核心进程。
@@ -58,3 +64,4 @@ scutil --dns
 3. 使用预先配置的冲突网络检验拒绝启动和回滚。检查原有 VPN 路由、用户 DNS 和其他域名规则得到保留。
 4. 验证关闭窗口保留连接、后台重新接入、睡眠唤醒、切换 Wi-Fi、切换登录用户及核心异常退出。复核没有遗留 HacBox 接口或解析器。
 5. 升级到核心已变化的应用，确认旧服务无法接收新版请求。完成重新授权和移除，检查服务文件及后台任务已清理。
+6. 重新授权后反复切换系统代理，确认日常操作无需管理员弹窗。同时启用系统代理和 TUN，分别关闭其中一个，检查另一个仍然可用。关闭最后一个模式，确认两处按钮都回到“连接”。验证异常退出后原有代理、PAC 和绕过设置得到恢复。

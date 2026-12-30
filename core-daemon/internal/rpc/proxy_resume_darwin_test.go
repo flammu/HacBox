@@ -6,12 +6,38 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
 )
+
+func TestMacServiceChangesRequireIdleLeases(t *testing.T) {
+	// Keep management isolated even if a guard regresses.
+	t.Setenv("HACBOX_ISOLATED_DESKTOP", "1")
+	s := newIsolatedRPCServer(t)
+	_, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.TunEnabled, st.SystemProxyEnabled = true, true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ tun, proxy bool }{{true, false}, {false, true}, {true, true}, {false, false}} {
+		s.tunActive = tc.tun
+		s.sysProxy = &sysProxyDriver{isActive: func() bool { return tc.proxy }}
+		want := "disconnect"
+		if !tc.tun && !tc.proxy {
+			want = "isolated"
+		}
+		for _, method := range []string{"privilege/install", "privilege/uninstall"} {
+			if _, err := s.dispatch(method, nil); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s %+v expected %s, got %v", method, tc, want, err)
+			}
+		}
+	}
+}
 
 func TestMacProxyStartupRespectsDesktopIsolation(t *testing.T) {
 	for _, tc := range []struct {

@@ -14,7 +14,7 @@ use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase, DesktopUpdateState};
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 use crate::app_state::{HacAppState, NavPage, UpdateTab};
-use crate::commands::{AppCommand, CommandBus};
+use crate::commands::{AppCommand, CommandBus, ProxyMode};
 
 const TRAY_IDLE_PNG: &[u8] = include_bytes!("../../../build/tray-idle.png");
 const TRAY_IDLE_2X_PNG: &[u8] = include_bytes!("../../../build/tray-idle@2x.png");
@@ -498,7 +498,7 @@ impl TrayController {
                     let _ = bus_cb.send(AppCommand::SetOutboundMode("DIRECT".into()));
                 }
                 "toggle-sysproxy" => {
-                    let _ = bus_cb.send(AppCommand::ToggleSystemProxy);
+                    let _ = bus_cb.send(AppCommand::ToggleProxyMode(ProxyMode::System));
                 }
                 "toggle-winbridge" => {
                     let needs_auth_and_off = {
@@ -517,7 +517,7 @@ impl TrayController {
                         });
                         handle_cb.open();
                     } else {
-                        let _ = bus_cb.send(AppCommand::ToggleWinBridge);
+                        let _ = bus_cb.send(AppCommand::ToggleProxyMode(ProxyMode::Transparent));
                     }
                 }
                 "toggle-tun" => {
@@ -532,7 +532,7 @@ impl TrayController {
                         });
                         handle_cb.open();
                     } else {
-                        let _ = bus_cb.send(AppCommand::ToggleTun);
+                        let _ = bus_cb.send(AppCommand::ToggleProxyMode(ProxyMode::Tun));
                     }
                 }
                 "copy-proxy-cmd" => {

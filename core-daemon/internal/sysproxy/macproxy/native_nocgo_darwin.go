@@ -1,6 +1,6 @@
 //go:build darwin && !cgo
 
-package sysproxy
+package macproxy
 
 import "errors"
 

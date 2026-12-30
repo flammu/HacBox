@@ -1,5 +1,5 @@
-//! macOS app bundle, login item, privileged network services and updates. The user-owned Go core
-//! manages system proxy changes for both the GUI and headless CLI.
+//! macOS app bundle, login item, privileged network services and updates.
+//! The Go core coordinates proxy changes with the optional network service.
 
 #[cfg(target_os = "macos")]
 mod watcher;

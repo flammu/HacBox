@@ -90,10 +90,7 @@ fn view_sidebar(
     mode: SidebarMode,
 ) -> El {
     let is_running = state.is_running();
-    let is_busy = matches!(
-        state.status.state,
-        CoreState::Starting | CoreState::Stopping
-    );
+    let is_busy = state.connection_busy();
     let headline: String = if is_running {
         if state
             .settings
@@ -230,17 +227,7 @@ fn view_sidebar(
         &spec,
         |st: &mut HacAppState, item: PrimaryNavItem| st.navigate_primary(item),
         move |st: &mut HacAppState| st.cycle_sidebar_mode_effective(eff_folded),
-        |st: &mut HacAppState| {
-            if matches!(st.status.state, CoreState::Starting | CoreState::Stopping) {
-                return;
-            }
-            st.status.state = if st.is_running() {
-                CoreState::Stopping
-            } else {
-                CoreState::Starting
-            };
-            st.dispatch(AppCommand::ToggleConnect);
-        },
+        HacAppState::toggle_connection,
     )
 }
 
@@ -1181,6 +1168,7 @@ fn main() {
 mod tests {
     use super::*;
     use crate::app_state::TrafficTick;
+    use crate::commands::ProxyMode;
     use crate::tray::{TraySnapshot, build_tray_menu};
     use hacbox_core_client::{CoreStatus, StateSnapshot};
     use rune::{Env, Runtime};
@@ -1366,6 +1354,109 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_and_sidebar_toggle_the_same_connection_once() {
+        use crate::app_state::DashboardStyle;
+        for style in DashboardStyle::ALL {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.bus = CommandBus::new(tx);
+            state.dashboard_style = style;
+            state.status.state = CoreState::Running;
+            state.settings.tun_enabled = true;
+            let mut rt = Runtime::new(state, view_shell, (1280.0, 1150.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let button = format!("dash-{}-connect", style.as_code());
+            click_key(&mut rt, &button);
+            assert_eq!(rt.state.status.state, CoreState::Stopping);
+            click_key(&mut rt, "sidebar-quick-toggle");
+            assert_eq!(rt.state.status.state, CoreState::Stopping);
+            assert!(rt.state.settings.tun_enabled);
+            rt.update(|st, _| st.status.state = CoreState::Stopped);
+            rt.frame(0.0);
+            click_key(&mut rt, "sidebar-quick-toggle");
+            assert_eq!(rt.state.status.state, CoreState::Starting);
+            click_key(&mut rt, &button);
+            assert_eq!(rt.state.status.state, CoreState::Starting);
+            assert_eq!(
+                rx.try_iter()
+                    .filter(|cmd| matches!(cmd, AppCommand::ToggleConnect))
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_modes_share_connection_lifecycle_on_windows_and_macos() {
+        use hacbox_platform::PlatformKind;
+        for platform in [PlatformKind::Windows, PlatformKind::MacOS] {
+            for (mode, key) in [
+                (ProxyMode::System, "dash-toggle-sysproxy"),
+                (ProxyMode::Tun, "dash-toggle-tun"),
+                (ProxyMode::Transparent, "dash-toggle-winbridge"),
+            ] {
+                let (tx, rx) = mpsc::channel();
+                let mut state = HacAppState::default();
+                state.platform = platform;
+                state.bus = CommandBus::new(tx);
+                state.privilege.platform = if platform == PlatformKind::MacOS {
+                    "darwin"
+                } else {
+                    "windows"
+                }
+                .into();
+                state.privilege.win_bridge_supported = Some(true);
+                state.privilege.win_bridge_available = true;
+                state.privilege.tun_supported = true;
+                state.privilege.tun_ready = true;
+                state.status.state = CoreState::Stopped;
+                state.settings.system_proxy_enabled = false;
+                state.settings.tun_enabled = false;
+                state.settings.win_bridge_enabled = false;
+                let mut rt =
+                    Runtime::new(state, view_shell, (1280.0, 1440.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                click_key(&mut rt, key);
+                assert_eq!(rt.state.status.state, CoreState::Starting);
+                assert!(
+                    rx.try_iter()
+                        .any(|cmd| matches!(cmd, AppCommand::SetProxyMode {
+                    mode: m, enabled: true, auto_connect: true, disconnect_if_last: false,
+                } if m == mode))
+                );
+
+                rt.update(|st, _| st.status.state = CoreState::Running);
+                rt.frame(0.0);
+                click_key(&mut rt, key);
+                assert_eq!(
+                    rt.state.status.state,
+                    CoreState::Stopping,
+                    "{platform:?} {mode:?}"
+                );
+                assert!(!ProxyMode::any_enabled(&rt.state.settings));
+                assert!(
+                    rx.try_iter()
+                        .any(|cmd| matches!(cmd, AppCommand::SetProxyMode {
+                    mode: m, enabled: false, auto_connect: false, disconnect_if_last: true,
+                } if m == mode))
+                );
+
+                rt.update(move |st, _| {
+                    st.status.state = CoreState::Running;
+                    st.settings.system_proxy_enabled = true;
+                    st.settings.tun_enabled = mode != ProxyMode::Transparent;
+                    st.settings.win_bridge_enabled = mode == ProxyMode::Transparent;
+                });
+                rt.frame(0.0);
+                click_key(&mut rt, key);
+                assert_eq!(rt.state.status.state, CoreState::Running);
+                assert!(!mode.enabled(&rt.state.settings));
+                assert!(ProxyMode::any_enabled(&rt.state.settings));
+            }
+        }
+    }
+
+    #[test]
     fn macos_can_disable_a_disconnected_mode_after_revocation() {
         for bridge in [false, true] {
             let (tx, rx) = mpsc::channel();
@@ -1390,8 +1481,16 @@ mod tests {
             assert!(!rt.state.settings.tun_enabled && !rt.state.settings.win_bridge_enabled);
             assert!(rt.find("modal-priv-install").is_none());
             assert!(rx.try_iter().any(|cmd| match cmd {
-                AppCommand::SetWinBridge { enabled: false, .. } => bridge,
-                AppCommand::SetTun { enabled: false, .. } => !bridge,
+                AppCommand::SetProxyMode {
+                    mode: ProxyMode::Transparent,
+                    enabled: false,
+                    ..
+                } => bridge,
+                AppCommand::SetProxyMode {
+                    mode: ProxyMode::Tun,
+                    enabled: false,
+                    ..
+                } => !bridge,
                 _ => false,
             }));
         }
@@ -1412,10 +1511,13 @@ mod tests {
         click_key(&mut rt, "dash-toggle-sysproxy");
         assert!(!rt.state.settings.system_proxy_enabled);
         assert_eq!(rt.state.status.state, CoreState::Stopped);
-        assert!(
-            !rx.try_iter()
-                .any(|cmd| matches!(cmd, AppCommand::SetSystemProxy { .. }))
-        );
+        assert!(!rx.try_iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::SetProxyMode {
+                mode: ProxyMode::System,
+                ..
+            }
+        )));
         rt.update(|st, _| st.open_onboarding());
         rt.frame(0.0);
         click_key(&mut rt, "onboarding-next");
@@ -1452,12 +1554,13 @@ mod tests {
         rt.frame(0.0);
         click_key(&mut rt, "dash-toggle-sysproxy");
         assert!(!rt.state.settings.system_proxy_enabled);
-        assert_eq!(rt.state.status.state, CoreState::Running);
+        assert_eq!(rt.state.status.state, CoreState::Stopping);
         assert!(rx.try_iter().any(|cmd| matches!(
             cmd,
-            AppCommand::SetSystemProxy {
+            AppCommand::SetProxyMode {
+                mode: ProxyMode::System,
                 enabled: false,
-                disconnect_if_last: false,
+                disconnect_if_last: true,
                 ..
             }
         )));
@@ -1483,6 +1586,39 @@ mod tests {
         assert!(rt.state.settings.system_proxy_enabled);
         assert!(!rt.state.settings.tun_enabled);
         assert!(!rt.state.settings.win_bridge_enabled);
+    }
+
+    #[test]
+    fn macos_service_reapproval_requires_idle_modes_but_allows_saved_presets() {
+        for (tun, system) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.bus = CommandBus::new(tx);
+            state.privilege.platform = "darwin".into();
+            state.privilege.tun_supported = true;
+            state.privilege.service_installed = true;
+            state.settings.system_proxy_enabled = true;
+            state.settings.tun_enabled = true;
+            state.status.tun_active = tun;
+            state.status.system_proxy_active = system;
+            state.open_standalone_settings();
+            let mut rt = Runtime::new(state, view_shell, (1280.0, 2200.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            for key in ["mac-tun-install", "mac-tun-remove"] {
+                click_key(&mut rt, key);
+                assert_eq!(
+                    rx.try_iter().any(|cmd| matches!(
+                        cmd,
+                        AppCommand::ManageMacNetwork {
+                            transparent: false,
+                            ..
+                        }
+                    )),
+                    !tun && !system
+                );
+            }
+        }
     }
 
     #[test]
@@ -3575,6 +3711,7 @@ mod tests {
         for (screen, language, size) in [
             ("network", "ZH_CN", (1180.0, 760.0)),
             ("network-settings", "ZH_CN", (1180.0, 1350.0)),
+            ("network-repair", "ZH_CN", (1024.0, 1350.0)),
             ("network-preset", "ZH_CN", (1024.0, 720.0)),
             ("network-authorize", "EN", (960.0, 700.0)),
             ("network-guide", "ZH_TW", (1024.0, 760.0)),
@@ -3594,6 +3731,12 @@ mod tests {
             state.navigate(NavPage::Dashboard);
             match screen {
                 "network-settings" => state.open_standalone_settings(),
+                "network-repair" => {
+                    state.privilege.service_installed = true;
+                    state.status.tun_active = false;
+                    state.status.system_proxy_active = false;
+                    state.open_standalone_settings();
+                }
                 "network-preset" => {
                     state.open_onboarding();
                     state.modal_edits.onboarding_step = 1;

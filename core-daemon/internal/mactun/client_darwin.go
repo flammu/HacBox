@@ -25,6 +25,8 @@ import (
 	"unsafe"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/mactun/protocol"
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy/macproxy"
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy/proxyerr"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,27 +53,37 @@ type Client struct {
 
 func connect() (*Client, error) {
 	if !Supported() {
-		return nil, errors.New("TUN requires a complete HacBox.app running as a regular user")
+		return nil, errors.New("the network service requires a complete HacBox.app running as a regular user")
 	}
 	if !serviceFilesReady() {
-		return nil, errors.New("missing or unsafe TUN service files")
+		return nil, errors.New("missing or unsafe network service files")
 	}
 	conn := C.hb_tun_connect()
 	if conn == nil {
-		return nil, errors.New("could not authenticate the bundled TUN helper")
+		return nil, errors.New("could not authenticate the bundled network helper")
 	}
 	return &Client{conn: conn}, nil
 }
 
 func (c *Client) call(op int, data []byte) (int, error) {
 	if c.conn == nil {
-		return -1, errors.New("closed TUN connection")
+		return -1, errors.New("closed network service connection")
 	}
 	fd := C.int(-1)
-	err := C.hb_tun_call(c.conn, protocol.Version, C.int(op), unsafe.Pointer(unsafe.SliceData(data)), C.size_t(len(data)), &fd)
+	var out *C.int
+	if op == protocol.Prepare {
+		out = &fd
+	}
+	err := C.hb_tun_call(c.conn, protocol.Version, C.int(op), unsafe.Pointer(unsafe.SliceData(data)), C.size_t(len(data)), out)
 	if err != nil {
 		defer C.free(unsafe.Pointer(err))
-		return -1, errors.New(C.GoString(err))
+		message := C.GoString(err)
+		for _, known := range []error{proxyerr.Changed, proxyerr.Deferred, proxyerr.NotApplied} {
+			if message == known.Error() {
+				return -1, known
+			}
+		}
+		return -1, errors.New(message)
 	}
 	return int(fd), nil
 }
@@ -84,6 +96,55 @@ func Ping() error {
 	defer C.hb_tun_disconnect(c.conn)
 	_, err = c.call(protocol.Ping, nil)
 	return err
+}
+
+// AcquireProxy uses a dedicated XPC peer so stopping TUN cannot release the
+// system proxy. Probe on this same peer before deciding to use the fallback.
+func AcquireProxy(port int, bypass []string) (macproxy.Session, error) {
+	if !Supported() || !Installed() {
+		return nil, nil
+	}
+	c, err := connect()
+	if err != nil {
+		return nil, nil
+	}
+	if _, err = c.call(protocol.Ping, nil); err != nil {
+		C.hb_tun_disconnect(c.conn)
+		return nil, nil
+	}
+	if err := c.proxyRequest(protocol.EnableProxy, port, bypass); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Client) proxyRequest(op int, port int, bypass []string) error {
+	cfg := protocol.ProxyConfig{Port: port, Bypass: bypass}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil || len(data) > protocol.MaxPayload {
+		return errors.New("invalid system proxy request size")
+	}
+	_, err = c.call(op, data)
+	return err
+}
+
+func (c *Client) Alive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.conn != nil && bool(C.hb_tun_alive(c.conn))
+}
+
+func (c *Client) Refresh(port int, bypass []string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil || !bool(C.hb_tun_current(c.conn)) {
+		return errors.New("HacBox installation changed. Restart HacBox and authorize the network service again")
+	}
+	return c.proxyRequest(protocol.RefreshProxy, port, bypass)
 }
 
 // Prepare returns a descriptor owned by the caller, with no routes or DNS
@@ -128,13 +189,13 @@ func (c *Client) Check() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn == nil || !bool(C.hb_tun_alive(c.conn)) {
-		return errors.New("TUN helper disconnected")
+		return errors.New("network service disconnected")
 	}
 	if time.Now().Before(c.nextCheck) {
 		return nil
 	}
 	if !bool(C.hb_tun_current(c.conn)) {
-		return errors.New("HacBox installation changed. Restart HacBox and authorize the TUN helper again")
+		return errors.New("HacBox installation changed. Restart HacBox and authorize the network service again")
 	}
 	_, err := c.call(protocol.Check, nil)
 	c.nextCheck = time.Now().Add(30 * time.Second)

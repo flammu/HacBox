@@ -25,8 +25,7 @@ on:
       - 'core-daemon/cmd/hacbox-core/main.go'
       - 'core-daemon/cmd/hacbox-update/testdata/**'
       - 'core-daemon/internal/appbundle/**'
-      - 'core-daemon/internal/sysproxy/macos*.go'
-      - 'core-daemon/internal/sysproxy/testdata/preferences.m'
+      - 'core-daemon/internal/sysproxy/**'
       - 'scripts/*desktop_macos.*'
       - 'scripts/test_macos_network.mjs'
       - 'scripts/test_macos_distribution.sh'
@@ -82,8 +81,8 @@ jobs:
           test "$(uname -m)" = arm64
           test "$(go env GOARCH)" = arm64
           test "$(go env CGO_ENABLED)" = 1
-          go test ./internal/sysproxy ./internal/appscan ./internal/store ./internal/appbundle
-          go test -race ./cmd/hacbox-tun-helper ./cmd/hacbox-update ./internal/mactun/... ./internal/winbridge/... ./internal/elevate
+          go test ./internal/appscan ./internal/store ./internal/appbundle
+          go test -race ./internal/sysproxy/... ./cmd/hacbox-tun-helper ./cmd/hacbox-update ./internal/mactun/... ./internal/winbridge/... ./internal/elevate
       - name: Compile and test the Network Extension without registering it
         run: |
           bash desktop/installer/macos/transparent/build.sh --check

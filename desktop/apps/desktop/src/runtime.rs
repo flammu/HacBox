@@ -46,7 +46,7 @@ use crate::app_state::{
     ActiveModal, AgentAudit, HacAppState, LaunchOptions, LiveStatsHandles, NavPage, QrCameraPhase,
     TRAFFIC_HISTORY_CAPACITY, TrafficTick,
 };
-use crate::commands::{AppCommand, CommandBus};
+use crate::commands::{AppCommand, CommandBus, ProxyMode};
 use crate::group_files::FileError;
 use crate::tray::TrayController;
 
@@ -3433,24 +3433,16 @@ impl RuntimeController {
                     Err(e) => self.toast(ToastTone::Error, e.to_string()),
                 }
             }
-            AppCommand::ToggleSystemProxy => {
-                let Some(next) = self
-                    .latest_snapshot
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| !s.settings.system_proxy_enabled)
-                else {
-                    return;
-                };
-                self.apply_system_proxy_setting(next, false, false);
+            AppCommand::ToggleProxyMode(mode) => {
+                self.apply_proxy_mode(mode, None, false, false);
             }
-            AppCommand::SetSystemProxy {
+            AppCommand::SetProxyMode {
+                mode,
                 enabled,
                 auto_connect,
                 disconnect_if_last,
             } => {
-                self.apply_system_proxy_setting(enabled, auto_connect, disconnect_if_last);
+                self.apply_proxy_mode(mode, Some(enabled), auto_connect, disconnect_if_last);
             }
             AppCommand::ReclaimSystemProxy => {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -3494,44 +3486,6 @@ impl RuntimeController {
                         }
                     }
                 }
-            }
-            AppCommand::ToggleTun => {
-                let Some(next) = self
-                    .latest_snapshot
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| !s.settings.tun_enabled)
-                else {
-                    return;
-                };
-                self.apply_tun_setting(next, false, false);
-            }
-            AppCommand::SetTun {
-                enabled,
-                auto_connect,
-                disconnect_if_last,
-            } => {
-                self.apply_tun_setting(enabled, auto_connect, disconnect_if_last);
-            }
-            AppCommand::ToggleWinBridge => {
-                let Some(next) = self
-                    .latest_snapshot
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| !s.settings.win_bridge_enabled)
-                else {
-                    return;
-                };
-                self.apply_win_bridge_setting(next, false, false);
-            }
-            AppCommand::SetWinBridge {
-                enabled,
-                auto_connect,
-                disconnect_if_last,
-            } => {
-                self.apply_win_bridge_setting(enabled, auto_connect, disconnect_if_last);
             }
             AppCommand::AuthorizeBridge { enable_after } => {
                 if PlatformKind::current() != PlatformKind::Linux || self.isolated_run {
@@ -4424,322 +4378,63 @@ impl RuntimeController {
         }
     }
 
-    fn apply_system_proxy_setting(
+    fn apply_proxy_mode(
         self: &Arc<Self>,
-        enabled: bool,
+        mode: ProxyMode,
+        requested: Option<bool>,
         auto_connect: bool,
         disconnect_if_last: bool,
     ) {
-        let Some((mut settings, was_running, is_transitioning)) =
-            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
-                (
-                    s.settings.clone(),
-                    s.status.state == CoreState::Running,
-                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
-                )
-            })
+        let Some((mut settings, state)) = self
+            .latest_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.settings.clone(), s.status.state))
         else {
             return;
         };
-        let other_intake_active = settings.tun_enabled || settings.win_bridge_enabled;
-        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
-        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
-
-        if will_disconnect {
-            if let Err(e) = self.core.core_stop() {
-                self.toast(ToastTone::Error, e.to_string());
-                if let Ok(snap) = self.core.get_state() {
-                    self.publish_snapshot(snap);
-                }
-                return;
-            }
-            settings.system_proxy_enabled = false;
-            match self
-                .core
-                .settings_update(&settings, Some(&["systemProxyEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
-            }
-            return;
-        }
-
-        if will_auto_connect {
-            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
-            if !settings.system_proxy_enabled {
-                settings.system_proxy_enabled = true;
-                match self.core.settings_update(
-                    &settings,
-                    Some(&["systemProxyEnabled"]),
-                    None,
-                    false,
-                ) {
-                    Ok(snap) => {
-                        *self.latest_snapshot.lock().unwrap() = Some(snap);
-                    }
-                    Err(e) => {
-                        drop(guard);
-                        self.toast(ToastTone::Error, e.to_string());
-                        if let Ok(snap) = self.core.get_state() {
-                            self.publish_snapshot(snap);
-                        }
-                        return;
-                    }
-                }
-            }
-            let res = self.core.core_start();
-            drop(guard);
-            match res {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
-            }
-            return;
-        }
-
-        if settings.system_proxy_enabled != enabled {
-            settings.system_proxy_enabled = enabled;
-            // Always pass `reload_if_running = false`: Go handles live SystemProxy updates in
-            // place without restarting sing-box, avoiding ~500ms stalls and full dashboard flashes.
-            match self
-                .core
-                .settings_update(&settings, Some(&["systemProxyEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
-            }
-        }
-    }
-
-    fn apply_tun_setting(
-        self: &Arc<Self>,
-        enabled: bool,
-        auto_connect: bool,
-        disconnect_if_last: bool,
-    ) {
-        let Some((mut settings, was_running, is_transitioning)) =
-            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
-                (
-                    s.settings.clone(),
-                    s.status.state == CoreState::Running,
-                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
-                )
-            })
-        else {
-            return;
-        };
-        let other_intake_active = settings.system_proxy_enabled || settings.win_bridge_enabled;
-        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
-        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
-
-        if will_disconnect {
-            if let Err(e) = self.core.core_stop() {
-                self.toast(ToastTone::Error, e.to_string());
-                if let Ok(snap) = self.core.get_state() {
-                    self.publish_snapshot(snap);
-                }
-                return;
-            }
-            settings.tun_enabled = false;
-            match self
-                .core
-                .settings_update(&settings, Some(&["tunEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
-            }
-            return;
-        }
-
-        let need_clear_wb = enabled && settings.win_bridge_enabled;
-        if will_auto_connect {
-            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
-            if settings.tun_enabled != enabled || need_clear_wb {
-                settings.tun_enabled = enabled;
-                let fields: &[&str] = if need_clear_wb {
-                    settings.win_bridge_enabled = false;
-                    &["tunEnabled", "winBridgeEnabled"]
-                } else {
-                    &["tunEnabled"]
-                };
-                match self
-                    .core
-                    .settings_update(&settings, Some(fields), None, false)
-                {
-                    Ok(snap) => {
-                        *self.latest_snapshot.lock().unwrap() = Some(snap);
-                    }
-                    Err(e) => {
-                        drop(guard);
-                        self.toast(ToastTone::Error, e.to_string());
-                        if let Ok(snap) = self.core.get_state() {
-                            self.publish_snapshot(snap);
-                        }
-                        return;
-                    }
-                }
-            }
-            let res = self.core.core_start();
-            drop(guard);
-            match res {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
-            }
-            return;
-        }
-
-        if settings.tun_enabled != enabled || need_clear_wb {
-            settings.tun_enabled = enabled;
-            let fields: &[&str] = if need_clear_wb {
-                settings.win_bridge_enabled = false;
-                &["tunEnabled", "winBridgeEnabled"]
+        let enabled = requested.unwrap_or_else(|| !mode.enabled(&settings));
+        let fields = mode.set(&mut settings, enabled);
+        let start = enabled && auto_connect && state == CoreState::Stopped;
+        let stop = !enabled
+            && disconnect_if_last
+            && state == CoreState::Running
+            && !ProxyMode::any_enabled(&settings);
+        let guard = start
+            .then(|| SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events)));
+        let result = (|| {
+            // Stop first so disabling the last TUN/transparent mode cannot restart
+            // the engine with just a local listener. System proxy changes are live.
+            let mut snapshot = if stop {
+                Some(self.core.core_stop()?)
             } else {
-                &["tunEnabled"]
+                None
             };
-            match self
-                .core
-                .settings_update(&settings, Some(fields), None, was_running)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
+            if !fields.is_empty() {
+                let reload = mode != ProxyMode::System && state == CoreState::Running && !stop;
+                snapshot =
+                    Some(
+                        self.core
+                            .settings_update(&settings, Some(fields), None, reload)?,
+                    );
             }
-        }
-    }
-
-    fn apply_win_bridge_setting(
-        self: &Arc<Self>,
-        enabled: bool,
-        auto_connect: bool,
-        disconnect_if_last: bool,
-    ) {
-        let Some((mut settings, was_running, is_transitioning)) =
-            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
-                (
-                    s.settings.clone(),
-                    s.status.state == CoreState::Running,
-                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
-                )
-            })
-        else {
-            return;
-        };
-        let other_intake_active = settings.system_proxy_enabled || settings.tun_enabled;
-        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
-        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
-
-        if will_disconnect {
-            if let Err(e) = self.core.core_stop() {
+            if start {
+                if let Some(snap) = snapshot {
+                    *self.latest_snapshot.lock().unwrap() = Some(snap);
+                }
+                return self.core.core_start().map(Some);
+            }
+            Ok(snapshot)
+        })();
+        drop(guard);
+        match result {
+            Ok(Some(snap)) => self.publish_snapshot(snap),
+            Ok(None) => {}
+            Err(e) => {
                 self.toast(ToastTone::Error, e.to_string());
                 if let Ok(snap) = self.core.get_state() {
                     self.publish_snapshot(snap);
-                }
-                return;
-            }
-            settings.win_bridge_enabled = false;
-            match self
-                .core
-                .settings_update(&settings, Some(&["winBridgeEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
-            }
-            return;
-        }
-
-        let need_clear_tun = enabled && settings.tun_enabled;
-        if will_auto_connect {
-            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
-            if settings.win_bridge_enabled != enabled || need_clear_tun {
-                settings.win_bridge_enabled = enabled;
-                let fields: &[&str] = if need_clear_tun {
-                    settings.tun_enabled = false;
-                    &["winBridgeEnabled", "tunEnabled"]
-                } else {
-                    &["winBridgeEnabled"]
-                };
-                match self
-                    .core
-                    .settings_update(&settings, Some(fields), None, false)
-                {
-                    Ok(snap) => {
-                        *self.latest_snapshot.lock().unwrap() = Some(snap);
-                    }
-                    Err(e) => {
-                        drop(guard);
-                        self.toast(ToastTone::Error, e.to_string());
-                        if let Ok(snap) = self.core.get_state() {
-                            self.publish_snapshot(snap);
-                        }
-                        return;
-                    }
-                }
-            }
-            let res = self.core.core_start();
-            drop(guard);
-            match res {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
-                }
-            }
-            return;
-        }
-
-        if settings.win_bridge_enabled != enabled || need_clear_tun {
-            settings.win_bridge_enabled = enabled;
-            let fields: &[&str] = if need_clear_tun {
-                settings.tun_enabled = false;
-                &["winBridgeEnabled", "tunEnabled"]
-            } else {
-                &["winBridgeEnabled"]
-            };
-            match self
-                .core
-                .settings_update(&settings, Some(fields), None, was_running)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    if let Ok(snap) = self.core.get_state() {
-                        self.publish_snapshot(snap);
-                    }
                 }
             }
         }

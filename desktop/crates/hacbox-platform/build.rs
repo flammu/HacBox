@@ -1,5 +1,4 @@
-//! Link the tiny Service Management / System Extensions entry points into the
-//! containing app. macOS requires these calls to originate in the signed host.
+//! Link the macOS extension host and local updater integrity checks.
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -21,7 +20,7 @@ fn main() {
     let root = PathBuf::from("../../installer/macos");
     println!("cargo:rerun-if-changed=../../../core-daemon/internal/mactun/signing_darwin.h");
     println!("cargo:rerun-if-changed=../../installer/macos/transparent");
-    for file in ["tun_service.m", "transparent/Host.m", "update_host.m"] {
+    for file in ["transparent/Host.m", "update_host.m"] {
         let source = root.join(file);
         let obj = out.join(source.file_stem().unwrap()).with_extension("o");
         println!("cargo:rerun-if-changed={}", source.display());

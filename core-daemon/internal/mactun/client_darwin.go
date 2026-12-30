@@ -7,7 +7,7 @@ package mactun
 #cgo LDFLAGS: -framework Foundation -framework Security
 #include <stdlib.h>
 #include <stdbool.h>
-bool hb_tun_supported(void);
+char *hb_tun_core_hash(void);
 void *hb_tun_connect(void);
 bool hb_tun_alive(void *client);
 bool hb_tun_current(void *client);
@@ -28,10 +28,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var signedBundle = sync.OnceValue(func() bool { return bool(C.hb_tun_supported()) })
+func coreHash() string {
+	hash := C.hb_tun_core_hash()
+	if hash == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(hash))
+	return C.GoString(hash)
+}
+
+var validBundle = sync.OnceValue(func() bool { return coreHash() != "" })
 
 func Supported() bool {
-	return os.Getenv("HACBOX_ISOLATED_DESKTOP") != "1" && signedBundle()
+	return os.Getenv("HACBOX_ISOLATED_DESKTOP") != "1" && validBundle()
 }
 
 type Client struct {
@@ -42,7 +51,10 @@ type Client struct {
 
 func connect() (*Client, error) {
 	if !Supported() {
-		return nil, errors.New("a signed HacBox TUN installation is required")
+		return nil, errors.New("TUN requires a complete HacBox.app running as a regular user")
+	}
+	if !serviceFilesReady() {
+		return nil, errors.New("missing or unsafe TUN service files")
 	}
 	conn := C.hb_tun_connect()
 	if conn == nil {
@@ -122,7 +134,7 @@ func (c *Client) Check() error {
 		return nil
 	}
 	if !bool(C.hb_tun_current(c.conn)) {
-		return errors.New("HacBox installation changed. Restart HacBox and re-register the TUN helper")
+		return errors.New("HacBox installation changed. Restart HacBox and authorize the TUN helper again")
 	}
 	_, err := c.call(protocol.Check, nil)
 	c.nextCheck = time.Now().Add(30 * time.Second)

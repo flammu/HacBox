@@ -73,7 +73,7 @@ impl PrivilegeUiHost for MacOsHost {
     }
 
     fn elevation_mechanism(&self) -> &'static str {
-        "SMAppService / NetworkExtension"
+        "launchd / NetworkExtension"
     }
 
     fn supports_win_bridge(&self) -> bool {

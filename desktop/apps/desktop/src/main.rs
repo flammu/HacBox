@@ -1486,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_network_controls_follow_each_signed_component_independently() {
+    fn macos_network_controls_follow_each_available_component_independently() {
         use crate::commands::MacNetworkAction;
         for (tun, bridge) in [(false, false), (true, false), (false, true), (true, true)] {
             let (tx, rx) = mpsc::channel();

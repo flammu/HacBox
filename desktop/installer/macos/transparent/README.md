@@ -1,6 +1,6 @@
 # HacBox transparent proxy for macOS
 
-The signed HacBox app manages a Developer ID [Network Extension system extension](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment). The extension uses [NETransparentProxyProvider](https://developer.apple.com/documentation/networkextension/netransparentproxyprovider) on macOS 13 and later.
+The standard HacBox package excludes this extension. This directory retains development and test code for a Developer ID [Network Extension system extension](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment). The extension uses [NETransparentProxyProvider](https://developer.apple.com/documentation/networkextension/netransparentproxyprovider) on macOS 13 and later.
 
 ## Building and testing without approval
 
@@ -13,9 +13,9 @@ bash desktop/installer/macos/transparent/build.sh --check
 
 The check script compiles the provider, links the host and callback test executable, and validates synthetic provisioning profiles. It runs the test executable natively. The Go tests use temporary Unix sockets. These checks do not sign, install, activate, or configure an extension.
 
-## Release inputs
+## Standalone development inputs
 
-Use the normal `scripts/build_desktop_macos.sh` release workflow. The following inputs enable the extension.
+The regular build and release workflows do not consume these variables. Only the standalone extension staging script uses them when preparing a separately authorized host for development.
 
 | Environment variable | Required value |
 | --- | --- |

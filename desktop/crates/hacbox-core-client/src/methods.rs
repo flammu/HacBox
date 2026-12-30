@@ -238,6 +238,9 @@ pub fn is_reserved_desktop_method(method: &str) -> bool {
 /// Default timeout per RPC method (fixing `ruleset/updateAll` vs legacy `rules/updateRuleSets`).
 pub fn default_timeout_ms(method: &str) -> u64 {
     match method {
+        // The Mac administrator dialog can stay open for two minutes.
+        #[cfg(target_os = "macos")]
+        rpc_method::PRIVILEGE_INSTALL | rpc_method::PRIVILEGE_UNINSTALL => 150_000,
         rpc_method::CORE_START
         | rpc_method::POLICY_TEST_GROUP
         | rpc_method::URLTEST_BATCH

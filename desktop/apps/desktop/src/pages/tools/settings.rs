@@ -327,19 +327,14 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
                 .glyph(HacGlyph::LocalProxy)
                 .subtitle(if state.launch.is_isolated_test_run() {
                     s.macos_isolated_proxy
+                } else if !state.tun_supported() {
+                    s.macos_unavailable
+                } else if state.privilege.tun_ready {
+                    s.settings_privilege_ready
+                } else if state.privilege.service_installed {
+                    s.macos_tun_repair_hint
                 } else {
-                    match (state.tun_supported(), state.bridge_supported()) {
-                        (true, true)
-                            if state.privilege.tun_ready
-                                && state.privilege.win_bridge_available =>
-                        {
-                            s.settings_privilege_ready
-                        }
-                        (true, true) => s.macos_approval,
-                        (true, false) => s.macos_extension_missing,
-                        (false, true) => s.macos_tun_missing,
-                        (false, false) => s.macos_unsigned,
-                    }
+                    s.macos_tun_hint
                 })
                 .show_chevron(false),
             Some(prism_pill_button(
@@ -431,6 +426,8 @@ fn mac_network_row(
         s.macos_in_use
     } else if ready {
         s.settings_privilege_ready
+    } else if registered && !transparent {
+        s.macos_tun_repair_hint
     } else if registered {
         s.macos_approval
     } else {

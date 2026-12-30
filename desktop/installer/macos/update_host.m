@@ -1,13 +1,13 @@
 #import "../../../core-daemon/internal/mactun/signing_darwin.h"
 #include <unistd.h>
 
-// Only the signed GUI may hand a verified update to its own signed helper.
+// The updater is an ordinary child of this app, never a privileged helper.
 int hacbox_can_update(void) {
     @autoreleasepool {
-        if (geteuid() == 0) return 0;
-        NSString *team = HBSigningTeam(HB_TUN_APP_ID);
+        if (geteuid() == 0 || geteuid() != getuid()) return 0;
         NSString *app = NSBundle.mainBundle.bundlePath;
         NSString *helper = [app stringByAppendingPathComponent:@"Contents/MacOS/hacbox-update"];
-        return team && HBPeerRequirement(team, @"com.hacrubin.hacbox.update", helper) != nil;
+        return HBRunningMatches(HB_TUN_APP_ID, HBFileHash(app, HB_TUN_APP_ID, 0)) &&
+               HBFileHash(helper, HB_UPDATE_ID, 0) != nil;
     }
 }

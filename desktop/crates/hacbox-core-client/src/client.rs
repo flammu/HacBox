@@ -2098,9 +2098,9 @@ mod tests {
             )
             .unwrap();
         let running = first.core_start().unwrap();
-        if isolated {
-            assert!(!running.privilege.tun_supported && !running.privilege.win_bridge_available);
-        }
+        // This only probes packaging. Installation always needs an explicit action.
+        assert_eq!(running.privilege.tun_supported, !isolated);
+        assert!(!running.privilege.win_bridge_available);
         assert_eq!(running.status.state, crate::CoreState::Running);
         assert!(first.prepare_background());
         first.cancel_background();

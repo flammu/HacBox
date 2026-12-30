@@ -158,7 +158,7 @@ func run() error {
 	app := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
 	if filepath.Ext(app) != ".app" || exe != filepath.Join(app, "Contents/MacOS/hacbox-update") ||
 		!trustedApp(app, "", true) {
-		return reply("manual", "Automatic updates require a Developer ID signed installation of HacBox.")
+		return reply("manual", "Open the complete HacBox.app as a regular user to install updates.")
 	}
 	// Serialize competing windows without creating any file inside the app.
 	lock, err := os.Open(exe)
@@ -201,7 +201,7 @@ func run() error {
 		return err
 	}
 	if !trustedApp(staged, p.Version, false) {
-		return errors.New("the new app has an invalid signature, publisher, bundle identifier or version")
+		return errors.New("the new app failed bundle integrity, identifier or version checks")
 	}
 	if err := reply("ready", ""); err != nil {
 		return err

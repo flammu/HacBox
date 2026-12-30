@@ -7,8 +7,8 @@
 @interface HBTunClient : NSObject
 @property(nonatomic, strong) xpc_connection_t connection;
 @property(atomic) BOOL alive;
-@property(nonatomic, copy) NSData *coreHash;
-@property(nonatomic, copy) NSData *helperHash;
+@property(nonatomic, copy) NSString *coreHash;
+@property(nonatomic, copy) NSString *helperHash;
 @end
 @implementation HBTunClient
 @end
@@ -20,59 +20,62 @@ static NSString *HBBundle(void) {
     return bundle;
 }
 
-// Check for replacement of the installed app without repeatedly validating
-// every signed resource. The initial trust decision always uses Security's
-// full Developer ID requirement and XPC revalidates every peer message.
-static NSData *codeHash(NSString *path) {
+// Pin the installed service to the exact helper bundled with this core.
+// These checks work with the local seals in an ordinary Apple Silicon build.
+static NSString *bundleHash(NSString *bundle, NSString *name, NSString *identifier) {
+    return HBFileHash([bundle stringByAppendingPathComponent:name], identifier, 0);
+}
+
+static NSString *coreHash(NSString *bundle) {
+    NSString *hash = bundleHash(bundle, HB_TUN_CORE, HB_TUN_CORE_ID);
+    return HBRunningMatches(HB_TUN_CORE_ID, hash) ? hash : nil;
+}
+
+// The connection has already authenticated the running processes. For periodic
+// replacement checks, compare on-disk identities without hashing the entire
+// core every 30 seconds. Never use this shortcut to approve a new executable.
+static BOOL stillInstalled(NSString *path, NSString *pinnedHash) {
     SecStaticCodeRef code = NULL;
-    if (path) {
-        if (SecStaticCodeCreateWithPath((__bridge CFURLRef)[NSURL fileURLWithPath:path], kSecCSDefaultFlags, &code) != errSecSuccess) return nil;
-    } else {
-        SecCodeRef running = NULL;
-        if (SecCodeCopySelf(kSecCSDefaultFlags, &running) != errSecSuccess) return nil;
-        code = (SecStaticCodeRef)running;
-    }
-    CFDictionaryRef info = NULL;
-    NSData *hash = nil;
-    if (SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &info) == errSecSuccess) {
-        hash = [(__bridge NSDictionary *)info objectForKey:(__bridge NSString *)kSecCodeInfoUnique];
-        CFRelease(info);
-    }
+    NSURL *url = [NSURL fileURLWithPath:path];
+    if (SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &code) != errSecSuccess) return NO;
+    BOOL matches = [pinnedHash isEqualToString:HBCDHash(code)];
     CFRelease(code);
-    return hash;
+    return matches;
 }
 
 bool hb_tun_current(void *opaque) {
     @autoreleasepool {
         HBTunClient *client = (__bridge HBTunClient *)opaque;
         NSString *bundle = HBBundle();
-        return bundle && [client.coreHash isEqualToData:codeHash([bundle stringByAppendingPathComponent:HB_TUN_CORE])] &&
-            [client.helperHash isEqualToData:codeHash([bundle stringByAppendingPathComponent:HB_TUN_HELPER])];
+        return bundle && stillInstalled([bundle stringByAppendingPathComponent:HB_TUN_CORE], client.coreHash) &&
+            stillInstalled([bundle stringByAppendingPathComponent:HB_TUN_HELPER], client.helperHash);
     }
 }
 
-bool hb_tun_supported(void) {
+// Obtained directly from this process at approval time. The helper must not
+// re-read its client policy from a replaceable application directory.
+char *hb_tun_core_hash(void) {
     @autoreleasepool {
-        if (geteuid() == 0 || getuid() != geteuid()) return false;
-        NSString *team = HBSigningTeam(HB_TUN_CORE_ID);
+        if (geteuid() == 0 || getuid() != geteuid()) return NULL;
         NSString *bundle = HBBundle();
-        if (!team || !bundle) return false;
-        NSString *plist = [bundle stringByAppendingPathComponent:@"Contents/Library/LaunchDaemons/" HB_TUN_PLIST];
-        return [[NSFileManager defaultManager] fileExistsAtPath:plist] &&
-            HBPeerRequirement(team, HB_TUN_APP_ID, bundle) != nil &&
-            HBPeerRequirement(team, HB_TUN_HELPER_ID, [bundle stringByAppendingPathComponent:HB_TUN_HELPER]) != nil;
+        if (![bundle.pathExtension isEqualToString:@"app"] ||
+            !HBFileHash(bundle, HB_TUN_APP_ID, kSecCSCheckNestedCode) ||
+            !bundleHash(bundle, HB_TUN_HELPER, HB_TUN_HELPER_ID)) return NULL;
+        NSString *hash = coreHash(bundle);
+        return hash ? strdup(hash.UTF8String) : NULL;
     }
 }
 
 void *hb_tun_connect(void) {
     @autoreleasepool {
-        NSString *requirement = HBPeerRequirement(HBSigningTeam(HB_TUN_CORE_ID), HB_TUN_HELPER_ID,
-            [HBBundle() stringByAppendingPathComponent:HB_TUN_HELPER]);
+        NSString *bundle = HBBundle();
+        NSString *helperHash = bundleHash(bundle, HB_TUN_HELPER, HB_TUN_HELPER_ID);
+        NSString *requirement = HBPeerRequirement(HB_TUN_HELPER_ID, helperHash);
         if (!requirement) return NULL;
         HBTunClient *client = [HBTunClient new];
-        client.coreHash = codeHash(nil);
-        client.helperHash = codeHash([HBBundle() stringByAppendingPathComponent:HB_TUN_HELPER]);
-        if (!hb_tun_current((__bridge void *)client)) return NULL;
+        client.coreHash = coreHash(bundle);
+        client.helperHash = helperHash;
+        if (!client.coreHash) return NULL;
         xpc_connection_t peer = xpc_connection_create_mach_service(HB_TUN_LABEL, NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
         if (!peer) return NULL;
         if (xpc_connection_set_peer_code_signing_requirement(peer, requirement.UTF8String)) {

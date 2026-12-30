@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Usage: scripts/build_desktop_macos.sh [--version X.Y.Z] [--arch arm64] [--core-only]"
       echo "Build the macOS app, ZIP, DMG and checksums in desktop/dist."
-      echo "Developer ID signing, Network Extension profiles and notarization are configured in docs/macos.md."
+      echo "Only local Apple Silicon code seals are used. No signing identity or profile is needed."
       exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -37,10 +37,6 @@ if [[ "$ARCH" != arm64 || "$(uname -s)-$(uname -m)" != Darwin-arm64 ]]; then
 fi
 
 export MACOSX_DEPLOYMENT_TARGET=13.0 HACBOX_APP_VERSION="$VERSION"
-if [[ -n "${HACBOX_MACOS_NOTARY_PROFILE:-}" && "${HACBOX_MACOS_SIGN_IDENTITY:--}" == "-" ]]; then
-  echo "Notarization requires HACBOX_MACOS_SIGN_IDENTITY." >&2
-  exit 1
-fi
 # A release can link successfully but still require a newer macOS than
 # Info.plist advertises. Check every executable, including the CGO core.
 verify_target() {
@@ -91,7 +87,7 @@ CONTENTS="$APP/Contents"
 RES="$CONTENTS/Resources"
 BIN="$CONTENTS/MacOS"
 TUN_HELPER="$CONTENTS/Library/LaunchServices/hacbox-tun-helper"
-mkdir -p "$BIN" "$RES/rulesets" "$RES/licenses" "$CONTENTS/Library/"{LaunchAgents,LaunchDaemons,LaunchServices}
+mkdir -p "$BIN" "$RES/rulesets" "$RES/licenses" "$CONTENTS/Library/"{LaunchAgents,LaunchServices}
 (
   cd "$ROOT/core-daemon"
   export GOOS=darwin GOARCH=arm64 CGO_ENABLED=1
@@ -120,12 +116,10 @@ cp "$ROOT"/{LICENSE,NOTICE} "$ROOT/app/src/main/assets/licenses/ss-plugins.txt" 
 cp "$DESKTOP/installer/macos/Info.plist" "$CONTENTS/"
 cp -R "$DESKTOP/installer/macos"/*.lproj "$RES/"
 cp "$DESKTOP/installer/macos/com.hacrubin.hacbox.login.plist" "$CONTENTS/Library/LaunchAgents/"
-cp "$DESKTOP/installer/macos/com.hacrubin.hacbox.tun.plist" "$CONTENTS/Library/LaunchDaemons/"
 plutil -replace CFBundleShortVersionString -string "$SHORT_VERSION" "$CONTENTS/Info.plist"
 plutil -replace HacBoxVersion -string "$VERSION" "$CONTENTS/Info.plist"
 plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist" "$CONTENTS"/Library/LaunchAgents/*.plist \
-  "$CONTENTS"/Library/LaunchDaemons/*.plist \
   "$DESKTOP/installer/macos/HacBox.entitlements" "$RES"/*.lproj/InfoPlist.strings
 
 ICONSET="$WORK/HacBox.iconset"
@@ -141,76 +135,23 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$RES/HacBox.icns"
 
-# Sign nested code first. A local ad-hoc signature is not Developer ID notarization.
-SIGN=(--force --sign "${HACBOX_MACOS_SIGN_IDENTITY:--}")
-if [[ "${HACBOX_MACOS_SIGN_IDENTITY:--}" != "-" ]]; then
-  SIGN+=(--options runtime --timestamp)
-fi
+# One build for local use, CI and releases. Apple Silicon requires a code
+# seal for native executables. "-" uses no certificate, team or timestamp.
 verify_target "$BIN/HacBox"
 verify_target "$BIN/hacbox-cli"
 verify_target "$TUN_HELPER"
 verify_target "$BIN/hacbox-update"
-codesign "${SIGN[@]}" --identifier com.hacrubin.hacbox.core "$BIN/hacbox-core"
-codesign "${SIGN[@]}" --identifier com.hacrubin.hacbox.cli "$BIN/hacbox-cli"
-codesign "${SIGN[@]}" --identifier com.hacrubin.hacbox.tun "$TUN_HELPER"
-codesign "${SIGN[@]}" --identifier com.hacrubin.hacbox.update "$BIN/hacbox-update"
-bash "$DESKTOP/installer/macos/transparent/build.sh" "$APP" arm64 "$WORK/host.entitlements"
-EXT=com.hacrubin.hacbox.transparent
-if [[ -d "$CONTENTS/Library/SystemExtensions" ]]; then
-  verify_target "$CONTENTS/Library/SystemExtensions/$EXT.systemextension/Contents/MacOS/$EXT"
-fi
-codesign "${SIGN[@]}" --entitlements "$WORK/host.entitlements" "$APP"
+codesign --force --sign - --options runtime --identifier com.hacrubin.hacbox.core "$BIN/hacbox-core"
+codesign --force --sign - --identifier com.hacrubin.hacbox.cli "$BIN/hacbox-cli"
+codesign --force --sign - --options runtime --identifier com.hacrubin.hacbox.tun "$TUN_HELPER"
+codesign --force --sign - --options runtime --identifier com.hacrubin.hacbox.update "$BIN/hacbox-update"
+codesign --force --sign - --entitlements "$DESKTOP/installer/macos/HacBox.entitlements" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
-if [[ "${HACBOX_MACOS_SIGN_IDENTITY:--}" != "-" ]]; then
-  # Match the Developer ID requirement used by the app and its XPC peers.
-  # A valid signature from a different team cannot run these components.
-  TEAM="$(codesign -dvv "$APP" 2>&1 | awk -F= '$1=="TeamIdentifier" {print $2}')"
-  if [[ ! "$TEAM" =~ ^[A-Z0-9]{10}$ ]]; then
-    echo "No Developer ID team in the signed HacBox app." >&2
-    exit 1
-  fi
-  REQ='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
-  REQ="$REQ and certificate leaf[subject.OU] = \"$TEAM\""
-  codesign --verify --strict -R="$REQ" "$APP" "$BIN/hacbox-core" "$BIN/hacbox-cli" "$BIN/hacbox-update" "$TUN_HELPER"
-  if [[ -d "$CONTENTS/Library/SystemExtensions" ]]; then
-    PROFILE_TEAM="$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb"))["com.apple.developer.team-identifier"])' "$WORK/host.entitlements")"
-    if [[ "$TEAM" != "$PROFILE_TEAM" ]]; then
-      echo "The signing identity and Network Extension profiles belong to different teams." >&2
-      exit 1
-    fi
-    codesign --verify --strict -R="$REQ" "$CONTENTS/Library/SystemExtensions/$EXT.systemextension"
-  fi
-fi
-
-notarize_and_staple() {
-  xcrun notarytool submit "$1" --keychain-profile "$HACBOX_MACOS_NOTARY_PROFILE" --wait
-  xcrun stapler staple "$2"
-  xcrun stapler validate "$2"
-}
-
-# Keep AppleDouble metadata outside the app's sealed resources in both archives.
-archive_app() {
-  ditto -c -k --sequesterRsrc --keepParent "$APP" "$1"
-}
-
-if [[ -n "${HACBOX_MACOS_NOTARY_PROFILE:-}" ]]; then
-  archive_app "$WORK/submit.zip"
-  notarize_and_staple "$WORK/submit.zip" "$APP"
-  codesign --verify --deep --strict --verbose=2 "$APP"
-  spctl --assess --type execute --verbose=2 "$APP"
-fi
 
 BASE="HacBox-v$VERSION-macos-$ARCH"
-archive_app "$WORK/$BASE.zip"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$WORK/$BASE.zip"
 ln -s /Applications "$WORK/image/Applications"
 hdiutil create -quiet -volname HacBox -srcfolder "$WORK/image" -format UDZO "$WORK/$BASE.dmg"
-if [[ "${HACBOX_MACOS_SIGN_IDENTITY:--}" != "-" ]]; then
-  codesign --force --sign "$HACBOX_MACOS_SIGN_IDENTITY" --timestamp "$WORK/$BASE.dmg"
-  codesign --verify --verbose=2 "$WORK/$BASE.dmg"
-fi
-if [[ -n "${HACBOX_MACOS_NOTARY_PROFILE:-}" ]]; then
-  notarize_and_staple "$WORK/$BASE.dmg" "$WORK/$BASE.dmg"
-fi
 hdiutil verify -quiet "$WORK/$BASE.dmg"
 (
   cd "$WORK"

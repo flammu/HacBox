@@ -111,6 +111,9 @@ struct PrevProxyRetryState {
 
 struct UpdaterInner {
     state: DesktopUpdateState,
+    // A saved state.json is a download cache, never proof of release origin.
+    // Only entries returned by the validated feed/API during this process count.
+    mac_release: Option<(String, String)>,
     state_revision: u64,
     checking_active: bool,
     downloading_active: bool,
@@ -148,6 +151,7 @@ impl DesktopUpdater {
             state_path,
             inner: Arc::new(Mutex::new(UpdaterInner {
                 state: initial,
+                mac_release: None,
                 state_revision: 0,
                 checking_active: false,
                 downloading_active: false,
@@ -526,6 +530,9 @@ impl DesktopUpdater {
                     }
                     inner.proxy_retry_used_since_last_success = false;
                     inner.pending_proxy_retry = None;
+                    if self.config.target == DesktopTarget::MacOsArm64 {
+                        inner.mac_release = release_opt.as_ref().and_then(mac_release_digest);
+                    }
                 }
                 let Some(release) = release_opt else {
                     return self.update_state(true, |st| {
@@ -1249,6 +1256,29 @@ impl DesktopUpdater {
         })
     }
 
+    fn validate_mac_zip(&self, path: &Path, version: &str, sha: &str) -> Result<(), String> {
+        if path != self.ready_path(version, "update.zip")
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            || compare_semver(version, &self.config.current_version) != std::cmp::Ordering::Greater
+        {
+            return Err("macOS 更新包的路径、文件类型或版本无效".into());
+        }
+        let expected = (version.to_owned(), sha.to_owned());
+        if self.inner.lock().unwrap().mac_release.as_ref() == Some(&expected) {
+            return Ok(());
+        }
+        // A download may survive an app restart. Re-establish the digest from
+        // the normal trusted source instead of trusting the cached JSON and ZIP.
+        let port = (self.config.get_proxy_port)()?;
+        let release = self
+            .fetch_release(&CancelToken::new(), port, false)
+            .map_err(|e| format!("无法重新核对 macOS 更新包，请重试。{e}"))?;
+        if release.as_ref().and_then(mac_release_digest).as_ref() != Some(&expected) {
+            return Err("macOS 更新包与发布清单不一致，请重新检查更新".into());
+        }
+        Ok(())
+    }
+
     /// Re-verifies SHA-256 and delegates to the active OS `UpdateApplier`.
     pub fn install_and_restart(&self) -> Result<UpdateApplyOutcome, String> {
         let (pkg_path, expected_sha, target_version) = {
@@ -1292,6 +1322,19 @@ impl DesktopUpdater {
             self.update_state(false, |st| {
                 st.phase = DesktopUpdatePhase::Ready;
                 st.sha256_verified = Some(false);
+                st.error = Some(msg.clone());
+            });
+            return Err(msg);
+        }
+
+        if self.config.target == DesktopTarget::MacOsArm64
+            && pkg_path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            && let Err(msg) = self.validate_mac_zip(&pkg_path, &target_version, &expected_sha)
+        {
+            self.update_state(false, |st| {
+                st.phase = DesktopUpdatePhase::Ready;
                 st.error = Some(msg.clone());
             });
             return Err(msg);
@@ -1384,6 +1427,37 @@ impl DesktopUpdater {
             }
         }
     }
+}
+
+fn mac_release_digest(release: &DesktopReleaseInfo) -> Option<(String, String)> {
+    let asset = release.update_asset.as_ref()?;
+    let version = release.latest_version.trim_start_matches(['v', 'V']);
+    let tag = &release.latest_tag;
+    let name = &asset.name;
+    let sha = crate::trust::normalize_sha256(Some(&asset.sha256));
+    let file_version = name
+        .strip_prefix("HacBox-")
+        .and_then(|s| {
+            s.strip_suffix("-macos-arm64.zip")
+                .or_else(|| s.strip_suffix("-darwin-arm64.zip"))
+        })
+        .map(|s| s.trim_start_matches(['v', 'V']));
+    if sha.is_empty()
+        || release.prerelease
+        || file_version != Some(version)
+        || version != tag.trim_start_matches(['v', 'V'])
+        || version.is_empty()
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !crate::trust::is_trusted_release_download_url(&asset.download_url, None)
+        || asset.download_url
+            != format!(
+                "{}/download/{tag}/{name}",
+                crate::models::GITHUB_RELEASES_URL
+            )
+    {
+        return None;
+    }
+    Some((release.latest_version.clone(), sha))
 }
 
 fn parse_content_range(raw: &str) -> Option<(u64, u64)> {
@@ -1704,6 +1778,93 @@ mod tests {
             on_state_change: None,
             on_quit_for_update: None,
         }
+    }
+
+    #[test]
+    fn mac_zip_requires_a_live_release_digest_and_bundled_asset() {
+        let dir = temp_dir("mac-verified-zip");
+        let sha = sha256_hex(b"new archive");
+        let name = "HacBox-v0.3.5-macos-arm64.zip";
+        let url = format!("https://github.com/hacrubin/HacBox/releases/download/v0.3.5/{name}");
+        let feed = json!({
+            "schemaVersion": 1,
+            "desktop": { "darwin-arm64": {
+                "tag": "v0.3.5", "version": "0.3.5",
+                "assets": { "darwin-arm64-zip": {
+                    "name": name, "downloadUrl": url, "sha256": sha
+                }}
+            }}
+        });
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&hits);
+        let (origin, _) = spawn_mock_http_server(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            MockHttpResp::ok_json(feed.clone())
+        }));
+        let cfg = base_cfg(
+            &dir,
+            DesktopTarget::MacOsArm64,
+            Some(format!("{origin}/latest")),
+            format!("{origin}/api"),
+        );
+        let updater = DesktopUpdater::new(cfg.clone());
+        let mut release = updater.check(CheckOptions::default()).release.unwrap();
+        assert_eq!(
+            mac_release_digest(&release),
+            Some(("0.3.5".into(), sha.clone()))
+        );
+        let path = updater.ready_path("0.3.5", name);
+        fs::write(&path, b"new archive").unwrap();
+        updater.validate_mac_zip(&path, "0.3.5", &sha).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(
+            updater
+                .validate_mac_zip(&dir.join("other.zip"), "0.3.5", &sha)
+                .is_err()
+        );
+        assert!(updater.validate_mac_zip(&path, "0.2.9", &sha).is_err());
+        for bad in [
+            url.replace("hacrubin/", "other/"),
+            url.replace("/v0.3.5/", "/v0.3.6/"),
+            url.replace("/v0.3.5/", "/extra/v0.3.5/"),
+            url.replace("arm64.zip", "arm64.dmg"),
+        ] {
+            release.update_asset.as_mut().unwrap().download_url = bad;
+            assert!(mac_release_digest(&release).is_none());
+        }
+        let asset = release.update_asset.as_mut().unwrap();
+        asset.name = name.replace("0.3.5", "0.3.4");
+        asset.download_url = url.replace(name, &asset.name);
+        assert!(mac_release_digest(&release).is_none());
+
+        // A new process must not rely on a local state file that was edited
+        // alongside the archive, even when the two cached digests agree.
+        let cached = DesktopUpdater::new(cfg);
+        cached.validate_mac_zip(&path, "0.3.5", &sha).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        fs::write(&path, b"changed").unwrap();
+        let forged = sha256_hex(b"changed");
+        cached.update_state(false, |state| {
+            state.phase = DesktopUpdatePhase::Ready;
+            state.ready_file_path = path.to_string_lossy().into_owned();
+            state.target_version = "0.3.5".into();
+            state
+                .release
+                .as_mut()
+                .unwrap()
+                .update_asset
+                .as_mut()
+                .unwrap()
+                .sha256 = forged;
+        });
+        assert!(
+            cached
+                .install_and_restart()
+                .unwrap_err()
+                .contains("发布清单")
+        );
+        assert_eq!(cached.get_state().phase, DesktopUpdatePhase::Ready);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

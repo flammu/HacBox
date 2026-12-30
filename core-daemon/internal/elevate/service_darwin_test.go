@@ -12,28 +12,24 @@ import (
 
 func TestMacServiceApprovalAndRepair(t *testing.T) {
 	for _, tc := range []struct {
-		state                                       string
-		broken, supported, installed, ready, failed bool
+		installed, broken, ready bool
 	}{
-		{macUnregistered, false, true, false, false, false},
-		{macApprovalRequired, false, true, true, false, false},
-		{macEnabled, false, true, true, true, false},
-		{macEnabled, true, true, true, false, true},
-		{macMissing, false, false, false, false, true},
-		{"bad", false, false, false, false, true},
+		{false, false, false},
+		{true, false, true},
+		{true, true, false},
 	} {
 		s := model.PrivilegeStatus{TunReady: true, ServiceRunning: true, ServiceInstalled: true}
-		err := applyMacStatus(&s, tc.state, func() error {
-			if tc.state != macEnabled {
-				t.Fatalf("probed unapproved helper: %v", tc)
+		applyMacStatus(&s, tc.installed, func() error {
+			if !tc.installed {
+				t.Fatal("probed an uninstalled helper")
 			}
 			if tc.broken {
 				return errors.New("incompatible helper version")
 			}
 			return nil
 		})
-		if (err != nil) != tc.failed || s.TunSupported != tc.supported || s.ServiceInstalled != tc.installed || s.TunReady != tc.ready || s.ServiceRunning != tc.ready {
-			t.Fatalf("%+v got %+v; err=%v", tc, s, err)
+		if !s.TunSupported || s.ServiceInstalled != tc.installed || s.TunReady != tc.ready || s.ServiceRunning != tc.ready || (s.Message == "") != tc.ready {
+			t.Fatalf("%+v got %+v", tc, s)
 		}
 	}
 }

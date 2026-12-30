@@ -211,6 +211,10 @@ func TestPackagedMacOSUpdateArchive(t *testing.T) {
 	if err := validateExecutables(dir, app); err != nil {
 		t.Fatal(err)
 	}
+	version, err := exec.Command("/usr/bin/plutil", "-extract", "HacBoxVersion", "raw", filepath.Join(app, "Contents", "Info.plist")).Output()
+	if err != nil || !trustedApp(app, strings.TrimSpace(string(version)), false) || trustedApp(app, "wrong-version", false) {
+		t.Fatalf("local package failed the updater's identity or version checks: %v", err)
+	}
 	// Exercise the helper's own extractor, not just the ditto copy used by
 	// the desktop smoke test. The app must retain all sealed resources.
 	if log, err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app).CombinedOutput(); err != nil {

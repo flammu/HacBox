@@ -8,11 +8,11 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/mactun/protocol"
 )
 
-func TestIsolationBlocksXPCBeforeSignatureProbe(t *testing.T) {
+func TestIsolationBlocksXPCBeforeBundleProbe(t *testing.T) {
 	t.Setenv("HACBOX_ISOLATED_DESKTOP", "1")
-	previous := signedBundle
-	defer func() { signedBundle = previous }()
-	signedBundle = func() bool { t.Fatal("signature probe in isolated mode"); return true }
+	previous := validBundle
+	defer func() { validBundle = previous }()
+	validBundle = func() bool { t.Fatal("bundle probe in isolated mode"); return true }
 	if Supported() || Ping() == nil {
 		t.Fatal("isolated service probe")
 	}

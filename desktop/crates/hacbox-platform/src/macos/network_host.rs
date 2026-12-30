@@ -5,24 +5,24 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
-    fn hacbox_mac_tun_service(action: *const c_char) -> c_int;
     fn hacbox_transparent_main(action: *const c_char) -> c_int;
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum HostRequest {
-    Tun(&'static CStr),
     Transparent(&'static CStr),
     Invalid,
 }
 
 fn parse_request(args: &[OsString]) -> Option<HostRequest> {
     let flag = args.first()?.to_str()?;
-    let tun = match flag {
-        "--macos-tun-service" => true,
-        "--macos-transparent" => false,
+    match flag {
+        // The previous SMAppService entry point must never fall through to
+        // application launch. TUN is now managed by the user-session core.
+        "--macos-tun-service" => return Some(HostRequest::Invalid),
+        "--macos-transparent" => {}
         _ => return None,
-    };
+    }
     let [_, operation] = args else {
         return Some(HostRequest::Invalid);
     };
@@ -30,24 +30,19 @@ fn parse_request(args: &[OsString]) -> Option<HostRequest> {
         Some("status") => c"status",
         Some("install") => c"install",
         Some("uninstall") => c"uninstall",
-        Some("run") if !tun => c"run",
+        Some("run") => c"run",
         _ => return Some(HostRequest::Invalid),
     };
-    Some(if tun {
-        HostRequest::Tun(op)
-    } else {
-        HostRequest::Transparent(op)
-    })
+    Some(HostRequest::Transparent(op))
 }
 
 /// Must run on the main thread before the single-instance guard or Rune.
-/// The native entry points additionally validate the calling process.
+/// The native entry point additionally validates the calling process.
 pub fn dispatch_network_host() -> Option<i32> {
     let request = parse_request(&std::env::args_os().skip(1).collect::<Vec<_>>())?;
-    // SAFETY: only static NUL-terminated literals reach either entry point.
+    // SAFETY: only static NUL-terminated literals reach the entry point.
     Some(unsafe {
         match request {
-            HostRequest::Tun(action) => hacbox_mac_tun_service(action.as_ptr()),
             HostRequest::Transparent(action) => hacbox_transparent_main(action.as_ptr()),
             HostRequest::Invalid => 2,
         }
@@ -108,7 +103,7 @@ mod tests {
         assert_eq!(parse(&["--login"]), None);
         assert_eq!(
             parse(&["--macos-tun-service", "status"]),
-            Some(HostRequest::Tun(c"status"))
+            Some(HostRequest::Invalid)
         );
         assert_eq!(
             parse(&["--macos-transparent", "run"]),

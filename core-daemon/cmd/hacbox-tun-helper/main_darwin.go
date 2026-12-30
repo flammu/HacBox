@@ -1,7 +1,7 @@
 //go:build cgo
 
-// LaunchDaemon for the HacBox TUN. There is no CLI, shell, configuration file,
-// or network listener here. Only a verified local core may request a lease.
+// launchd supplies the approved user's UID and the exact core cdhash from a
+// root-owned job. Only that local core may request a TUN lease.
 package main
 
 /*
@@ -10,7 +10,7 @@ package main
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdbool.h>
-bool hb_tun_listen(int version, int release, int max_payload);
+bool hb_tun_listen(int version, int release, int max_payload, unsigned int uid, const char *core_hash);
 */
 import "C"
 
@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 	"unsafe"
@@ -28,14 +29,21 @@ import (
 var sessions = protocol.Server{Open: openDevice}
 
 func main() {
-	if os.Geteuid() != 0 || len(os.Args) != 1 {
+	if os.Geteuid() != 0 || os.Getppid() != 1 || len(os.Args) != 3 {
 		fmt.Fprintln(os.Stderr, "HacBox TUN must be launched by its registered LaunchDaemon.")
 		os.Exit(1)
 	}
+	uid, err := strconv.ParseUint(os.Args[1], 10, 32)
+	if err != nil || uid == 0 || uid == 0xffffffff {
+		fmt.Fprintln(os.Stderr, "Invalid TUN service owner.")
+		os.Exit(1)
+	}
+	hash := C.CString(os.Args[2])
+	defer C.free(unsafe.Pointer(hash))
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, os.Interrupt)
-	if !bool(C.hb_tun_listen(protocol.Version, protocol.Release, protocol.MaxPayload)) {
-		fmt.Fprintln(os.Stderr, "Cannot register the signed HacBox TUN XPC listener.")
+	if !bool(C.hb_tun_listen(protocol.Version, protocol.Release, protocol.MaxPayload, C.uint(uid), hash)) {
+		fmt.Fprintln(os.Stderr, "Cannot register the HacBox TUN XPC listener.")
 		os.Exit(1)
 	}
 	const idle = 90 * time.Second

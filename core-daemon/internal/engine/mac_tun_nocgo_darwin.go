@@ -12,5 +12,5 @@ import (
 )
 
 func newMacTunInbound(context.Context, adapter.Router, log.ContextLogger, string, option.TunInboundOptions) (adapter.Inbound, error) {
-	return nil, errors.New("the signed macOS TUN helper requires a cgo build")
+	return nil, errors.New("the macOS TUN helper requires a cgo build")
 }

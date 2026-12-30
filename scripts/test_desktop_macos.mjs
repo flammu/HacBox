@@ -20,33 +20,24 @@ async function verifyArm64(file) {
   const {stdout} = await execute('/usr/bin/lipo', ['-archs', file])
   assert.equal(stdout.trim(), 'arm64', file)
 }
-await verifyArm64(bin('HacBox'))
 for (const [file, id] of [
-  [bin('hacbox-core'), 'core'],
-  [bin('hacbox-update'), 'update'],
-  [bin('hacbox-cli'), 'cli'],
-  [join(contents, 'Library/LaunchServices/hacbox-tun-helper'), 'tun']
+  [bin('HacBox'), 'com.hacrubin.hacbox'],
+  [bin('hacbox-core'), 'com.hacrubin.hacbox.core'],
+  [bin('hacbox-update'), 'com.hacrubin.hacbox.update'],
+  [bin('hacbox-cli'), 'com.hacrubin.hacbox.cli'],
+  [join(contents, 'Library/LaunchServices/hacbox-tun-helper'), 'com.hacrubin.hacbox.tun']
 ]) {
   await verifyArm64(file)
-  const {stderr} = await execute('/usr/bin/codesign', ['--display', '--verbose=2', file])
-  assert.ok(stderr.includes('Identifier=com.hacrubin.hacbox.' + id + '\n'), file)
+  const {stderr} = await execute('/usr/bin/codesign', ['--display', '--verbose=4', file])
+  assert.ok(stderr.includes('Identifier=' + id + '\n'), file)
+  assert.match(stderr, /^Signature=adhoc$/m, file)
   await execute('/usr/bin/codesign', ['--verify', '--strict', file])
 }
-const plist = join(contents, 'Library/LaunchDaemons/com.hacrubin.hacbox.tun.plist')
-const program = execFileSync('/usr/bin/plutil', ['-extract', 'BundleProgram', 'raw', plist], {encoding: 'utf8'}).trim()
-assert.equal(program, 'Contents/Library/LaunchServices/hacbox-tun-helper')
-assert.equal(execFileSync('/usr/bin/plutil', ['-extract', 'ProgramArguments.0', 'raw', plist], {encoding: 'utf8'}).trim(), 'hacbox-tun-helper')
-assert.equal(execFileSync('/usr/bin/plutil', ['-extract', 'Label', 'raw', plist], {encoding: 'utf8'}).trim(), 'com.hacrubin.hacbox.tun')
-const extension = join(contents, 'Library/SystemExtensions/com.hacrubin.hacbox.transparent.systemextension')
-if (existsSync(extension)) {
-  await verifyArm64(join(extension, 'Contents/MacOS/com.hacrubin.hacbox.transparent'))
-  const {stderr} = await execute('/usr/bin/codesign', ['--display', '--verbose=2', extension])
-  assert.match(stderr, /^Identifier=com\.hacrubin\.hacbox\.transparent$/m)
-  await execute('/usr/bin/codesign', ['--verify', '--strict', extension])
-  for (const root of [contents, join(extension, 'Contents')]) {
-    assert.ok(statSync(join(root, 'embedded.provisionprofile')).size > 0)
-  }
-}
+// The system daemon is generated after approval. Never bundle a job
+// pointing launchd at the writable app, or a non-provisioned extension.
+assert.ok(!existsSync(join(contents, 'Library/LaunchDaemons')))
+assert.ok(!existsSync(join(contents, 'Library/SystemExtensions')))
+assert.ok(!existsSync(join(contents, 'embedded.provisionprofile')))
 for (const file of ['rulesets/geosite-cn.srs', 'sb-dashboard/index.html', 'HacBox.icns', 'licenses/LICENSE', 'licenses/NOTICE']) {
   assert.ok(statSync(join(contents, 'Resources', file)).size > 0, file)
 }
@@ -198,7 +189,7 @@ try {
     await assert.rejects(execute(bin('HacBox'), [flag, 'invalid'], {env: isolated, timeout: 10000}), {code: 2})
   }
   // A direct launch cannot initiate an update. The helper must require
-  // the signed parent and must never accept an externally supplied target.
+  // its own bundled parent and must never accept an externally supplied target.
   const update = JSON.parse(execFileSync(bin('hacbox-update'), ['--apply'], {
     input: '{}\n', encoding: 'utf8', timeout: 10000, env: isolated
   }))

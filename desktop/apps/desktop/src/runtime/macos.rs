@@ -74,7 +74,15 @@ impl RuntimeController {
         };
         if install && !ready {
             self.app_handle.update(|st, _| {
-                st.push_toast(ToastTone::Warning, st.strings().macos_approval);
+                let s = st.strings();
+                st.push_toast(
+                    ToastTone::Warning,
+                    if transparent {
+                        s.macos_approval
+                    } else {
+                        s.macos_tun_repair_hint
+                    },
+                );
             });
         } else if matches!(
             action,

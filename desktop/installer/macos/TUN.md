@@ -2,28 +2,28 @@
 
 ## 安装和升级
 
-使用 macOS 13 或更高版本。将经过 Apple 公证的完整 `HacBox.app` 放入“应用程序”，以当前登录用户身份打开。Apple 的 [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice) 负责注册应用包内的 LaunchDaemon。
+在 macOS 13 或更高版本的 Apple Silicon Mac 上，将完整的 `HacBox.app` 放入“应用程序”，以当前登录用户身份打开。所有安装包都包含 TUN 助手。使用本地代理或系统代理时无需安装该服务。
 
 1. 进入 HacBox 的“设置 → 系统与性能 → TUN 后台服务”，选择“安装并授权”。
-2. 在系统设置中找到“通用”下的登录项，按提示由管理员批准 HacBox 在后台运行。不同系统版本的面板名称略有差异。
-3. 回到 HacBox 刷新权限状态。显示“已就绪”后，关闭透明代理，启用 TUN 并连接。
-4. 更新前先断开并关闭 TUN，退出旧版本和后台核心。替换完整应用后打开新版本，刷新权限状态。若服务尚未就绪，选择“重新注册”。应用会等待旧服务退出，再注册新版本。遇到签名身份变化时，先用旧版界面移除原服务。
-5. 要卸载服务，关闭 TUN，在同一设置行选择“移除”。确认移除后再删除应用。
+2. 在 macOS 对话框中完成管理员授权。若 macOS 另行提示检查后台项目，请在系统设置中确认。
+3. 回到 HacBox 刷新权限状态。显示“已就绪”后启用 TUN 并连接。
+4. 应用更新只替换应用包。核心或助手变化后，请关闭 TUN 并选择“重新授权”，再恢复连接。若旧版曾用 SMAppService 注册同名服务，请先在旧版中移除它。
+5. 要卸载服务，关闭 TUN，在同一设置行选择“移除”并确认管理员授权。移除成功后再删除应用。
 
-注册和移除从桌面设置发起。无需以管理员身份启动界面或核心，也没有供用户注册服务的 CLI 命令。临时签名构建、独立二进制和使用 `--data-dir` 隔离启动的桌面实例无法申请或使用这项权限。
+界面和核心始终以普通用户身份运行。独立二进制和使用 `--data-dir` 隔离启动的桌面实例无法申请或使用这项权限。
 
 ## 构建和权限边界
 
-按照 [macOS 构建说明](../../../docs/macos.md) 使用 `scripts/build_desktop_macos.sh`。正式分发需要同一团队的 Developer ID Application 签名和 Apple 公证。构建脚本读取 `HACBOX_MACOS_SIGN_IDENTITY` 和 `HACBOX_MACOS_NOTARY_PROFILE`。TUN 独立于[按应用透明代理扩展](transparent/README.md)。
+[构建脚本](../../../docs/macos.md)只使用本机临时签名，不需要 Developer ID、Apple 公证或 Network Extension。安装时，核心调用 macOS 管理员授权对话框，系统执行内置的固定安装脚本。应用不接收或保存管理员密码。
 
-| 应用包内路径 | 用途 |
+| 路径 | 用途 |
 | --- | --- |
-| `Contents/MacOS/HacBox` | 主应用，标识为 `com.hacrubin.hacbox`，验证发起请求的核心并管理 SMAppService |
-| `Contents/MacOS/hacbox-core` | 当前用户的 sing-box 核心，标识为 `com.hacrubin.hacbox.core` |
-| `Contents/Library/LaunchDaemons/com.hacrubin.hacbox.tun.plist` | 通过 BundleProgram 指向包内服务，由 launchd 按需启动 |
-| `Contents/Library/LaunchServices/hacbox-tun-helper` | 标识为 `com.hacrubin.hacbox.tun` 的特权服务，仅管理一个连接所属的隧道 |
+| `Contents/MacOS/hacbox-core` | 应用内的普通用户核心，负责请求授权和使用隧道 |
+| `Contents/Library/LaunchServices/hacbox-tun-helper` | 应用内的服务源文件，复制后复核 SHA-256 和本地签名 |
+| `/Library/PrivilegedHelperTools/com.hacrubin.hacbox.tun` | root 持有的服务副本，按需运行 |
+| `/Library/LaunchDaemons/com.hacrubin.hacbox.tun.plist` | 系统级 launchd 配置，记录固定服务路径、获准用户 UID 和核心代码目录哈希 |
 
-双方通过 [XPC 对端签名要求](https://developer.apple.com/documentation/xpc/xpc_connection_set_peer_code_signing_requirement(_:_:)) 校验签名团队、标识和已安装二进制的代码目录哈希。服务只接受当前控制台用户的请求。它只接收 MTU、IPv6 开关、严格路由开关和有限数量的旁路网段，不读取用户配置文件，不运行外部命令。
+管理员授权只适用于安装时的核心和用户。核心与服务通过 [XPC 对端要求](https://developer.apple.com/documentation/xpc/xpc_connection_set_peer_code_signing_requirement(_:_:)) 核对标识和代码目录哈希，核心还检查服务以 root 身份运行。服务只接受获准用户在当前控制台发起的请求。它只接收 MTU、IPv6 开关、严格路由开关和有限数量的旁路网段，不读取用户配置文件，不运行外部命令。
 
 ## 网络行为与限制
 
@@ -36,7 +36,7 @@
 
 ## 验收
 
-在仓库根目录运行以下检查。它们使用模拟设备、内存中的路由消息和只读事件订阅，无需管理员权限。
+在仓库根目录运行以下检查。它们使用临时安装目录、模拟设备、内存中的路由消息和只读事件订阅，无需管理员权限。
 
 ```sh
 cd core-daemon
@@ -44,7 +44,7 @@ go test -race ./cmd/hacbox-tun-helper ./internal/mactun/... ./internal/elevate
 go test ./internal/engine ./internal/rpc -run 'Test(MacTunnel|DarwinGateway|IPv6OnlyDoesNotPrematurelyRecoverOrThrash|RoutePause|ConsecutiveSuspendResume)'
 ```
 
-实机验收需要可恢复的专用测试网络和已签名、公证的发行包。使用 Apple Silicon Mac 进行测试。下列命令仅读取本机状态，可在连接前、连接中和断开后对比输出。其他 VPN 的 `utun` 编号可能变化，请按地址识别 HacBox 接口。
+实机验收需要可恢复的专用测试网络和完整的应用包。使用 Apple Silicon Mac 进行测试。下列命令仅读取本机状态，可在连接前、连接中和断开后对比输出。其他 VPN 的 `utun` 编号可能变化，请按地址识别 HacBox 接口。
 
 ```sh
 ifconfig
@@ -57,4 +57,4 @@ scutil --dns
 2. 对比开启和关闭 IPv6 的结果。用受控测试域名和目标验证系统解析、TCP、UDP、局域网旁路以及按应用路由。检查默认网关未被替换。
 3. 使用预先配置的冲突网络检验拒绝启动和回滚。检查原有 VPN 路由、用户 DNS 和其他域名规则得到保留。
 4. 验证关闭窗口保留连接、后台重新接入、睡眠唤醒、切换 Wi-Fi、切换登录用户及核心异常退出。复核没有遗留 HacBox 接口或解析器。
-5. 在服务获准后撤销批准，验证旧租约回收。完成一次应用升级、重新注册和移除，确认旧服务不能继续接收新版请求。
+5. 升级到核心已变化的应用，确认旧服务无法接收新版请求。完成重新授权和移除，检查服务文件及后台任务已清理。

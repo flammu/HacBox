@@ -53,6 +53,7 @@ node scripts/test_macos_network.mjs "$app/Contents/MacOS/hacbox-core"
   export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
   export HOME="$WORK/home"
   mkdir "$HOME"
-  cargo test --locked -p hacbox-core-client packaged_macos_background
+  # Match the workspace test feature set so Cargo reuses the same Rune build.
+  cargo test --locked --workspace packaged_macos_background
   test ! -e "$HOME/Library/Application Support/HacBox/macos-proxy.json"
 )

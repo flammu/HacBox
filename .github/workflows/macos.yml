@@ -6,6 +6,10 @@ on:
     branches: ['**']
     paths:
       - '.github/workflows/macos.yml'
+      - '.github/actions/sing-box-dashboard/action.yml'
+      - 'scripts/fetch_singbox_dashboard.mjs'
+      - 'desktop/Cargo.toml'
+      - 'desktop/scripts/sync-rune-patch.sh'
       # Leave unrelated pushes to the project's existing manual CI.
       - 'desktop/installer/macos/**'
       - 'desktop/crates/hacbox-platform/**'
@@ -41,6 +45,12 @@ on:
 permissions:
   contents: read
 
+# Only supersede earlier checks of the same branch. A reusable release
+# inherits its caller's event, which can also be a push.
+concurrency:
+  group: macos-desktop-${{ github.event_name == 'push' && inputs.release_tag == '' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && inputs.release_tag == '' }}
+
 jobs:
   macos:
     name: Build and test macOS (Apple Silicon)
@@ -50,15 +60,16 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       HACBOX_VERSION: ${{ inputs.release_tag }}
+      HACBOX_CARGO_PROFILE: ${{ github.event_name == 'push' && inputs.release_tag == '' && 'macos-ci' || 'release-thin' }}
       RUNE_LOGIN_ITEM: memory
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.build_ref || inputs.release_tag || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
           # The signing machine uses only its own local build caches.
@@ -77,19 +88,25 @@ jobs:
       - name: Compile and test the Network Extension without registering it
         run: |
           bash desktop/installer/macos/transparent/build.sh --check
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
+          package-manager-cache: false
       - name: Check platform packaging and update feeds
         run: node --test scripts/test_release_assets.mjs scripts/test_update_feed.mjs
-      - uses: actions/cache@v4
+      # Rune is a patched path dependency. Restoring target alone leaves a
+      # newer Rune checkout and invalidates every crate that depends on it.
+      - name: Cache Cargo dependencies, patched Rune and build outputs
+        uses: actions/cache@v6
         if: inputs.release_tag == '' || vars.HACBOX_MACOS_SIGNED_RELEASE != 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            desktop/.rune-patched
             desktop/target
-          key: macos-arm64-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml', 'desktop/patches/*.patch') }}
+          key: macos-arm64-${{ env.HACBOX_CARGO_PROFILE }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/rust-toolchain.toml', 'desktop/scripts/sync-rune-patch.sh', 'desktop/patches/*.patch') }}
+          restore-keys: macos-arm64-${{ env.HACBOX_CARGO_PROFILE }}-
       - name: Check Rust workspace with pinned toolchain
         working-directory: desktop
         run: |
@@ -101,9 +118,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           tags="http2legacy,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
-          (cd core-shared && go test -tags "$tags" ./...)
-          (cd core-daemon && go test -tags "$tags" ./...)
+          # Match the packaged core's -trimpath so both builds share dependencies.
+          (cd core-shared && go test -trimpath -tags "$tags" ./...)
+          (cd core-daemon && go test -trimpath -tags "$tags" ./...)
+      - name: Cache the pinned dashboard and subset fonts
+        id: dashboard
+        if: inputs.release_tag == ''
+        uses: actions/cache@v6
+        with:
+          path: desktop/resources/sb-dashboard
+          key: macos-dashboard-${{ hashFiles('scripts/fetch_singbox_dashboard.mjs', '.github/actions/sing-box-dashboard/action.yml') }}
       - name: Fetch bundled sing-box dashboard
+        if: steps.dashboard.outputs.cache-hit != 'true'
         uses: ./.github/actions/sing-box-dashboard
         with:
           dest: desktop/resources/sb-dashboard
@@ -140,7 +166,7 @@ jobs:
           PY
       - name: Stage packages for the release workflow
         if: inputs.release_tag != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hacbox-desktop-macos-arm64
           path: |

@@ -839,6 +839,8 @@ type masqueTunnel struct {
 	closed      chan struct{}
 	closeOnce   sync.Once
 	cleanupDone chan struct{}
+	icmpQueue   chan []byte
+	readers     sync.WaitGroup
 }
 
 func initMasqueStack(t *masqueTunnel, addrs []netip.Prefix) error {
@@ -862,12 +864,16 @@ func initMasqueStack(t *masqueTunnel, addrs []netip.Prefix) error {
 			protoAddr.Protocol = ipv6.ProtocolNumber
 		}
 		if gErr := ipStack.AddProtocolAddress(tun.DefaultNIC, protoAddr, stack.AddressProperties{}); gErr != nil {
-			ipStack.Close()
+			ipStack.Destroy()
 			return E.New("masque: add local address ", prefix, ": ", gErr.String())
 		}
 	}
 	t.cleanupDone = make(chan struct{})
 	t.ipStack = ipStack
+	if t.useDatagrams {
+		t.icmpQueue = make(chan []byte, 8)
+		t.readers.Go(t.receiveICMP)
+	}
 	return nil
 }
 
@@ -896,9 +902,9 @@ func newMasqueH3Tunnel(
 	}
 
 	if useDatagrams {
-		go t.readDatagramLoop()
+		t.readers.Go(t.readDatagramLoop)
 	}
-	go t.readCapsuleLoop()
+	t.readers.Go(t.readCapsuleLoop)
 	go func() {
 		<-quicConn.Context().Done()
 		t.close()
@@ -930,7 +936,7 @@ func newMasqueH2Tunnel(
 	if err := initMasqueStack(t, addrs); err != nil {
 		return nil, err
 	}
-	go t.readH2CapsuleLoop()
+	t.readers.Go(t.readH2CapsuleLoop)
 	return t, nil
 }
 
@@ -979,7 +985,9 @@ func (t *masqueTunnel) shutdown() {
 		_ = t.quicTr.Close()
 		_ = t.packetConn.Close()
 	}
-	t.ipStack.Close()
+	// Readers request shutdown without waiting for themselves.
+	t.readers.Wait()
+	t.ipStack.Destroy()
 }
 
 func (t *masqueTunnel) readDatagramLoop() {
@@ -993,7 +1001,7 @@ func (t *masqueTunnel) readDatagramLoop() {
 }
 
 func (t *masqueTunnel) readCapsuleLoop() {
-	defer t.close()
+	defer t.requestClose()
 	parser := http3.NewCapsuleParser(t.reqStream)
 	for {
 		ct, r, err := parser.Next()
@@ -1011,7 +1019,7 @@ func (t *masqueTunnel) readCapsuleLoop() {
 }
 
 func (t *masqueTunnel) readH2CapsuleLoop() {
-	defer t.close()
+	defer t.requestClose()
 	reader := quicvarint.NewReader(t.h2Reader)
 	for {
 		capsuleType, err := quicvarint.Read(reader)
@@ -1052,6 +1060,29 @@ func (t *masqueTunnel) handleIncomingPayload(raw []byte) {
 		return
 	}
 	t.deliverIPPacket(raw[n:])
+}
+
+// Packet-too-big delivery can reenter the TCP endpoint locked by WritePackets.
+// Never wait here: a burst may drop duplicate hints, just like network ICMP.
+func (t *masqueTunnel) queueICMP(pkt []byte) {
+	select {
+	case t.icmpQueue <- pkt:
+	default:
+	}
+}
+
+func (t *masqueTunnel) receiveICMP() {
+	for {
+		select {
+		case <-t.closed:
+			return
+		case pkt := <-t.icmpQueue:
+			if !t.active() {
+				return
+			}
+			t.deliverIPPacket(pkt)
+		}
+	}
 }
 
 func (t *masqueTunnel) deliverIPPacket(pkt []byte) {
@@ -1290,7 +1321,7 @@ func (t *masqueTunnel) sendIPPacket(raw []byte) error {
 				usableMTU = len(pkt) - 1
 			}
 			if icmp := buildICMPPacketTooBig(raw, usableMTU); len(icmp) > 0 {
-				t.deliverIPPacket(icmp)
+				t.queueICMP(icmp)
 			}
 			return nil
 		}

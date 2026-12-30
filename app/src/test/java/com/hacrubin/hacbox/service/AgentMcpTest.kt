@@ -685,6 +685,24 @@ class AgentMcpTest {
         assertEquals(snap, store.load(id, "control"))
     }
 
+    @Test fun failedRestoreDoesNotPublishOrEvictAnUndoSnapshot() {
+        val store = AgentAuditStore(temp.root)
+        val snap = AgentSnapshot(tags = emptyList())
+        repeat(20) { store.save("agent/routing/ruleMove", "control", snap) }
+        val before = store.list("control")
+        val keep = before.last().snapshotId
+        fun prepare() = store.save("agent/rollback/apply", "control", snap, keep = keep, pending = true)
+        val failed = prepare()
+        assertEquals(before, store.list("control"))
+        store.finishRestore(failed, keep, false)
+        assertEquals(before, store.list("control"))
+        val success = prepare()
+        store.finishRestore(success, keep, true)
+        assertEquals(20, store.list("control").size)
+        assertEquals(snap, store.load(success, "control"))
+        assertEquals(snap, store.load(keep, "control"))
+    }
+
     @Test fun ruleSetSnapshotPreservesAndRestoresSourceStamp() {
         val store = AgentAuditStore(temp.root)
         val ruleDir = File(temp.root, "rulesets").apply { mkdirs() }

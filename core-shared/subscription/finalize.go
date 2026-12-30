@@ -56,6 +56,10 @@ func FinalizeFullBundle(b *ParsedBundle, previous []topology.ProfileInput) error
 		}
 	}
 	PruneBrokenDetourNodes(b)
+	// Provider expansion and dependency pruning can change the first usable member.
+	if b.unmappedRuleSet != 0 && mayRouteDirect(b, len(b.Rules), true) {
+		return fmt.Errorf("unsupported match or action in route rule #%d; omitting it could route traffic directly", b.unmappedRuleSet)
+	}
 	if hadPrimaryTarget && len(previous) > 0 {
 		first := b.PolicyGroups[0]
 		if !first.IncludeAllNodes && len(first.Members) == 1 && first.Members[0] == "REJECT" {

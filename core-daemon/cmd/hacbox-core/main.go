@@ -276,6 +276,9 @@ func main() {
 		debug.SetGCPercent(50)
 	}
 
+	if *serviceMode {
+		engine.RecoverServiceTunDNS()
+	}
 	guard, err := rpc.GuardHeadless(resolvedDataDir, *headless)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "core unavailable:", err)

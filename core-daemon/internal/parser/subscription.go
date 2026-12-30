@@ -115,12 +115,15 @@ func FetchSubscriptionForGroup(
 	for _, ua := range userAgents {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid subscription URL")
 		}
 		req.Header.Set("User-Agent", ua)
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
+			if e, ok := err.(*url.Error); ok {
+				lastErr = e.Err
+			}
 			// Transport/DNS/timeout errors will not be cured by rotating User-Agent; fail fast
 			// so the caller can immediately try proxy/direct fallback or surface the error.
 			break
@@ -643,9 +646,13 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 		}
 		sec := strings.ToLower(strVal(stream["security"]))
 		switch sec {
-		case "tls":
+		case "tls", "xtls":
 			cfg.TlsEnabled = true
-			if tlsMap, ok := stream["tlsSettings"].(map[string]any); ok {
+			tlsMap, _ := stream[sec+"Settings"].(map[string]any)
+			if tlsMap == nil {
+				tlsMap, _ = stream["tlsSettings"].(map[string]any)
+			}
+			if tlsMap != nil {
 				cfg.Sni = firstNonEmpty(strVal(tlsMap["serverName"]), cfg.Sni)
 				cfg.AllowInsecure = boolVal(tlsMap["allowInsecure"])
 				if alpn := anyToStringSlice(tlsMap["alpn"]); len(alpn) > 0 {

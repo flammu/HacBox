@@ -191,10 +191,10 @@ func (c *framedProtoConn) Write(p []byte) (int, error) {
 
 type originProtocol struct{}
 
-func (originProtocol) overhead() int                         { return 0 }
+func (originProtocol) overhead() int                            { return 0 }
 func (originProtocol) wrapStream(c net.Conn, _ []byte) net.Conn { return c }
-func (originProtocol) encodePacket(p []byte) ([]byte, error) { return p, nil }
-func (originProtocol) decodePacket(p []byte) ([]byte, error) { return p, nil }
+func (originProtocol) encodePacket(p []byte) ([]byte, error)    { return p, nil }
+func (originProtocol) decodePacket(p []byte) ([]byte, error)    { return p, nil }
 
 // --- verify_deflate ---
 
@@ -635,11 +635,11 @@ func (r *xorShift128Plus) initFromBinAndLength(bin []byte, length int) {
 
 type authChainAProto struct {
 	protoBase
-	salt    string
+	salt     string
 	isChainB bool
-	state   *authState
-	userID  [4]byte
-	userKey []byte
+	state    *authState
+	userID   [4]byte
+	userKey  []byte
 }
 
 func newAuthChainAProto(base protoBase, salt string, isChainB bool) *authChainAProto {
@@ -733,6 +733,7 @@ func (p *authChainAProto) decodePacket(b []byte) ([]byte, error) {
 }
 
 type authChainASession struct {
+	serverMu       sync.Mutex
 	proto          *authChainAProto
 	iv             []byte
 	clientID       [4]byte
@@ -858,6 +859,8 @@ func (s *authChainASession) packAuth(dst *bytes.Buffer, data []byte) {
 	cipher.NewCBCEncrypter(blk, make([]byte, 16)).CryptBlocks(plain[:], plain[:])
 	dst.Write(plain[:])
 
+	s.serverMu.Lock()
+	defer s.serverMu.Unlock()
 	s.lastServerHash = hmacMD5(s.proto.userKey, dst.Bytes()[start+12:])
 	dst.Write(s.lastServerHash[:4])
 
@@ -899,6 +902,11 @@ func (s *authChainASession) packData(dst *bytes.Buffer, data []byte) {
 }
 
 func (s *authChainASession) decode(dst, src *bytes.Buffer) error {
+	s.serverMu.Lock()
+	defer s.serverMu.Unlock()
+	if s.decrypter == nil {
+		return io.ErrUnexpectedEOF
+	}
 	for src.Len() > 4 {
 		b := src.Bytes()
 		mk := make([]byte, len(s.proto.userKey)+4)

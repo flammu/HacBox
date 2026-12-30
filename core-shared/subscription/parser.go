@@ -117,6 +117,7 @@ type ParsedBundle struct {
 	ValidatedByCore           bool                `json:"validatedByCore,omitempty"`
 	DependencyError           string              `json:"dependencyError,omitempty"`
 	dnsCfg                    ClashDNSConfig
+	unmappedRuleSet           int
 	unsupportedRestrictedRule int // one-based native rule number, checked only for FULL_CONFIG
 }
 
@@ -213,7 +214,7 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.URL, nil)
 		if err != nil {
-			return nil, 0, false, false, err
+			return nil, 0, false, false, errors.New("invalid provider URL")
 		}
 		req.Header.Set("User-Agent", userAgent)
 		for k, v := range spec.Headers {
@@ -221,6 +222,9 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		}
 		resp, err := c.Do(req)
 		if err != nil {
+			if e, ok := err.(*url.Error); ok {
+				err = e.Err
+			}
 			return nil, 0, false, true, err
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -1423,7 +1427,7 @@ func MapBuiltinRuleSetTag(kind, val string) string {
 		case "cn":
 			return "geoip-cn"
 		case "private", "lan":
-			return "geosite-private"
+			return "geoip-private"
 		}
 	case "GEOSITE":
 		if strings.HasPrefix(v, "geoip-") {
@@ -1611,7 +1615,8 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			bundle.Rules = append(bundle.Rules, rules...)
 			atoms = atoms[:0]
 		}
-		for _, item := range rl {
+		var omitted, next, unmapped int
+		for index, item := range rl {
 			line := strVal(item)
 			if rule, ok := parseCombinedRule(line); ok {
 				rule.ProcessNames = rule.Packages
@@ -1621,7 +1626,36 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			}
 			atom, ok := ParseMihomoRuleLine(line)
 			if !ok {
+				if strings.TrimSpace(line) != "" {
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid Clash rule #%d", index+1))
+				}
 				continue
+			}
+			// Missing external datasets are advisory. A later scoped CN route
+			// is not a catch-all. Keep the stronger check for unknown predicates.
+			supported, external := true, false
+			switch atom.Kind {
+			case "GEOIP", "GEOSITE":
+				external = MapBuiltinRuleSetTag(atom.Kind, atom.Value) == ""
+			case "RULE-SET":
+				external = MapBuiltinRuleSetTag("GEOSITE", atom.Value) == ""
+			case "IP-ASN":
+				external = true
+			case "NETWORK":
+				supported = strings.EqualFold(atom.Value, "TCP") || strings.EqualFold(atom.Value, "UDP")
+			case "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX":
+				_, err := regexp.Compile(atom.Value)
+				supported = err == nil
+			case "SRC-IP-CIDR", "SRC-IP-CIDR6", "MATCH", "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6", "DST-PORT", "PROCESS-NAME", "PROCESS-PATH":
+			default:
+				supported = false
+			}
+			if external && unmapped == 0 && !isBuiltinDetourTarget(atom.Outbound) {
+				unmapped = index + 1
+			}
+			if !supported && omitted == 0 && !isBuiltinDetourTarget(atom.Outbound) {
+				flush()
+				omitted, next = index+1, len(bundle.Rules)
 			}
 			if atom.Kind == "MATCH" {
 				bundle.FinalOutbound = atom.Outbound
@@ -1630,6 +1664,10 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			atoms = append(atoms, atom)
 		}
 		flush()
+		if omitted != 0 && mayRouteDirect(bundle, next, false) {
+			bundle.unsupportedRestrictedRule = omitted
+		}
+		bundle.unmappedRuleSet = unmapped
 	}
 
 	// 6. Static hosts
@@ -1664,6 +1702,7 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		domainKeywords     []string
 		domainRegexes      []string
 		ipCidrs            []string
+		sourceIpCidrs      []string
 		ports              []string
 		packages           []string
 		processPaths       []string
@@ -1714,6 +1753,9 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		case "IP-CIDR", "IP-CIDR6":
 			a := getForDim(at.Outbound, "ip", "")
 			a.ipCidrs = append(a.ipCidrs, at.Value)
+		case "SRC-IP-CIDR", "SRC-IP-CIDR6":
+			a := getForDim(at.Outbound, "src_ip", "")
+			a.sourceIpCidrs = append(a.sourceIpCidrs, at.Value)
 		case "DST-PORT":
 			a := getForDim(at.Outbound, "port", "")
 			a.ports = append(a.ports, at.Value)
@@ -1749,7 +1791,11 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 			}
 		case "GEOIP", "GEOSITE":
 			if tag := MapBuiltinRuleSetTag(at.Kind, at.Value); tag != "" {
-				a := getForDim(at.Outbound, "rs", "")
+				dim := "rs"
+				if tag == "geoip-private" {
+					dim = "private"
+				}
+				a := getForDim(at.Outbound, dim, "")
 				if !containsStr(a.ruleSets, tag) {
 					a.ruleSets = append(a.ruleSets, tag)
 				}
@@ -1789,6 +1835,7 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 			DomainKeywords:     strings.Join(uniqueStrings(a.domainKeywords), ","),
 			DomainRegexes:      nativeExpressions(uniqueStrings(a.domainRegexes)),
 			IpCidrs:            strings.Join(uniqueStrings(a.ipCidrs), ","),
+			SourceIpCidrs:      strings.Join(uniqueStrings(a.sourceIpCidrs), ","),
 			Ports:              strings.Join(uniqueStrings(a.ports), ","),
 			Packages:           strings.Join(uniqueStrings(a.packages), ","),
 			ProcessNames:       strings.Join(uniqueStrings(a.packages), ","),
@@ -1836,12 +1883,37 @@ func onlyRouteCondition(rule map[string]any, condition string) bool {
 	return true
 }
 
-// Only reachable targets after an omitted rule matter. Follow selector members
-// too, since their active selection can change without another import.
-func mayRouteDirect(bundle *ParsedBundle, next int) bool {
+// Unknown predicates need all reachable targets checked. For external data
+// sets, follow the default choice through nested selectors, without treating
+// a manual DIRECT option as an unconditional direct route.
+func mayRouteDirect(bundle *ParsedBundle, next int, defaultOnly bool) bool {
 	groups := make(map[string][]string)
+	tags := make(map[string]bool)
+	nodes := make(map[string]int64)
 	for _, group := range bundle.PolicyGroups {
-		groups[group.Tag] = group.Members
+		tags[group.Tag] = true
+	}
+	if defaultOnly {
+		for i, proxy := range bundle.Proxies {
+			if !strings.EqualFold(proxy.Config.Protocol, "custom") {
+				nodes[proxy.Name] = int64(i + 1)
+			}
+		}
+	}
+	for _, group := range bundle.PolicyGroups {
+		members := group.Members
+		// Expanded providers bind by index, even for a proxy named DIRECT.
+		members = members[:max(0, len(members)-len(group.ProviderMemberIndices))]
+		if defaultOnly && group.Type == "selector" {
+			// The compiler skips unresolved names. Follow the first usable choice.
+			for len(members) > 0 && NormalizeTargetRef(members[0], tags, nodes) == "proxy" {
+				members = members[1:]
+			}
+			if len(members) > 0 {
+				members = members[:1]
+			}
+		}
+		groups[group.Tag] = members
 	}
 	final := bundle.FinalOutbound
 	if final == "" {
@@ -1861,6 +1933,9 @@ func mayRouteDirect(bundle *ParsedBundle, next int) bool {
 		pending = pending[1:]
 		if isBuiltinDetourTarget(tag) {
 			return true
+		}
+		if !tags[tag] {
+			tag = strings.TrimPrefix(tag, "pg:")
 		}
 		pending = append(pending, groups[tag]...)
 		delete(groups, tag)
@@ -2084,7 +2159,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 	// Without a remaining route, final or selector, ResolveRouting falls
 	// back to the user's local policy, which may be direct.
 	if omittedRule != 0 && (len(bundle.Rules) == 0 && bundle.FinalOutbound == "" && len(bundle.PolicyGroups) == 0 ||
-		mayRouteDirect(bundle, nextRoute)) {
+		mayRouteDirect(bundle, nextRoute, false)) {
 		bundle.unsupportedRestrictedRule = omittedRule
 	}
 	if dnsObj, ok := root["dns"].(map[string]any); ok {

@@ -138,6 +138,7 @@ data class SyncEnvelopeDto(
     val schemaVersion: Int = SYNC_SCHEMA_VERSION,
     val engineVersion: Int = 0,
     val encrypted: Boolean = false,
+    val aadVersion: Int = 0,
     val kdf: String? = null,
     val iterations: Int? = null,
     val salt: String? = null,

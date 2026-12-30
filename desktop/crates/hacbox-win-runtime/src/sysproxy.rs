@@ -950,7 +950,7 @@ impl SysProxyEngine {
         self.shutting_down = true;
         cmds.extend(self.cancel_pending());
         self.queue.clear();
-        if let Some(active) = self.active.take() {
+        if let Some(active) = self.active.as_ref() {
             cmds.push(SysProxyCommand::KillActiveHelper {
                 run_id: active.run_id,
             });
@@ -1153,10 +1153,10 @@ impl UserSessionSysProxy {
                         let res = if let Some(ref runner) = this.test_runner {
                             runner(&args)
                         } else {
-                            run_helper_tracked(&bin, &args, run_id, &this.active_child)
+                            run_helper_tracked(&bin, &args, run_id, &this)
                         };
                         #[cfg(not(test))]
-                        let res = run_helper_tracked(&bin, &args, run_id, &this.active_child);
+                        let res = run_helper_tracked(&bin, &args, run_id, &this);
                         let next_cmds = {
                             let mut eng = this.engine.lock().unwrap();
                             let c = eng.on_helper_completed(run_id, res);
@@ -1345,13 +1345,20 @@ fn run_helper_tracked(
     bin: &Path,
     args: &[String],
     run_id: u64,
-    active_child: &Arc<Mutex<Option<(u64, Child)>>>,
+    runtime: &UserSessionSysProxy,
 ) -> Result<(), HelperError> {
     if !bin.exists() {
         return Err(HelperError::other("hacbox-core binary not found"));
     }
+    let active_child = &runtime.active_child;
+    // Serialize the shutdown check and child registration with clear_sync.
+    let mut slot = active_child.lock().unwrap();
+    if runtime.engine.lock().unwrap().shutting_down {
+        return Err(HelperError::other("shutting down"));
+    }
     let child = spawn_hidden_helper(bin, args).map_err(|e| HelperError::other(e.to_string()))?;
-    *active_child.lock().unwrap() = Some((run_id, child));
+    *slot = Some((run_id, child));
+    drop(slot);
     let deadline = Instant::now() + Duration::from_millis(4_000);
     loop {
         let poll = {
@@ -1493,6 +1500,17 @@ mod tests {
             let c = self.eng.clear_sync();
             self.apply(c);
         }
+    }
+
+    #[test]
+    fn late_set_completion_during_shutdown_repeats_owned_cleanup() {
+        let mut h = Harness::new();
+        h.sync(&snap(CoreState::Running, true, 2080, false));
+        let id = h.inflight.as_ref().unwrap().0;
+        h.clear_sync();
+        let cmds = h.eng.on_helper_completed(id, Ok(()));
+        assert!(cmds.iter().any(|cmd|matches!(cmd,SysProxyCommand::ExecSyncHelper{args} if args.iter().any(|s|s=="--clear-sysproxy"))));
+        assert!(h.eng.is_idle());
     }
 
     fn snap(state: CoreState, enabled: bool, port: u16, waiting: bool) -> StateSnapshot {

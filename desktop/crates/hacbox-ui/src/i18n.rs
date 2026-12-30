@@ -256,6 +256,7 @@ pub struct UiStrings {
 
     // Common Actions
     pub copy_ip: &'static str,
+    pub backup_copied: &'static str,
     pub copied: &'static str,
     pub refresh: &'static str,
     pub save: &'static str,
@@ -624,6 +625,8 @@ pub struct UiStrings {
     pub node_down_mbps: &'static str,
     pub node_wg_private_key: &'static str,
     pub node_wg_peer_public_key: &'static str,
+    pub node_number_required: &'static str,
+    pub node_wg_reserved_hint: &'static str,
     pub node_wg_local_addr: &'static str,
     pub node_raw_json_label: &'static str,
     pub saved_node_msg: &'static str,
@@ -825,6 +828,10 @@ pub struct UiStrings {
     pub conn_route_by_app: &'static str,
     pub conn_route_by_domain: &'static str,
     pub conn_add_winbridge: &'static str,
+    pub conn_add_bypass: &'static str,
+    pub rule_process_section: &'static str,
+    pub rule_process_paths: &'static str,
+    pub rule_name_example: &'static str,
     pub conn_add_app_proxy: &'static str,
     pub conn_close_tip: &'static str,
     pub ts_this_device: &'static str,
@@ -966,6 +973,14 @@ pub struct UiStrings {
 }
 
 impl UiStrings {
+    pub fn rule_example(&self, sample: &str) -> String {
+        match self.locale {
+            ResolvedLocale::ZhCn => format!("示例 {sample}"),
+            ResolvedLocale::ZhTw => format!("範例 {sample}"),
+            ResolvedLocale::En => format!("e.g. {sample}"),
+        }
+    }
+
     pub fn mcp_requests(&self, active: u64, total: u64) -> String {
         match self.locale {
             ResolvedLocale::ZhCn => format!("活跃 {active}，累计 {total} 次请求"),
@@ -976,9 +991,9 @@ impl UiStrings {
 
     pub fn mcp_until(&self, end: &str) -> String {
         match self.locale {
-            ResolvedLocale::ZhCn => format!("控制至 {end} UTC"),
-            ResolvedLocale::ZhTw => format!("控制至 {end} UTC"),
-            ResolvedLocale::En => format!("Control until {end} UTC"),
+            ResolvedLocale::ZhCn => format!("控制至 {end}"),
+            ResolvedLocale::ZhTw => format!("控制至 {end}"),
+            ResolvedLocale::En => format!("Control until {end}"),
         }
     }
 
@@ -1522,7 +1537,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     local_only: "仅本机 127.0.0.1",
     egress_ip: "出口节点",
     egress_detecting: "正在探测出口 IP…",
-    egress_tap_to_retry: "探测失败，点击重试",
+    egress_tap_to_retry: "探测失败，请测速或切换节点后重试",
     ip_rating: "IP 评级",
     ip_risk: "风险",
     ip_abuse_rate: "滥用率",
@@ -1555,6 +1570,7 @@ pub const ZH_CN: UiStrings = UiStrings {
     egress_proxy: "代理出口",
 
     copy_ip: "复制 IP",
+    backup_copied: "备份已复制，不含云同步密码。请妥善保管节点凭据",
     copied: "已复制到剪贴板",
     refresh: "刷新",
     save: "保存",
@@ -1920,6 +1936,8 @@ pub const ZH_CN: UiStrings = UiStrings {
     node_wg_private_key: "Private Key",
     node_wg_peer_public_key: "Peer Public Key",
     node_wg_local_addr: "Local CIDR",
+    node_number_required: "请输入非负整数",
+    node_wg_reserved_hint: "保留字节 (0–255, 0–255, 0–255)",
     node_raw_json_label: "sing-box JSON",
     saved_node_msg: "已保存节点",
     chain_entry_label: "入口跳点",
@@ -2111,7 +2129,11 @@ pub const ZH_CN: UiStrings = UiStrings {
     conn_route_by_app: "按应用",
     conn_route_by_domain: "按域名",
     conn_add_winbridge: "加入透明代理",
-    conn_add_app_proxy: "加入分应用",
+    conn_add_bypass: "加入直连绕过",
+    rule_process_section: "按进程匹配",
+    rule_process_paths: "进程路径",
+    rule_name_example: "代理 GitHub",
+    conn_add_app_proxy: "加入分应用代理",
     conn_close_tip: "断开连接",
     ts_this_device: "本机",
     ts_online_devices: "在线设备",
@@ -2352,7 +2374,7 @@ pub const ZH_TW: UiStrings = UiStrings {
     local_only: "僅本機 127.0.0.1",
     egress_ip: "出口節點",
     egress_detecting: "正在偵測出口 IP…",
-    egress_tap_to_retry: "偵測失敗，點擊重試",
+    egress_tap_to_retry: "偵測失敗，請測速或切換節點後重試",
     ip_rating: "IP 評級",
     ip_risk: "風險",
     ip_abuse_rate: "濫用率",
@@ -2385,6 +2407,7 @@ pub const ZH_TW: UiStrings = UiStrings {
     egress_proxy: "代理出口",
 
     copy_ip: "複製 IP",
+    backup_copied: "備份已複製，不含雲端同步密碼。請妥善保管節點憑證",
     copied: "已複製到剪貼簿",
     refresh: "重新整理",
     save: "儲存",
@@ -2750,6 +2773,8 @@ pub const ZH_TW: UiStrings = UiStrings {
     node_wg_private_key: "Private Key",
     node_wg_peer_public_key: "Peer Public Key",
     node_wg_local_addr: "Local CIDR",
+    node_number_required: "請輸入非負整數",
+    node_wg_reserved_hint: "保留位元組 (0–255, 0–255, 0–255)",
     node_raw_json_label: "sing-box JSON",
     saved_node_msg: "已儲存節點",
     chain_entry_label: "入口跳點",
@@ -2941,7 +2966,11 @@ pub const ZH_TW: UiStrings = UiStrings {
     conn_route_by_app: "按應用",
     conn_route_by_domain: "按網域",
     conn_add_winbridge: "加入透明代理",
-    conn_add_app_proxy: "加入分應用",
+    conn_add_bypass: "加入直連繞過",
+    rule_process_section: "依程序比對",
+    rule_process_paths: "程序路徑",
+    rule_name_example: "代理 GitHub",
+    conn_add_app_proxy: "加入分應用代理",
     conn_close_tip: "中斷連線",
     ts_this_device: "本機",
     ts_online_devices: "在線裝置",
@@ -3182,7 +3211,7 @@ pub const EN: UiStrings = UiStrings {
     local_only: "Local 127.0.0.1",
     egress_ip: "Egress IP",
     egress_detecting: "Detecting egress IP…",
-    egress_tap_to_retry: "Detection failed, click to retry",
+    egress_tap_to_retry: "Check latency or switch nodes and retry",
     ip_rating: "IP rating",
     ip_risk: "Risk",
     ip_abuse_rate: "Abuse rate",
@@ -3215,6 +3244,7 @@ pub const EN: UiStrings = UiStrings {
     egress_proxy: "Proxy Egress",
 
     copy_ip: "Copy IP",
+    backup_copied: "Backup copied without cloud passwords. Keep node credentials private.",
     copied: "Copied to clipboard",
     refresh: "Refresh",
     save: "Save",
@@ -3573,6 +3603,8 @@ pub const EN: UiStrings = UiStrings {
     node_wg_private_key: "Private Key",
     node_wg_peer_public_key: "Peer Public Key",
     node_wg_local_addr: "Local CIDR",
+    node_number_required: "Enter a non-negative integer",
+    node_wg_reserved_hint: "Reserved bytes (0–255, 0–255, 0–255)",
     node_raw_json_label: "sing-box JSON",
     saved_node_msg: "Node saved",
     chain_entry_label: "Entry Hop",
@@ -3764,7 +3796,11 @@ pub const EN: UiStrings = UiStrings {
     conn_route_by_app: "By App",
     conn_route_by_domain: "By Domain",
     conn_add_winbridge: "Add to Transparent Proxy",
-    conn_add_app_proxy: "Add to Per-App",
+    conn_add_bypass: "Bypass proxy",
+    rule_process_section: "Match processes",
+    rule_process_paths: "Process paths",
+    rule_name_example: "Proxy GitHub",
+    conn_add_app_proxy: "Proxy this app",
     conn_close_tip: "Close Connection",
     ts_this_device: "This Device",
     ts_online_devices: "Online",

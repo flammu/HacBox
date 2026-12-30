@@ -598,6 +598,11 @@ func (s *Server) ServeTCPService(stopCh <-chan struct{}) error {
 		return err
 	}
 	defer s.closeEndpoint()
+	// A restarting desktop can connect once the listeners and their new
+	// authenticated endpoint have been published, even before Accept runs.
+	if err := notifyServiceReady(); err != nil {
+		return fmt.Errorf("notify service readiness: %w", err)
+	}
 	return s.serveListeners(listener, unixListener, stopCh, false)
 }
 
@@ -2351,7 +2356,7 @@ func (s *Server) canPreserveSysProxyOnReloadLocked(settings model.AppSettings) b
 }
 
 func (s *Server) clearPreservedSysProxyOnStartFailureLocked(preserved bool) {
-	if !preserved {
+	if !preserved || s.wantRunningAfterRecovery {
 		return
 	}
 	if s.manageSysProxyInCore() && s.activeSysProxy {
@@ -5235,6 +5240,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			p.AutoUpdateIntervalHr = 720
 		}
 		var autoUpdateResetID int64
+		var upgrade bool
 		if err := s.applyStagedRuntimeMutation("group save", func(staged *store.Store) (bool, error) {
 			if p.ID <= 0 {
 				_, err := staged.CreateGroup(p)
@@ -5247,6 +5253,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			if p.AutoUpdate {
 				autoUpdateResetID = p.ID
 			}
+			upgrade = hasPrev && prevGrp.Type == model.GroupSubscription && normalizeImportMode(prevGrp.ImportMode) != "FULL_CONFIG" && normalizeImportMode(p.ImportMode) == "FULL_CONFIG" && strings.TrimSpace(p.SubscriptionUrl) != ""
 			needReload := hasPrev && (prevGrp.RoutingProfileID != p.RoutingProfileID ||
 				!strings.EqualFold(prevGrp.ImportMode, p.ImportMode))
 			return needReload, nil
@@ -5257,6 +5264,11 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			s.refreshMu.Lock()
 			delete(s.autoUpdateAttemptMs, autoUpdateResetID)
 			s.refreshMu.Unlock()
+		}
+		if upgrade {
+			if _, err := s.refreshSubscriptionGroup(p); err != nil {
+				return nil, fmt.Errorf("group saved, subscription refresh failed: %w", err)
+			}
 		}
 		return s.stateSnapshot(), nil
 
@@ -5359,26 +5371,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			return nil, err
 		}
 		if err := s.applyStagedRuntimeMutation("routing rule reorder", func(staged *store.Store) (bool, error) {
-			// Reordering must not replace rule contents with an old UI snapshot.
-			changed := 0
-			for _, rule := range staged.Rules() {
-				switch rule.ID {
-				case p.RuleA.ID:
-					rule.OrderIndex = p.RuleA.OrderIndex
-				case p.RuleB.ID:
-					rule.OrderIndex = p.RuleB.OrderIndex
-				default:
-					continue
-				}
-				if _, err := staged.SaveRule(rule); err != nil {
-					return false, err
-				}
-				changed++
-			}
-			if changed != 2 {
-				return false, errors.New("rule not found")
-			}
-			return true, nil
+			return true, staged.SwapRuleOrder(p.RuleA.ID, p.RuleB.ID)
 		}); err != nil {
 			return nil, err
 		}
@@ -6341,7 +6334,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}, nil
 
 	case "sync/test":
-		return s.handleSyncTest()
+		return s.handleSyncTest(rawParams)
 
 	case "sync/inspect":
 		return s.handleSyncInspect()
@@ -6376,8 +6369,25 @@ func (s *Server) activeProxyDialer() N.Dialer {
 	return nil
 }
 
-func (s *Server) handleSyncTest() (any, error) {
+func (s *Server) handleSyncTest(raw json.RawMessage) (any, error) {
 	st := s.store.Settings()
+	var p struct {
+		Draft *struct {
+			URL      string
+			Username string
+			Password string
+		}
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+	}
+	if p.Draft != nil {
+		st.WebdavUrl = p.Draft.URL
+		st.WebdavUsername = p.Draft.Username
+		st.WebdavPassword = p.Draft.Password
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	detail, err := cloudsync.TestProvider(ctx, &st, s.activeProxyDialer())
@@ -6385,7 +6395,6 @@ func (s *Server) handleSyncTest() (any, error) {
 		return nil, err
 	}
 	snap := s.stateSnapshot()
-	s.broadcast("event/stateSync", snap)
 	return map[string]any{
 		"ok":     true,
 		"detail": detail,
@@ -6429,7 +6438,7 @@ func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
 	}
 	defer s.syncMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	// The transport rechecks weak validators before each PUT.
@@ -6454,7 +6463,7 @@ func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
 				return nil, fmt.Errorf("read existing remote snapshot before push: %w", dlErr)
 			}
 		} else {
-			dec, decErr := cloudsync.DecodeEnvelope(prevRaw, st.SyncEncryptionPassword)
+			dec, decErr := cloudsync.DecodePushBase(prevRaw, st.SyncEncryptionPassword)
 			if decErr != nil {
 				return nil, fmt.Errorf("decode existing remote snapshot before push: %w", decErr)
 			}

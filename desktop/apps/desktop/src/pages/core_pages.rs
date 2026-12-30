@@ -17,6 +17,7 @@ mod proxies;
 mod routing;
 
 pub use app_proxy::view_app_proxy;
+pub(crate) use dashboard::intake_summary_label;
 pub use dashboard::view_dashboard;
 pub use policy_groups::view_policy_groups;
 pub(crate) use policy_groups::{
@@ -656,6 +657,149 @@ mod tests {
     }
 
     #[test]
+    fn editor_round_trip_preserves_wire_types_and_chain_counters() {
+        use crate::app_state::{ChainEditorDraft, NodeEditorDraft};
+        use hacbox_core_client::ProxyProfile;
+        let (mut st, rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.page = NavPage::Proxies;
+        let mut rt = Runtime::new(st, view_shell, (1350.0, 920.0), Env::new(true, 1.0));
+        let mut save = |profile: ProxyProfile| {
+            let chain = profile.protocol == "CHAIN";
+            rt.update(move |st, _| {
+                if chain {
+                    st.profiles.push(profile);
+                    st.open_chain_editor(ChainEditorDraft {
+                        id: 77,
+                        hops: vec!["node:1".into(), "node:2".into()],
+                        ..Default::default()
+                    });
+                } else {
+                    st.open_node_editor(NodeEditorDraft::from_profile(&profile));
+                }
+            });
+            rt.frame(0.016);
+            let (x, y) = rt
+                .find(if chain {
+                    "modal-chain-save"
+                } else {
+                    "modal-node-save"
+                })
+                .unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            rx.try_iter()
+                .find_map(|cmd| {
+                    if let AppCommand::SaveNode(p) = cmd {
+                        Some(*p)
+                    } else {
+                        None
+                    }
+                })
+                .expect("save dispatched")
+        };
+        for (proto, fields) in [
+            (
+                "VLESS",
+                serde_json::json!({"transportHost":"ws.example","transportPath":"/edge","wsEarlyData":2048,"wsEarlyDataHeader":"X-Test"}),
+            ),
+            (
+                "WIREGUARD",
+                serde_json::json!({"wgReserved":[1,2,255],"wgLocalAddresses":["192.0.2.4/32","2001:db8::4/128"],"wgPrivateKey":"fixture","wgPeerPublicKey":"peer","wgPreSharedKey":"psk","wgMtu":1380}),
+            ),
+            (
+                "HYSTERIA2",
+                serde_json::json!({"serverPorts":["443","6500:6600"]}),
+            ),
+            (
+                "TUIC",
+                serde_json::json!({"uuid":"test-id","password":"test-password"}),
+            ),
+            (
+                "JUICITY",
+                serde_json::json!({"uuid":"test-id","password":"test-password"}),
+            ),
+        ] {
+            let mut p = ProxyProfile {
+                protocol: proto.into(),
+                name: "fixture".into(),
+                ..Default::default()
+            };
+            p.config = serde_json::from_value(fields.clone()).unwrap();
+            p.config.server = "fixture.example".into();
+            p.config.server_port = 443;
+            p.config.protocol = proto.into();
+            let out = serde_json::to_value(save(p).config).unwrap();
+            for (k, v) in fields.as_object().unwrap() {
+                assert_eq!(&out[k], v, "{proto} {k}");
+            }
+        }
+        let saved = save(ProxyProfile {
+            id: 77,
+            protocol: "CHAIN".into(),
+            order_index: 8,
+            latency_ms: 30,
+            rx_bytes: 42,
+            tx_bytes: 16,
+            ..Default::default()
+        });
+        assert_eq!(
+            (
+                saved.order_index,
+                saved.latency_ms,
+                saved.rx_bytes,
+                saved.tx_bytes
+            ),
+            (8, 30, 42, 16)
+        );
+    }
+
+    #[test]
+    fn pending_app_edits_survive_intermediate_snapshot() {
+        let (mut st, _rx) = make_state_with_bus();
+        let previous = st.settings.clone();
+        for bundles in [vec!["a".into()], vec!["a".into(), "b".into()]] {
+            st.dispatch_app_edit(AppCommand::SaveWinBridge {
+                enabled: true,
+                entries: vec![],
+                bundles,
+            });
+        }
+        st.finish_app_edit();
+        st.restore_settings(previous.clone());
+        assert_eq!(st.settings.win_bridge_bundles, ["a", "b"]);
+        st.finish_app_edit();
+        st.restore_settings(previous);
+        assert!(st.settings.win_bridge_bundles.is_empty());
+    }
+
+    #[test]
+    fn virtual_routing_reorder_dispatches_pair() {
+        let (mut st, rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.page = NavPage::Routing;
+        let seed = st.rules[0].clone();
+        st.rules = (1..=65)
+            .map(|id| hacbox_core_client::RoutingRule {
+                id,
+                order_index: 0,
+                ..seed.clone()
+            })
+            .collect();
+        let mut rt = Runtime::new(st, view_shell, (1200.0, 780.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("rule-down-1").expect("virtual move-down");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert!(
+            rx.try_iter()
+                .any(|cmd| matches!(cmd,AppCommand::SwapRoutingRules(a,b) if a.id==1 && b.id==2))
+        );
+    }
+
+    #[test]
     fn routing_reorder_down_dispatches_updated_order_index() {
         let (mut st, rx) = make_state_with_bus();
         seed_rich_state(&mut st);
@@ -672,10 +816,10 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
 
-        let cmd = rx.try_recv().expect("expected SaveRoutingRule command");
+        let cmd = rx.try_recv().expect("expected SwapRoutingRules command");
         assert!(matches!(
             cmd,
-            AppCommand::SaveRoutingRule(ref rule) if rule.id == 1 && rule.order_index == 1
+            AppCommand::SwapRoutingRules(ref a, ref b) if a.id == 1 && b.id == 2
         ));
     }
 

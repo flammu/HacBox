@@ -2528,15 +2528,11 @@ func (e *Engine) ComposePushPayload(
 
 	// P1-01 & P1-07: Maintain node/group reference consistency across cloud modules on split pushes,
 	// rejecting corrupted remote dependent modules instead of laundering them into valid empties.
-	if slices.Contains(pushed, ModuleSubscriptions) {
-		groupRec := emptyGroupReconciliation()
-		nodeRec := emptyNodeReconciliation()
-		if prevRemoteSubsOK {
-			groupRec = buildPreservedGroupReconciliation(prevRemoteSubs.Groups, local.Groups)
-			nodeRec = buildPreservedNodeReconciliationWithGroups(
-				prevRemoteSubs.Profiles, local.Profiles, &groupRec, prevRemoteSubs.Groups, local.Groups,
-			)
-		}
+	if slices.Contains(pushed, ModuleSubscriptions) && prevRemoteSubsOK {
+		groupRec := buildPreservedGroupReconciliation(prevRemoteSubs.Groups, local.Groups)
+		nodeRec := buildPreservedNodeReconciliationWithGroups(
+			prevRemoteSubs.Profiles, local.Profiles, &groupRec, prevRemoteSubs.Groups, local.Groups,
+		)
 		for _, depID := range depMods {
 			if slices.Contains(pushed, depID) {
 				continue
@@ -2839,7 +2835,7 @@ func (e *Engine) ApplyPullPayloadDetailed(
 							continue
 						}
 						idx, exists := localIdxByID[localGID]
-						if !exists || !next.Groups[idx].PendingSyncRouting || strings.EqualFold(next.Groups[idx].ImportMode, "FULL_CONFIG") {
+						if !exists || (!next.Groups[idx].PendingSyncRouting && !strings.EqualFold(next.Groups[idx].ImportMode, "FULL_CONFIG")) {
 							continue
 						}
 						start := len(restoredSubRules)
@@ -2886,9 +2882,14 @@ func (e *Engine) ApplyPullPayloadDetailed(
 				for _, g := range local.Groups {
 					eligible[g.ID] = g.PendingSyncRouting || strings.EqualFold(g.ImportMode, "FULL_CONFIG")
 				}
-				for _, pg := range preservedSubPolicyGroups {
-					delete(eligible, pg.OriginGroupId)
+				// Replace only matched subscriptions represented by incoming policies.
+				replace := map[int64]bool{}
+				for _, pg := range next.PolicyGroups {
+					if gid, ok := incomingGroupRec.confirmed[pg.OriginGroupId]; ok && eligible[gid] {
+						replace[gid] = true
+					}
 				}
+				preservedSubPolicyGroups = slices.DeleteFunc(preservedSubPolicyGroups, func(pg model.PolicyGroup) bool { return replace[pg.OriginGroupId] })
 				for _, pg := range next.PolicyGroups {
 					if gid, ok := incomingGroupRec.confirmed[pg.OriginGroupId]; ok && eligible[gid] {
 						pg.ID = 0

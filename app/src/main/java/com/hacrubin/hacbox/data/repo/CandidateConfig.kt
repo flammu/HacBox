@@ -145,7 +145,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
         val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
         val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode, if (policyMode) settings.overrideJson else "")
         val hasCustomRuleTargets = targets.any { it.isTopologyTarget() }
-        val smart = settings.smartMode.takeIf { !isDirectMode && !policyMode && it.enabled && it.active }
+        val smart = if (isDirectMode) null else settings.smartMode.forGroup(resolvedActiveGroupId, policyMode)
         val needsTopologyCompiler = !isDirectMode && (
             smart != null || usePolicyGroups ||
                 config.protocol == ProxyProtocol.CHAIN ||

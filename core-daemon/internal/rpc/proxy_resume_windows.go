@@ -78,7 +78,11 @@ func (s *Server) syncBackgroundProxy(gen, epoch uint64, clear bool, syncProxy pr
 		s.opMu.Unlock()
 		return nil
 	}
-	ctx, cancel, target := s.beginBackgroundProxyLocked()
+	begin := s.beginBackgroundProxyLocked
+	if clear && s.recoveryCycleExhausted {
+		begin = s.beginShutdownProxyCleanupLocked
+	}
+	ctx, cancel, target := begin()
 	s.opMu.Unlock()
 	if ctx == nil {
 		return nil

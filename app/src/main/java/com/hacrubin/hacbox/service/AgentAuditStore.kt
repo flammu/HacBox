@@ -119,7 +119,7 @@ internal class AgentAuditStore(noBackupFilesDir: File) {
         listOf("$tag.srs", "$tag.json", "$tag.src")
     }
 
-    fun save(method: String, scope: String, snapshot: AgentSnapshot, ruleDir: File? = null, keep: String = ""): String = synchronized(lock) {
+    fun save(method: String, scope: String, snapshot: AgentSnapshot, ruleDir: File? = null, keep: String = "", pending: Boolean = false): String = synchronized(lock) {
         requireAgentPermission(!snapshot.adminOnly || scope == "admin" || scope == "device")
         val id = UUID.randomUUID().toString().replace("-", "").take(24)
         val dir = root.resolve(id)
@@ -137,16 +137,36 @@ internal class AgentAuditStore(noBackupFilesDir: File) {
                 GZIPOutputStream(stream).use { json.encodeToStream(snapshot, it) }
             }
             val entry = AgentAction(method, if (snapshot.adminOnly) "admin" else scope, true, id)
-            dir.resolve("action.json").writeAgentPrivate { it.write(json.encodeToString(entry).toByteArray()) }
+            dir.resolve(if (pending) "pending.json" else "action.json").writeAgentPrivate { it.write(json.encodeToString(entry).toByteArray()) }
         } catch (error: Throwable) {
             dir.deleteRecursively()
             throw error
         }
+        if (!pending) prune(dir, keep)
+        id
+    }
+
+    // Keep the undo data private until the corresponding change has committed.
+    // A failed restore must not evict the oldest successful snapshot.
+    fun finishRestore(id: String, keep: String, committed: Boolean) = synchronized(lock) {
+        require(id.matches(Regex("[a-f0-9]{24}")))
+        val dir = root.resolve(id)
+        val pending = dir.resolve("pending.json")
+        check(pending.isFile)
+        if (committed) {
+            check(pending.renameTo(dir.resolve("action.json")))
+            prune(dir, keep)
+        } else {
+            dir.deleteRecursively()
+        }
+        Unit
+    }
+
+    private fun prune(dir: File, keep: String) {
         val previous = items().filter { it.first != dir }
         previous.filter { it.second.snapshotId != keep }
             .takeLast((previous.size - 19).coerceAtLeast(0)).forEach { it.first.deleteRecursively() }
         bumpVersion()
-        id
     }
 
     fun load(id: String, scope: String): AgentSnapshot = synchronized(lock) {

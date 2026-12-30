@@ -353,13 +353,22 @@ func parseHttpProxy(line string) (*ParsedProxy, bool) {
 		return nil, false
 	}
 	// Do not accidentally misclassify subscription URLs as HTTP proxies
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+	if u.Path != "" && u.Path != "/" {
 		return nil, false
 	}
 	if u.User == nil && u.Port() == "" {
 		return nil, false
 	}
 	isHttps := strings.EqualFold(u.Scheme, "https")
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, false
+	}
+	for key, values := range q {
+		if !isHttps || (key != "sni" && key != "insecure" && key != "alpn") || len(values) != 1 || values[0] == "" {
+			return nil, false
+		}
+	}
 	port := parsePortOrDefault(u.Port(), map[bool]int{true: 443, false: 8080}[isHttps])
 	user, pass := "", ""
 	if u.User != nil {
@@ -377,6 +386,9 @@ func parseHttpProxy(line string) (*ParsedProxy, bool) {
 	cfg.Username = user
 	cfg.Password = pass
 	cfg.TlsEnabled = isHttps
+	cfg.Sni = q.Get("sni")
+	cfg.AllowInsecure = resolveAllowInsecure(q.Get("insecure"))
+	cfg.Alpn = splitCSV(q.Get("alpn"))
 	return &ParsedProxy{Name: name, Config: cfg}, true
 }
 
@@ -1566,6 +1578,7 @@ func parseMasque(line string) (*ParsedProxy, bool) {
 	}
 	cfg := model.DefaultProxyConfig()
 	cfg.Protocol = model.ProtocolMasque
+	cfg.Alpn = splitCSV(q.Get("alpn"))
 	cfg.Server = u.Hostname()
 	cfg.ServerPort = port
 	cfg.MasquePrivateKey = priv
@@ -1723,6 +1736,8 @@ func ExportShareLink(name string, c model.ProxyConfig) string {
 
 func normalizeConfigForRoundTrip(c model.ProxyConfig) model.ProxyConfig {
 	out := c
+	out.ServerDns = ""
+	out.ServerDnsFallbacks = nil
 	out.SourceProvider = ""
 	out.SourceName = ""
 	out.RawSingBoxJson = ""
@@ -2077,7 +2092,7 @@ func configsRoundTripEquivalent(orig, reparsed model.ProxyConfig) bool {
 }
 
 func exportShareLinkRaw(name string, c model.ProxyConfig) string {
-	frag := "#" + url.QueryEscape(name)
+	frag := "#" + url.PathEscape(name)
 	hostPort := net.JoinHostPort(c.Server, strconv.Itoa(c.ServerPort))
 	switch c.Protocol {
 	case model.ProtocolVLESS:
@@ -2270,6 +2285,12 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		return fmt.Sprintf("trojan://%s@%s%s%s", url.PathEscape(c.Password), hostPort, qs, frag)
 	case model.ProtocolHysteria2:
 		q := url.Values{}
+		if c.UpMbps > 0 {
+			q.Set("upmbps", strconv.Itoa(c.UpMbps))
+		}
+		if c.DownMbps > 0 {
+			q.Set("downmbps", strconv.Itoa(c.DownMbps))
+		}
 		if len(c.Alpn) > 0 {
 			q.Set("alpn", strings.Join(c.Alpn, ","))
 		}
@@ -2356,6 +2377,12 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		return fmt.Sprintf("hysteria://%s?%s%s", hostPort, q.Encode(), frag)
 	case model.ProtocolAnyTLS:
 		q := url.Values{}
+		if c.RealityEnabled {
+			q.Set("pbk", c.RealityPublicKey)
+			if c.RealityShortId != "" {
+				q.Set("sid", c.RealityShortId)
+			}
+		}
 		if c.Sni != "" {
 			q.Set("sni", c.Sni)
 		}
@@ -2468,6 +2495,12 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		if c.UdpRelayMode != "" {
 			q.Set("udp_relay_mode", c.UdpRelayMode)
 		}
+		if c.ZeroRttHandshake {
+			q.Set("reduce_rtt", "1")
+		}
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
 		if c.AllowInsecure {
 			q.Set("allow_insecure", "1")
 		}
@@ -2546,6 +2579,9 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		return "ssr://" + b64([]byte(core))
 	case model.ProtocolJuicity:
 		q := url.Values{}
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
 		if c.CongestionControl != "" {
 			q.Set("congestion_control", c.CongestionControl)
 		}
@@ -2598,6 +2634,9 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 			auth = url.UserPassword(c.Username, c.Password).String() + "@"
 		}
 		q := url.Values{}
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
 		if c.TrustTunnelQuic {
 			q.Set("quic", "1")
 			if c.CongestionControl != "" {
@@ -2629,6 +2668,9 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		return fmt.Sprintf("trusttunnel://%s%s%s%s", auth, hostPort, qs, frag)
 	case model.ProtocolMasque:
 		q := url.Values{}
+		if len(c.Alpn) > 0 {
+			q.Set("alpn", strings.Join(c.Alpn, ","))
+		}
 		if c.MasquePrivateKey != "" {
 			q.Set("private_key", c.MasquePrivateKey)
 		}
@@ -2761,6 +2803,19 @@ func exportShareLinkRaw(name string, c model.ProxyConfig) string {
 		scheme := "http"
 		if c.TlsEnabled {
 			scheme = "https"
+			q := url.Values{}
+			if c.Sni != "" {
+				q.Set("sni", c.Sni)
+			}
+			if c.AllowInsecure {
+				q.Set("insecure", "1")
+			}
+			if len(c.Alpn) > 0 {
+				q.Set("alpn", strings.Join(c.Alpn, ","))
+			}
+			if len(q) > 0 {
+				hostPort += "?" + q.Encode()
+			}
 		}
 		if c.Username != "" {
 			return fmt.Sprintf("%s://%s:%s@%s%s", scheme, url.PathEscape(c.Username), url.PathEscape(c.Password), hostPort, frag)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -821,9 +822,6 @@ func buildDnsObjectWithTailscaleTags(
 	}
 
 	dnsRules := []any{}
-	if suffixes := SplitTokens(settings.LocalDnsDomainSuffixes); len(suffixes) > 0 {
-		dnsRules = append(dnsRules, map[string]any{"domain_suffix": suffixes, "action": "route", "server": "dns-local"})
-	}
 	addClientQuerySuppression := func(qTypes, ruleSets, domains, suffixes, keywords []string) {
 		if len(clientInbounds) == 0 || len(qTypes) == 0 {
 			return
@@ -921,10 +919,16 @@ func buildDnsObjectWithTailscaleTags(
 		}
 	}
 
+	addLocalSuffixes := func() {
+		if suffixes := SplitTokens(settings.LocalDnsDomainSuffixes); len(suffixes) > 0 && !strings.EqualFold(settings.OutboundMode, "GLOBAL") {
+			dnsRules = append(dnsRules, map[string]any{"domain_suffix": suffixes, "action": "route", "server": "dns-local"})
+		}
+	}
 	if includeRemote {
 		if !tunIPv6 && len(clientInbounds) > 0 {
 			addClientQuerySuppression([]string{"AAAA"}, nil, nil, nil, nil)
 		}
+		addLocalSuffixes()
 		if includeTailscale {
 			dnsRules = append(dnsRules, TailscaleDNSRuleWithTag(tailscaleDnsTag))
 		}
@@ -1105,6 +1109,7 @@ func buildDnsObjectWithTailscaleTags(
 		if !directIPv6 && len(clientInbounds) > 0 {
 			addClientQuerySuppression([]string{"AAAA", "HTTPS", "SVCB"}, nil, nil, nil, nil)
 		}
+		addLocalSuffixes()
 		if includeTailscale {
 			dnsRules = append(dnsRules, TailscaleDNSRuleWithTag(tailscaleDnsTag))
 		}
@@ -1261,7 +1266,7 @@ func parseDnsServer(raw, tag, detour, bootstrapResolver string) map[string]any {
 			}
 		}
 	}
-	if serverHost != "" && !isIpLiteral(serverHost) && tag != "dns-local" {
+	if serverHost != "" && !isIpLiteral(serverHost) && tag != "dns-local" && detour == "" {
 		obj["domain_resolver"] = bootstrapResolver
 	}
 	if detour != "" {
@@ -1309,7 +1314,7 @@ func buildRouteRulesWithDirectResolve(
 	var domainRuleSets []string
 	for _, rawTag := range requestedRuleSets {
 		tag := strings.ToLower(strings.TrimSpace(rawTag))
-		if availableRuleSets[tag] {
+		if tag == "geoip-private" || availableRuleSets[tag] {
 			ruleSets = append(ruleSets, tag)
 			if !strings.HasPrefix(tag, "geoip-") {
 				domainRuleSets = append(domainRuleSets, tag)
@@ -1425,10 +1430,19 @@ func buildRouteRulesWithDirectResolve(
 		}
 		out = append(out, obj)
 	}
-	if hasRS && !(r.Invert && hasManual) {
-		add(map[string]any{"rule_set": ruleSets}, len(domainRuleSets) > 0)
+	hasPrivate := slices.Contains(ruleSets, "geoip-private")
+	if hasPrivate {
+		ruleSets = slices.DeleteFunc(ruleSets, func(t string) bool { return t == "geoip-private" })
 	}
-	if hasManual {
+	if hasRS && !r.Invert {
+		if hasPrivate {
+			add(map[string]any{"ip_is_private": true}, false)
+		}
+		if len(ruleSets) > 0 {
+			add(map[string]any{"rule_set": ruleSets}, len(domainRuleSets) > 0)
+		}
+	}
+	if hasManual || (hasRS && r.Invert) {
 		obj := map[string]any{}
 		if len(domains) > 0 {
 			obj["domain"] = domains
@@ -1445,8 +1459,14 @@ func buildRouteRulesWithDirectResolve(
 		if len(cidrs) > 0 {
 			obj["ip_cidr"] = cidrs
 		}
+		// Keep all inverted destinations in one matcher, including native private IPs.
 		if hasRS && r.Invert {
-			obj["rule_set"] = ruleSets
+			if hasPrivate {
+				obj["ip_is_private"] = true
+			}
+			if len(ruleSets) > 0 {
+				obj["rule_set"] = ruleSets
+			}
 		}
 		add(obj, hasManualDomains)
 	}
@@ -1650,7 +1670,7 @@ func validateRuleSetDependencies(
 		seenMissing := make(map[string]bool)
 		for _, rawTag := range requested {
 			tag := strings.ToLower(strings.TrimSpace(rawTag))
-			if tag == "" || availableRuleSets[tag] || seenMissing[tag] {
+			if tag == "" || tag == "geoip-private" || availableRuleSets[tag] || seenMissing[tag] {
 				continue
 			}
 			seenMissing[tag] = true

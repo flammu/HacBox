@@ -121,11 +121,16 @@ fn outbound_display(
         "BLOCK" | "REJECT" => (s.outbound_block.to_string(), StatusTone::Danger),
         "TAILSCALE" => ("Tailscale".to_string(), StatusTone::Info),
         _ => {
-            if let Some(id_str) = trimmed.strip_prefix("node:")
+            if let Some(tag) = trimmed.strip_prefix("pg:") {
+                return (tag.to_owned(), StatusTone::Accent);
+            }
+            if let Some(id_str) = trimmed
+                .strip_prefix("node:")
+                .or_else(|| trimmed.strip_prefix("node_"))
                 && let Ok(pid) = id_str.parse::<i64>()
                 && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
             {
-                return (format!("[CHAIN] {}", p.name), StatusTone::Accent);
+                return (format!("[{}] {}", p.protocol, p.name), StatusTone::Accent);
             }
             (trimmed.to_string(), StatusTone::Info)
         }
@@ -184,24 +189,52 @@ fn summarize_rule_matchers(r: &RoutingRule) -> String {
     }
 }
 
-fn dispatch_swap_rules(
-    st: &mut HacAppState,
-    mut a: RoutingRule,
-    mut b: RoutingRule,
-    idx_a: usize,
-    idx_b: usize,
-) {
-    if a.order_index == b.order_index {
-        if idx_b < idx_a {
-            a.order_index = b.order_index.saturating_sub(1);
-        } else {
-            a.order_index = b.order_index.saturating_add(1);
-        }
-        st.dispatch(AppCommand::SaveRoutingRule(Box::new(a)));
-    } else {
-        std::mem::swap(&mut a.order_index, &mut b.order_index);
-        st.dispatch(AppCommand::SwapRoutingRules(Box::new(a), Box::new(b)));
-    }
+fn dispatch_swap_rules(st: &mut HacAppState, mut a: RoutingRule, mut b: RoutingRule) {
+    std::mem::swap(&mut a.order_index, &mut b.order_index);
+    st.dispatch(AppCommand::SwapRoutingRules(Box::new(a), Box::new(b)));
+}
+
+fn reorder_buttons(
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    rules: &[RoutingRule],
+    idx: usize,
+) -> El {
+    let rule = &rules[idx];
+    let rid = rule.id;
+    let prev_rule = idx.checked_sub(1).and_then(|p| rules.get(p).cloned());
+    let next_rule = rules.get(idx + 1).cloned();
+    let cur_for_up = rule.clone();
+    let cur_for_down = rule.clone();
+    row()
+        .center_y()
+        .gap(4.0)
+        .child(micro_icon_button(
+            theme,
+            format!("rule-up-{rid}"),
+            HacGlyph::ArrowUp,
+            s.chain_move_up,
+            false,
+            prev_rule.is_none(),
+            move |st: &mut HacAppState| {
+                if let Some(prev) = prev_rule.clone() {
+                    dispatch_swap_rules(st, cur_for_up.clone(), prev);
+                }
+            },
+        ))
+        .child(micro_icon_button(
+            theme,
+            format!("rule-down-{rid}"),
+            HacGlyph::ArrowDown,
+            s.chain_move_down,
+            false,
+            next_rule.is_none(),
+            move |st: &mut HacAppState| {
+                if let Some(next) = next_rule.clone() {
+                    dispatch_swap_rules(st, cur_for_down.clone(), next);
+                }
+            },
+        ))
 }
 
 fn build_rule_card(
@@ -233,10 +266,6 @@ fn build_rule_card(
         },
     );
 
-    let prev_rule = idx.checked_sub(1).and_then(|p| rules.get(p).cloned());
-    let next_rule = rules.get(idx + 1).cloned();
-    let cur_for_up = rule.clone();
-    let cur_for_down = rule.clone();
     let draft_for_edit = RoutingRuleDraft::from_rule(rule);
     let del_desc = display_name.clone();
 
@@ -262,35 +291,7 @@ fn build_rule_card(
             Some(out_tone.accent_color(theme)),
         ));
 
-    let actions = row()
-        .center_y()
-        .gap(4.0)
-        .child(micro_icon_button(
-            theme,
-            format!("rule-up-{rid}"),
-            HacGlyph::ArrowUp,
-            s.chain_move_up,
-            false,
-            prev_rule.is_none(),
-            move |st: &mut HacAppState| {
-                if let Some(prev) = prev_rule.clone() {
-                    dispatch_swap_rules(st, cur_for_up.clone(), prev, idx, idx.saturating_sub(1));
-                }
-            },
-        ))
-        .child(micro_icon_button(
-            theme,
-            format!("rule-down-{rid}"),
-            HacGlyph::ArrowDown,
-            s.chain_move_down,
-            false,
-            next_rule.is_none(),
-            move |st: &mut HacAppState| {
-                if let Some(next) = next_rule.clone() {
-                    dispatch_swap_rules(st, cur_for_down.clone(), next, idx, idx + 1);
-                }
-            },
-        ))
+    let actions = reorder_buttons(theme, s, rules, idx)
         .child(micro_icon_button(
             theme,
             format!("rule-edit-{rid}"),
@@ -433,6 +434,7 @@ fn build_virtual_rule_row(
             row()
                 .center_y()
                 .gap(2.0)
+                .child(reorder_buttons(theme, s, rules, idx))
                 .child(micro_icon_button(
                     theme,
                     format!("rule-edit-{rid}"),

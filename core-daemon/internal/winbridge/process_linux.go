@@ -79,6 +79,26 @@ func (m *linuxMatcher) permitsExe(dir, path string, pid, self uint32) bool {
 	return m.permits(pid, self, path)
 }
 
+// OverlayFS can report a layer device for a regular file, while the hook
+// reads i_sb->s_dev. Directories on that mount report the overlay device.
+// Never borrow a directory's device across a bind mount or subvolume.
+func executableDevice(file, parent string, st *unix.Stat_t) uint32 {
+	major, minor := unix.Major(st.Dev), unix.Minor(st.Dev)
+	var fs unix.Statfs_t
+	if unix.Statfs(file, &fs) == nil && fs.Type == unix.OVERLAYFS_SUPER_MAGIC {
+		var exe, dir unix.Statx_t
+		if unix.Statx(unix.AT_FDCWD, file, 0, unix.STATX_MNT_ID|unix.STATX_INO, &exe) == nil &&
+			exe.Mask&unix.STATX_MNT_ID != 0 && exe.Ino == st.Ino &&
+			exe.Dev_major == major && exe.Dev_minor == minor &&
+			unix.Statx(unix.AT_FDCWD, parent, 0, unix.STATX_MNT_ID, &dir) == nil &&
+			dir.Mask&unix.STATX_MNT_ID != 0 && dir.Mnt_id == exe.Mnt_id {
+			major, minor = dir.Dev_major, dir.Dev_minor
+		}
+	}
+	// Kernel dev_t uses a 12/20 split, unlike the userspace stat encoding.
+	return major<<20 | minor
+}
+
 // An executable may be replaced between readlink and stat. Compare the file
 // before and after so a path match never authorizes the replacement by mistake.
 func inspectProcess(dir string, matcher *linuxMatcher, pid, self, epoch uint32) (processID, bool, error) {
@@ -105,8 +125,7 @@ func inspectProcess(dir string, matcher *linuxMatcher, pid, self, epoch uint32) 
 	if before.Ino != after.Ino || before.Dev != after.Dev {
 		return processID{}, false, nil
 	}
-	// Kernel dev_t uses a 12/20 split, unlike the userspace stat encoding.
-	dev := unix.Major(after.Dev)<<20 | unix.Minor(after.Dev)
+	dev := executableDevice(exe, filepath.Join(dir, "root", filepath.Dir(path)), &after)
 	return processID{Birth: birth, Inode: after.Ino, Device: dev, Epoch: epoch, PID: pid}, true, nil
 }
 

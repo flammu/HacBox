@@ -1,0 +1,17 @@
+{
+  "aadVersion": 1,
+  "encrypted": true,
+  "schemaVersion": 1,
+  "engineVersion": 0,
+  "updatedAtMs": 42,
+  "kdf": "pbkdf2-sha256",
+  "iterations": 120000,
+  "salt": "AAECAwQFBgcICQoLDA0ODw==",
+  "nonce": "AQIDBAUGBwgJCgsM",
+  "ciphertext": "FkAa2XSQy70lGVwu6K936MXeik5ncRMBJA9/fjZhwz7K+wjkVxN8NenovLKXcV7HKtpCyzfv/E3tzXNkJr+K9lZN1uZlYG+WYawustjAot4S5GiN/mbpMQXRZEUwukyCSAbH0lw6dkI0R+lfHBV9ygg2RWfQrFB4SwrmmHogP9FbgisPPMXKsUhicl8WAo4fEMaRDH/LPwEdsGm8h6rSQezOWuslWQ==",
+  "deviceName": "fixture",
+  "platform": "android",
+  "groupCount": 0,
+  "ruleCount": 0,
+  "profileCount": 0
+}

@@ -155,6 +155,9 @@ func (j *mirrorJournal) rollback(logger *updateLogger) error {
 func (j *mirrorJournal) commit() {
 	if j != nil && j.backupDir != "" {
 		_ = os.RemoveAll(j.backupDir)
+		if j.installDir == "" {
+			return
+		}
 		cleanupStaleCLIBackups(j.installDir)
 		cleanupStaleRenameBackups(filepath.Join(j.installDir, "resources", "bin"))
 	}
@@ -286,12 +289,30 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) (result error) {
 		waitForPIDExit(uint32(plan.PidToWait), 20*time.Second)
 	}
 	binExePath := filepath.Join(plan.InstallDir, "resources", "bin", "hacbox-core.exe")
-	svcRunning, svcPointsHere, _ := inspectServiceBinding(binExePath)
+	binding, err := inspectServiceBinding(binExePath)
+	if err != nil {
+		writeApplyResult(&plan, false, err)
+		relaunchHacBox(&plan, logger)
+		return err
+	}
+	svcRunning, svcPointsHere := binding.running, binding.here
 	terminateInstallDirProcesses(plan.InstallDir, plan.ExePath, uint32(plan.PidToWait), !(svcRunning && svcPointsHere), logger)
 	time.Sleep(350 * time.Millisecond)
 
-	// MSI direct passive upgrade flow
-	if strings.TrimSpace(plan.MsiPath) != "" {
+	// Keep msiexec in the initiating process. The elevated helper only
+	// synchronizes files and the service, including on the first legacy upgrade.
+	applyStep := func(elevate bool) error {
+		if !elevate || IsElevated() {
+			return runPrivilegedUpdateStep(&plan, logger)
+		}
+		selfExe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("resolve updater executable: %w", err)
+		}
+		logger.logf("Requesting UAC on HacBox Core binary: %s", filepath.Base(selfExe))
+		return runElevatedAndWait(selfExe, fmt.Sprintf(`--apply-update-privileged "%s"`, planPath), 120*time.Second)
+	}
+	applyErr := applyWindowsPackage(&plan, binding, applyStep, func() error {
 		logger.logf("Running native MSI upgrade: %s", plan.MsiPath)
 		msiClean := strings.ReplaceAll(plan.MsiPath, `"`, "")
 		dirClean := strings.ReplaceAll(strings.TrimRight(plan.InstallDir, `\`), `"`, "")
@@ -300,53 +321,8 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) (result error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			CmdLine: fmt.Sprintf(`msiexec.exe /i "%s" /passive APPLICATIONFOLDER="%s"`, msiClean, dirClean),
 		}
-		if err := cmd.Run(); err != nil {
-			logger.logf("msiexec failed: %v", err)
-			writeApplyResult(&plan, false, fmt.Errorf("msiexec failed: %w", err))
-			relaunchHacBox(&plan, logger)
-			return fmt.Errorf("msiexec failed: %w", err)
-		}
-		writeApplyResult(&plan, true, nil)
-		notifyShellIconsChanged()
-		relaunchHacBox(&plan, logger)
-		logger.logf("=== Native MSI update finished ===")
-		return nil
-	}
-
-	if strings.TrimSpace(plan.SourceDir) == "" {
-		err := fmt.Errorf("update plan missing sourceDir")
-		writeApplyResult(&plan, false, err)
-		relaunchHacBox(&plan, logger)
-		return err
-	}
-
-	writable := isDirWritableNative(plan.InstallDir)
-	changedCore, _ := diffCoreBinaries(plan.SourceDir, plan.InstallDir)
-	coreChanged := len(changedCore) > 0
-	needElevation := !writable || (svcRunning && svcPointsHere && coreChanged)
-
-	logger.logf("State writable=%v svcRunning=%v svcPointsHere=%v coreChanged=%v isElevated=%v",
-		writable, svcRunning, svcPointsHere, coreChanged, IsElevated())
-
-	var applyErr error
-	if needElevation && !IsElevated() {
-		selfExe, exeErr := os.Executable()
-		if exeErr != nil {
-			return fmt.Errorf("resolve updater executable: %w", exeErr)
-		}
-		params := fmt.Sprintf(`--apply-update-privileged "%s"`, planPath)
-		logger.logf("Requesting single native UAC on HacBox Core binary: %s", filepath.Base(selfExe))
-		applyErr = runElevatedAndWait(selfExe, params, 120*time.Second)
-		if applyErr == nil {
-			logger.logf("Privileged update step succeeded")
-		} else {
-			// Strictly abort on UAC cancellation, failure, or timeout — never launch a second
-			// unprivileged writer or leave service/binary versions mismatched.
-			logger.logf("Privileged update step aborted: %v", applyErr)
-		}
-	} else {
-		applyErr = runPrivilegedUpdateStep(&plan, logger)
-	}
+		return cmd.Run()
+	})
 
 	if applyErr != nil {
 		logger.logf("ERROR: update apply failed (preserving package for retry): %v", applyErr)
@@ -373,6 +349,31 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) (result error) {
 	relaunchHacBox(&plan, logger)
 	logger.logf("=== Native HacBox update complete ===")
 	return nil
+}
+
+func applyWindowsPackage(plan *WindowsUpdatePlan, binding serviceBinding, applyStep func(bool) error, runMSI func() error) error {
+	if strings.TrimSpace(plan.MsiPath) != "" {
+		plan.SourceDir = plan.InstallDir
+		if binding.legacyCommand != "" {
+			// Move the current version out of the install tree first. If MSI fails
+			// the protected copy remains usable and no restart is required.
+			if err := applyStep(true); err != nil {
+				return fmt.Errorf("migrate legacy service before MSI: %w", err)
+			}
+			binding.legacyCommand = ""
+		}
+		if err := runMSI(); err != nil {
+			return fmt.Errorf("msiexec failed: %w", err)
+		}
+		if !binding.needsUpdate(plan.InstallDir) {
+			return nil
+		}
+		return applyStep(true)
+	}
+	if strings.TrimSpace(plan.SourceDir) == "" {
+		return errors.New("update plan missing sourceDir")
+	}
+	return applyStep(!isDirWritableNative(plan.InstallDir) || binding.needsUpdate(plan.SourceDir))
 }
 
 // A named kernel object is released automatically if the updater exits.
@@ -411,18 +412,44 @@ func acquireUpdateLease(installDir string, child bool) (windows.Handle, error) {
 func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) error {
 	binDir := filepath.Join(plan.InstallDir, "resources", "bin")
 	binExePath := filepath.Join(binDir, "hacbox-core.exe")
-	svcRunning, svcPointsHere, svcDataDir := inspectServiceBinding(binExePath)
-	changedCore, skipRel := diffCoreBinaries(plan.SourceDir, plan.InstallDir)
-	coreChanged := len(changedCore) > 0
-	manageService := svcRunning && svcPointsHere && coreChanged
+	binding, err := inspectServiceBinding(binExePath)
+	if err != nil {
+		return err
+	}
+	msi := strings.TrimSpace(plan.MsiPath) != ""
+	if msi {
+		plan.SourceDir = plan.InstallDir
+	}
+	svcDataDir := binding.dataDir
+	var skipRel map[string]bool
+	updateService := binding.needsUpdate(plan.SourceDir)
+	manageService := binding.running && updateService
+	if msi && !updateService {
+		return nil
+	}
 
-	if manageService && !IsElevated() {
-		return fmt.Errorf("administrator privileges required to update running %s", ServiceName)
+	if updateService && !IsElevated() {
+		return fmt.Errorf("administrator privileges required to update %s", ServiceName)
 	}
 
 	// Pre-flight structural validation before stopping service or mutating any files.
-	if err := preflightMirrorCompatibility(plan.SourceDir, plan.InstallDir, skipRel); err != nil {
-		return err
+	if !msi {
+		_, skipRel = diffCoreBinaries(plan.SourceDir, plan.InstallDir)
+		if err := preflightMirrorCompatibility(plan.SourceDir, plan.InstallDir, skipRel); err != nil {
+			return err
+		}
+	}
+	var migrated string
+	if binding.legacyCommand != "" {
+		migrated, err = binding.migratedCommand()
+		if err != nil {
+			return err
+		}
+	}
+	if updateService {
+		if err := prepareServiceDir(binding.stagedDir); err != nil {
+			return err
+		}
 	}
 
 	if manageService {
@@ -434,9 +461,21 @@ func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) erro
 
 	cleanupStaleBinBackups(binDir)
 
-	journal, err := mirrorDirectoryTransactional(plan.SourceDir, plan.InstallDir, skipRel, logger)
+	var journal, files *mirrorJournal
+	if !msi {
+		journal, err = mirrorDirectoryTransactional(plan.SourceDir, plan.InstallDir, skipRel, logger)
+	}
+	if err == nil && updateService {
+		files, err = stageServiceUpdate(binExePath, binding.stagedDir)
+		if err == nil && !sameServiceFile(binExePath, filepath.Join(binding.stagedDir, "hacbox-core.exe")) {
+			err = errors.New("staged core mismatch")
+		}
+	}
+	if err == nil && migrated != "" {
+		err = changeServiceCommand(binding.legacyCommand, migrated)
+	}
 	if err != nil {
-		rbErr := journal.rollback(logger)
+		rbErr := errors.Join(files.rollback(logger), journal.rollback(logger))
 		var svcErr error
 		if manageService && rbErr == nil {
 			svcErr = startServiceNative(ServiceName, 10*time.Second)
@@ -452,16 +491,22 @@ func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) erro
 
 	if manageService {
 		rollbackServiceUpdate := func(reason string, cause error) error {
-			stopErr := stopServiceNative(ServiceName, 8*time.Second)
-			rbErr := journal.rollback(logger)
+			if err := stopServiceNative(ServiceName, 8*time.Second); err != nil {
+				// Leave the installed bundle and service at the same version.
+				// Never swap only a subset of files under a still-running service.
+				return errors.Join(fmt.Errorf("%s: rollback suspended, cannot confirm service stopped: %w", reason, err), cause)
+			}
+			if migrated != "" {
+				if err := changeServiceCommand(migrated, binding.legacyCommand); err != nil {
+					return errors.Join(cause, fmt.Errorf("cannot restore service binding: %w", err))
+				}
+			}
+			rbErr := errors.Join(files.rollback(logger), journal.rollback(logger))
 			var restartErr error
 			if rbErr == nil {
 				restartErr = startServiceNative(ServiceName, 10*time.Second)
 			}
 			var details []string
-			if stopErr != nil {
-				details = append(details, fmt.Sprintf("stop failed service: %v", stopErr))
-			}
 			if rbErr != nil {
 				details = append(details, rbErr.Error())
 			}
@@ -509,6 +554,10 @@ func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) erro
 		}
 	}
 
+	files.commit()
+	if msi {
+		return nil
+	}
 	journal.commit()
 	cleanupLegacyElectronRuntime(plan.SourceDir, plan.InstallDir, logger)
 	return nil
@@ -772,27 +821,113 @@ func isDirWritableNative(dir string) bool {
 	return true
 }
 
-func extractServiceDataDir(binLine string) string {
-	idx := strings.Index(strings.ToLower(binLine), "--data-dir")
-	if idx < 0 {
+func serviceOption(cmd, key string) string {
+	args, err := windows.DecomposeCommandLine(cmd)
+	if err != nil {
 		return ""
 	}
-	rest := strings.TrimSpace(binLine[idx+len("--data-dir"):])
-	rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
-	if rest == "" {
-		return ""
-	}
-	if strings.HasPrefix(rest, `"`) {
-		rest = rest[1:]
-		if end := strings.IndexByte(rest, '"'); end >= 0 {
-			return strings.TrimSpace(rest[:end])
+	for i, raw := range args {
+		if raw == key && i+1 < len(args) {
+			return args[i+1]
 		}
-		return strings.TrimSpace(rest)
+		if v, ok := strings.CutPrefix(raw, key+"="); ok {
+			return v
+		}
 	}
-	if end := strings.IndexAny(rest, " \t"); end >= 0 {
-		return strings.TrimSpace(rest[:end])
+	return ""
+}
+
+type serviceBinding struct {
+	running, here      bool
+	dataDir, stagedDir string
+	legacyCommand      string
+}
+
+func matchServiceBinding(cmd, expectedCoreExe, protectedDir string) serviceBinding {
+	b := serviceBinding{dataDir: serviceOption(cmd, "--data-dir")}
+	exe := extractServiceExecutablePath(cmd)
+	if exe == "" {
+		return b
 	}
-	return strings.TrimSpace(rest)
+	if strings.EqualFold(filepath.Clean(exe), filepath.Clean(expectedCoreExe)) {
+		b.here, b.stagedDir, b.legacyCommand = true, protectedDir, cmd
+		return b
+	}
+	if protectedDir != "" && strings.EqualFold(filepath.Clean(exe), filepath.Join(protectedDir, "hacbox-core.exe")) {
+		// The protected executable is shared by all installations. Only its
+		// registered ruleset directory identifies the owning desktop bundle.
+		rules := serviceOption(cmd, "--ruleset-dir")
+		expectedRules := filepath.Join(filepath.Dir(expectedCoreExe), "..", "rulesets")
+		if rules != "" && strings.EqualFold(filepath.Clean(rules), expectedRules) {
+			b.here = true
+			b.stagedDir = protectedDir
+		}
+	}
+	return b
+}
+
+func (b serviceBinding) needsUpdate(src string) bool {
+	if !b.here {
+		return false
+	}
+	if b.legacyCommand != "" {
+		return true
+	}
+	for _, name := range []string{"hacbox-core.exe", "WinDivert.dll", "WinDivert64.sys"} {
+		path := filepath.Join(src, "resources", "bin", name)
+		if _, err := os.Stat(path); err == nil && !sameServiceFile(path, filepath.Join(b.stagedDir, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b serviceBinding) migratedCommand() (string, error) {
+	original := strings.TrimSpace(b.legacyCommand)
+	exe := extractServiceExecutablePath(original)
+	if exe == "" || b.stagedDir == "" {
+		return "", errors.New("missing service executable")
+	}
+	// Some legacy installations did not quote a path with spaces.
+	tail := original[len(exe):]
+	if strings.HasPrefix(original, `"`) {
+		tail = strings.TrimPrefix(original, `"`+exe+`"`)
+	}
+	cmd := windows.EscapeArg(filepath.Join(b.stagedDir, "hacbox-core.exe")) + tail
+	rules := filepath.Join(filepath.Dir(exe), "..", "rulesets")
+	if existing := serviceOption(cmd, "--ruleset-dir"); existing == "" {
+		cmd += " --ruleset-dir " + windows.EscapeArg(rules)
+	} else if !strings.EqualFold(filepath.Clean(existing), rules) {
+		return "", errors.New("legacy service uses a different ruleset directory")
+	}
+	return cmd, nil
+}
+
+// Change only ImagePath. Preserve the service account, startup policy and recovery settings.
+func changeServiceCommand(before, after string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	service, err := m.OpenService(ServiceName)
+	if err != nil {
+		return err
+	}
+	defer service.Close()
+	config, err := service.Config()
+	if err != nil {
+		return err
+	}
+	if config.BinaryPathName != before {
+		return errors.New("service binding changed during update")
+	}
+	path, err := windows.UTF16PtrFromString(after)
+	if err != nil {
+		return err
+	}
+	const keep = windows.SERVICE_NO_CHANGE
+	return windows.ChangeServiceConfig(service.Handle, keep, keep, keep, path, nil, nil, nil, nil, nil, nil)
 }
 
 func extractServiceExecutablePath(binLine string) string {
@@ -826,47 +961,67 @@ func extractServiceExecutablePath(binLine string) string {
 	return s
 }
 
-func inspectServiceBinding(expectedCoreExe string) (running bool, pointsHere bool, svcDataDir string) {
+func inspectServiceBinding(expectedCoreExe string) (serviceBinding, error) {
+	var b serviceBinding
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
-		return false, false, ""
+		return b, err
 	}
 	defer windows.CloseServiceHandle(scm)
-
-	namePtr, err := windows.UTF16PtrFromString(ServiceName)
+	name, _ := windows.UTF16PtrFromString(ServiceName)
+	handle, err := windows.OpenService(scm, name, windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return b, nil
+	}
 	if err != nil {
-		return false, false, ""
+		return b, err
 	}
-	svcHandle, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG)
+	defer windows.CloseServiceHandle(handle)
+	svcObj := mgr.Service{Name: ServiceName, Handle: handle}
+	cfg, err := svcObj.Config()
 	if err != nil {
-		return false, false, ""
+		return b, err
 	}
-	defer windows.CloseServiceHandle(svcHandle)
-
-	var st windows.SERVICE_STATUS
-	if err := windows.QueryServiceStatus(svcHandle, &st); err == nil {
-		running = st.CurrentState == windows.SERVICE_RUNNING ||
-			st.CurrentState == windows.SERVICE_START_PENDING ||
-			st.CurrentState == windows.SERVICE_STOP_PENDING ||
-			st.CurrentState == windows.SERVICE_CONTINUE_PENDING ||
-			st.CurrentState == windows.SERVICE_PAUSE_PENDING
+	dir, err := protectedServiceDir()
+	if err != nil {
+		return b, err
 	}
+	b = matchServiceBinding(cfg.BinaryPathName, expectedCoreExe, dir)
+	st, err := svcObj.Query()
+	if err != nil {
+		return b, err
+	}
+	b.running = st.State != svc.Stopped
+	return b, nil
+}
 
-	var needed uint32
-	_ = windows.QueryServiceConfig(svcHandle, nil, 0, &needed)
-	if needed > 0 {
-		buf := make([]byte, needed)
-		cfg := (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buf[0]))
-		if err := windows.QueryServiceConfig(svcHandle, cfg, needed, &needed); err == nil && cfg.BinaryPathName != nil {
-			rawLine := windows.UTF16PtrToString(cfg.BinaryPathName)
-			svcExe := extractServiceExecutablePath(rawLine)
-			if svcExe != "" {
-				pointsHere = strings.EqualFold(filepath.Clean(svcExe), filepath.Clean(expectedCoreExe))
-			}
-			svcDataDir = extractServiceDataDir(rawLine)
+type serviceController interface {
+	Start(...string) error
+	Query() (svc.Status, error)
+	Control(svc.Cmd) (svc.Status, error)
+}
+
+func stopAndWait(s serviceController, timeout time.Duration) error {
+	st, err := s.Query()
+	if err != nil || st.State == svc.Stopped {
+		return err
+	}
+	if st.State != svc.StopPending {
+		if _, err = s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			return err
 		}
 	}
-	return running, pointsHere, svcDataDir
+	deadline := time.Now().Add(timeout)
+	for {
+		st, err = s.Query()
+		if err != nil || st.State == svc.Stopped {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("service did not stop within %v", timeout)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 func stopServiceNative(name string, timeout time.Duration) error {
@@ -878,20 +1033,10 @@ func stopServiceNative(name string, timeout time.Duration) error {
 
 	s, err := m.OpenService(name)
 	if err != nil {
-		return nil
+		return err
 	}
 	defer s.Close()
-
-	_, _ = s.Control(svc.Stop)
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		st, qErr := s.Query()
-		if qErr != nil || st.State == svc.Stopped {
-			return nil
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	return fmt.Errorf("service %s did not stop within %v", name, timeout)
+	return stopAndWait(s, timeout)
 }
 
 func startServiceNative(name string, timeout time.Duration) error {
@@ -907,20 +1052,29 @@ func startServiceNative(name string, timeout time.Duration) error {
 	}
 	defer s.Close()
 
+	return startAndWait(s, timeout)
+}
+
+func startAndWait(s serviceController, timeout time.Duration) error {
 	if err := s.Start(); err != nil {
 		if st, qErr := s.Query(); qErr != nil || st.State != svc.Running {
 			return err
 		}
 	}
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		st, qErr := s.Query()
-		if qErr == nil && st.State == svc.Running {
+	for {
+		st, err := s.Query()
+		if err != nil {
+			return err
+		}
+		if st.State == svc.Running {
 			return nil
+		}
+		if st.State == svc.Stopped || !time.Now().Before(deadline) {
+			return fmt.Errorf("service %s failed to enter RUNNING (state %d, exit code %d)", ServiceName, st.State, st.Win32ExitCode)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return fmt.Errorf("service %s did not enter RUNNING within %v", name, timeout)
 }
 
 func diffCoreBinaries(sourceDir, installDir string) (changed []string, skipRel map[string]bool) {

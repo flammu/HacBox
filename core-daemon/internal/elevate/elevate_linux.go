@@ -20,6 +20,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -28,8 +29,6 @@ const (
 	LinuxInstalledDir      = "/usr/local/libexec/hacbox"
 	LinuxInstalledBinPath  = "/usr/local/libexec/hacbox/hacbox-core"
 	LinuxInstalledRulesDir = "/usr/local/libexec/hacbox/rulesets"
-
-	capNetAdminBit = 12
 )
 
 func CurrentUserSID() string {
@@ -39,6 +38,18 @@ func CurrentUserSID() string {
 // ParseCapEffNetAdmin inspects Linux /proc/self/status text and returns true
 // when CAP_NET_ADMIN (bit 12) is set in CapEff.
 func ParseCapEffNetAdmin(procStatus string) bool {
+	return effectiveCaps(procStatus)&(1<<unix.CAP_NET_ADMIN) != 0
+}
+
+// The standard systemd unit deliberately lacks both credential-changing
+// capabilities. In that case only the desktop session can restore its proxy.
+func CanSwitchUser() bool {
+	raw, _ := os.ReadFile("/proc/self/status")
+	const required = 1<<unix.CAP_SETUID | 1<<unix.CAP_SETGID
+	return effectiveCaps(string(raw))&required == required
+}
+
+func effectiveCaps(procStatus string) uint64 {
 	for _, line := range strings.Split(procStatus, "\n") {
 		if !strings.HasPrefix(line, "CapEff:") {
 			continue
@@ -46,11 +57,11 @@ func ParseCapEffNetAdmin(procStatus string) bool {
 		hexVal := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
 		mask, err := strconv.ParseUint(hexVal, 16, 64)
 		if err != nil {
-			return false
+			return 0
 		}
-		return (mask & (uint64(1) << capNetAdminBit)) != 0
+		return mask
 	}
-	return false
+	return 0
 }
 
 func hasCapNetAdmin() bool {
@@ -432,12 +443,14 @@ func renderSystemdUnit(binPath, dataDir, rulesetDir, userSID string) (string, er
 		"Wants=network-online.target",
 		"",
 		"[Service]",
-		"Type=simple",
+		"Type=notify",
 		"Environment=HACBOX_SYSTEMD_SERVICE=1",
 		"ExecStart=" + strings.Join(execParts, " "),
 		"Restart=on-failure",
 		"RestartSec=2s",
 		"RuntimeDirectory=hacbox",
+		"StateDirectory=hacbox-dns",
+		"StateDirectoryMode=0700",
 		"RuntimeDirectoryMode=0750",
 		"CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_BPF CAP_PERFMON",
 		"ProtectSystem=strict",
@@ -595,6 +608,7 @@ func UninstallServiceDirect() error {
 	if err := os.Remove(LinuxUnitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove systemd unit: %w", err)
 	}
+	_ = os.Remove(LinuxUnitPath + ".d/20-hacbox-dns.conf")
 	_ = os.Remove(LinuxInstalledBinPath)
 	_ = os.RemoveAll(LinuxInstalledRulesDir)
 	_ = os.Remove(LinuxInstalledDir)

@@ -161,10 +161,7 @@ fn egress_empty_status_label(state: &HacAppState, s: &'static UiStrings) -> &'st
     }
 }
 
-fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -> String {
-    if is_direct_mode(state) {
-        return s.mode_direct.to_string();
-    }
+pub(crate) fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -> String {
     let mut parts = Vec::new();
     if state.settings.system_proxy_enabled {
         parts.push(s.system_proxy);
@@ -876,18 +873,19 @@ fn build_inline_egress(
             }
         };
 
-        let badge = if let Some(meter) = quality_meter(info, theme, s, compact) {
-            meter
+        let route = if info.is_direct {
+            s.egress_direct
         } else {
-            tiny_tag_pill(
-                theme,
-                if info.is_direct {
-                    s.egress_direct
-                } else {
-                    s.egress_proxy
-                },
-                (!info.is_direct).then_some(t.primary),
-            )
+            s.egress_proxy
+        };
+        let badge = if let Some(meter) = quality_meter(info, theme, s, compact) {
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(text(route).font(theme.ty.micro).color(t.text_muted))
+                .child(meter)
+        } else {
+            tiny_tag_pill(theme, route, (!info.is_direct).then_some(t.primary))
         };
 
         let ip_btn = row()

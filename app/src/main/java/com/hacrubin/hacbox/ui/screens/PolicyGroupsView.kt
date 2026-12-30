@@ -175,7 +175,7 @@ internal fun TinyPolicyPill(
 }
 
 internal fun isEnglishLanguage(language: AppLanguage): Boolean =
-    language == AppLanguage.EN
+    com.hacrubin.hacbox.ui.i18n.resolveStrings(language) === com.hacrubin.hacbox.ui.i18n.resolveStrings(AppLanguage.EN)
 
 // Traffic is persisted on the same rows as latency and configuration. Only the
 // latter affect the policy view. Profile actions look up the current row by ID.

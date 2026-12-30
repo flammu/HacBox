@@ -1,9 +1,11 @@
 package override
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -13,7 +15,9 @@ import (
 	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	singjson "github.com/sagernet/sing/common/json"
@@ -488,7 +492,7 @@ func TestClashOverridesPolicyGroupAdversarial(t *testing.T) {
 
 func TestProtectedModesAndRuleRefRemap(t *testing.T) {
 	const base = `{"route":{"final":"Main","rules":[{"action":"sniff"}]},"outbounds":[{"type":"selector","tag":"Main","outbounds":["node_2"]},{"tag":"node_2","type":"socks"},{"tag":"direct","type":"direct"}]}`
-	cfg := Config{Enabled: true, PrependRules: []string{"DOMAIN,qa.test,DIRECT"}, AppendRules: []string{"MATCH,DIRECT"}, JsonMergePatch: `{"route":{"final":"direct","rules":null},"outbounds":[],"log":{"level":"warn"}}`}
+	cfg := Config{Enabled: true, PrependRules: []string{"DOMAIN,qa.test,DIRECT"}, AppendRules: []string{"MATCH,DIRECT"}, JsonMergePatch: `{"route":{"final":"direct","rules":null},"outbounds":[],"dns":{"final":"direct"},"log":{"level":"warn"}}`}
 	for _, mode := range []string{"GLOBAL", "direct"} {
 		out, _, err := ApplyForMode(base, cfg, nil, "Main", mode)
 		if err != nil {
@@ -497,7 +501,7 @@ func TestProtectedModesAndRuleRefRemap(t *testing.T) {
 		var old, next map[string]any
 		json.Unmarshal([]byte(base), &old)
 		json.Unmarshal([]byte(out), &next)
-		if !reflect.DeepEqual(old["route"], next["route"]) || !reflect.DeepEqual(old["outbounds"], next["outbounds"]) || next["log"] == nil {
+		if !reflect.DeepEqual(old["route"], next["route"]) || !reflect.DeepEqual(old["outbounds"], next["outbounds"]) || next["dns"] != nil || next["log"] == nil {
 			t.Fatal(out)
 		}
 	}
@@ -528,5 +532,51 @@ func TestUnresolvedCloudFinalRejectsBeforeDefault(t *testing.T) {
 	raw, _, err := ApplyForMode(`{"outbounds":[{"tag":"direct","type":"direct"}],"route":{"final":"direct"}}`, Config{Enabled: true, AppendRules: []string{"MATCH,REJECT"}}, nil, "direct", "RULE")
 	if err != nil || !strings.Contains(raw, `"action": "reject"`) || strings.Contains(raw, `"final": "block"`) {
 		t.Fatal(raw, err)
+	}
+}
+
+func TestCustomDomainSetOnlyInDNS(t *testing.T) {
+	raw := `{"outbounds":[{"tag":"direct","type":"direct"},{"tag":"proxy","type":"direct"}],
+    "route":{"rule_set":[{"type":"inline","tag":"my-domains","rules":[{"domain_suffix":"example.org"}]},
+    {"type":"inline","tag":"my-ips","rules":[{"ip_cidr":"192.0.2.0/24"}]}]},
+    "dns":{"servers":[{"tag":"dns-direct","type":"local"},{"tag":"dns-remote","type":"local"}]}}`
+	cfg, warnings, err := ApplyToSingBoxJSON(raw, Config{Enabled: true, PrependRules: []string{"RULE-SET,my-domains,DIRECT", "RULE-SET,my-ips,DIRECT"}}, nil, "proxy")
+	var got struct {
+		DNS, Route struct{ Rules json.RawMessage }
+	}
+	if err != nil || json.Unmarshal([]byte(cfg), &got) != nil || !strings.Contains(string(got.DNS.Rules), "my-domains") || strings.Contains(string(got.DNS.Rules), "my-ips") || !strings.Contains(string(got.Route.Rules), "my-ips") {
+		t.Fatalf("%v %v %s", err, warnings, cfg)
+	}
+}
+
+func TestCustomDNSReadsRuleSetInsteadOfGuessingByPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		tag, rule string
+		domain    bool
+	}{
+		{"geoip-office", `{"domain_suffix":"example.test"}`, true},
+		{"geosite-office", `{"ip_cidr":"192.0.2.0/24"}`, false},
+		{"office", `{"type":"logical","mode":"or","rules":[{"domain":"a.example"},{"domain":"b.example"}]}`, true},
+	} {
+		raw := []byte(`{"version":3,"rules":[` + tc.rule + `]}`)
+		var src option.PlainRuleSetCompat
+		if err := json.Unmarshal(raw, &src); err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		if err := srs.Write(&b, src.Options, C.RuleSetVersionCurrent); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		for ext, data := range map[string][]byte{"srs": b.Bytes(), "json": raw} {
+			path := filepath.Join(dir, tc.tag+"."+ext)
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			got := ruleSetMatchesDomains(tc.tag, map[string]any{"type": "local", "path": path})
+			if got != tc.domain {
+				t.Errorf("tag=%s format=%s got domain=%v", tc.tag, ext, got)
+			}
+		}
 	}
 }

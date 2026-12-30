@@ -584,7 +584,10 @@ object CoreBridge {
         }.getOrDefault(false)
     }
 
-    fun smartAction(reset: Boolean) = runCatching { Libcore.smartAction(reset) }
+    fun smartAction(reset: Boolean) = runCatching {
+        check(libcoreInitialized) { "Core is not initialized" }
+        Libcore.smartAction(reset)
+    }
 
     fun getOutboundGroups(): List<OutboundGroupSnapshot> {
         if (!libcoreInitialized) return emptyList()

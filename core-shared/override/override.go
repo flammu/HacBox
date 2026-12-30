@@ -5,14 +5,19 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
+	"github.com/sagernet/sing-box/common/srs"
+	"github.com/sagernet/sing-box/option"
+	singjson "github.com/sagernet/sing/common/json"
 )
 
 var overrideNodeRefPattern = regexp.MustCompile(`(?i)node:(\d+)`)
@@ -463,12 +468,12 @@ func ApplyForModeWithOptions(configJSON string, cfg Config, subHosts map[string]
 			routeObj = map[string]any{}
 			root["route"] = routeObj
 		}
-		knownRuleSets := map[string]string{} // lowercase -> canonical tag
+		knownRuleSets := map[string]loadedRuleSet{}
 		if rsList, ok := routeObj["rule_set"].([]any); ok {
 			for _, item := range rsList {
 				if m, ok := item.(map[string]any); ok {
 					if tag, ok := m["tag"].(string); ok && tag != "" {
-						knownRuleSets[strings.ToLower(strings.TrimSpace(tag))] = tag
+						knownRuleSets[strings.ToLower(strings.TrimSpace(tag))] = loadedRuleSet{tag, sync.OnceValue(func() bool { return ruleSetMatchesDomains(tag, m) })}
 					}
 				}
 			}
@@ -530,7 +535,7 @@ func ApplyForModeWithOptions(configJSON string, cfg Config, subHosts map[string]
 			// implementation without changing its tag. Retain the compiled packet path.
 			for key := range pm {
 				switch strings.ToLower(key) {
-				case "route", "outbounds", "endpoints":
+				case "route", "outbounds", "endpoints", "dns":
 					delete(pm, key)
 				}
 			}
@@ -894,6 +899,13 @@ func injectOverrideDNSRules(root map[string]any, prependDNS, appendDNS []any) {
 			}
 			break
 		}
+		for i, item := range existing[:insertAt] {
+			m, _ := item.(map[string]any)
+			if m["action"] == "evaluate" && m["server"] == "dns-direct" && m["domain"] == nil && m["domain_suffix"] == nil && m["rule_set"] == nil && m["domain_regex"] == nil && m["domain_keyword"] == nil && m["type"] != "logical" {
+				insertAt = i
+				break
+			}
+		}
 		merged := make([]any, 0, len(existing)+len(appendDNS))
 		merged = append(merged, existing[:insertAt]...)
 		merged = append(merged, appendDNS...)
@@ -904,10 +916,54 @@ func injectOverrideDNSRules(root map[string]any, prependDNS, appendDNS []any) {
 	dnsObj["rules"] = existing
 }
 
+type loadedRuleSet struct {
+	tag            string
+	matchesDomains func() bool
+}
+
+// A custom tag says nothing about its contents. Only inspect sets referenced
+// from RULE-SET lines. IP-only sets cannot be used in DNS request rules.
+func ruleSetMatchesDomains(tag string, def map[string]any) bool {
+	if builtin := subscription.MapBuiltinRuleSetTag("GEOSITE", tag); strings.EqualFold(tag, builtin) && builtin != "" {
+		return strings.HasPrefix(builtin, "geosite-")
+	}
+	if def["type"] == "local" {
+		path, _ := def["path"].(string)
+		if def["format"] == "source" || (def["format"] != "binary" && strings.HasSuffix(strings.ToLower(path), ".json")) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return false
+			}
+			set, err := singjson.UnmarshalExtended[option.PlainRuleSetCompat](data)
+			return err == nil && hasDomainMatcher(set.Options.Rules)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		set, err := srs.Read(f, false)
+		return err == nil && hasDomainMatcher(set.Options.Rules)
+	}
+	raw, err := json.Marshal(def["rules"])
+	var rules []option.HeadlessRule
+	return err == nil && json.Unmarshal(raw, &rules) == nil && hasDomainMatcher(rules)
+}
+
+func hasDomainMatcher(rules []option.HeadlessRule) bool {
+	for _, r := range rules {
+		d := r.DefaultOptions
+		if d.DomainMatcher != nil || d.AdGuardDomainMatcher != nil || len(d.Domain)+len(d.DomainSuffix)+len(d.DomainRegex)+len(d.DomainKeyword)+len(d.AdGuardDomain) > 0 || hasDomainMatcher(r.LogicalOptions.Rules) {
+			return true
+		}
+	}
+	return false
+}
+
 func compileRuleLines(
 	lines []string,
 	knownTags map[string]bool,
-	knownRuleSets map[string]string,
+	knownRuleSets map[string]loadedRuleSet,
 	primaryTag string,
 	allowMatchFinal bool,
 	allowMissingNodeTargets bool,
@@ -959,6 +1015,9 @@ func compileRuleLines(
 				}
 			}
 			continue
+		}
+		if atom.Kind == "DOMAIN" || atom.Kind == "DOMAIN-SUFFIX" || atom.Kind == "DOMAIN-KEYWORD" {
+			atom.Value = strings.ToLower(atom.Value)
 		}
 		ruleObj := map[string]any{}
 		var dnsMatcher map[string]any
@@ -1029,27 +1088,33 @@ func compileRuleLines(
 			ruleObj["network"] = []string{strings.ToLower(atom.Value)}
 		case "GEOIP", "GEOSITE":
 			tag := subscription.MapBuiltinRuleSetTag(atom.Kind, atom.Value)
+			if tag == "geoip-private" {
+				ruleObj["ip_is_private"] = true
+				break
+			}
 			if tag == "" {
 				*warnings = append(*warnings, fmt.Sprintf("override rule %q: no bundled .srs for %s", line, atom.Value))
 				continue
 			}
-			canonical, ok := knownRuleSets[strings.ToLower(strings.TrimSpace(tag))]
+			set, ok := knownRuleSets[strings.ToLower(strings.TrimSpace(tag))]
 			if !ok {
 				*warnings = append(*warnings, fmt.Sprintf("override rule %q: rule-set %q is not loaded in active config", line, tag))
 				continue
 			}
+			canonical := set.tag
 			ruleObj["rule_set"] = []string{canonical}
 			if atom.Kind == "GEOSITE" && !strings.HasPrefix(strings.ToLower(canonical), "geoip-") {
 				dnsMatcher = map[string]any{"rule_set": []string{canonical}}
 			}
 		case "RULE-SET":
-			canonical, ok := knownRuleSets[strings.ToLower(strings.TrimSpace(atom.Value))]
+			set, ok := knownRuleSets[strings.ToLower(strings.TrimSpace(atom.Value))]
 			if !ok {
 				*warnings = append(*warnings, fmt.Sprintf("override rule %q: rule-set %q is not loaded in active config", line, atom.Value))
 				continue
 			}
+			canonical := set.tag
 			ruleObj["rule_set"] = []string{canonical}
-			if !strings.HasPrefix(strings.ToLower(canonical), "geoip-") {
+			if set.matchesDomains() {
 				dnsMatcher = map[string]any{"rule_set": []string{canonical}}
 			}
 		default:
@@ -1130,7 +1195,7 @@ func compileRuleLines(
 
 func addHostMap(dst, src map[string][]string, warnings *[]string) {
 	for rawHost, vals := range src {
-		host := strings.TrimSpace(rawHost)
+		host := strings.ToLower(strings.TrimSpace(rawHost))
 		if host == "" {
 			continue
 		}
@@ -1289,7 +1354,7 @@ func buildDnsServerObj(tag, raw, detour, domainResolver string) map[string]any {
 			obj["server_port"] = pn
 		}
 	}
-	if _, err := netip.ParseAddr(u.Hostname()); err != nil && domainResolver != "" {
+	if _, err := netip.ParseAddr(u.Hostname()); err != nil && domainResolver != "" && detour == "" {
 		obj["domain_resolver"] = domainResolver
 	}
 	if detour != "" {

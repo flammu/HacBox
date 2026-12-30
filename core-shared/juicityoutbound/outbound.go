@@ -417,10 +417,10 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			return nil, err
 		}
 		return &juicityStreamConn{
-			stream:   stream,
-			network:  networkByteTCP,
-			dst:      destination,
-			onClose:  release,
+			stream:  stream,
+			network: networkByteTCP,
+			dst:     destination,
+			onClose: release,
 		}, nil
 	case N.NetworkUDP:
 		pc, err := h.ListenPacket(ctx, destination)
@@ -460,6 +460,12 @@ type juicityStreamConn struct {
 
 func (c *juicityStreamConn) Read(p []byte) (int, error) {
 	return c.stream.Read(p)
+}
+
+func (c *juicityStreamConn) NeedHandshakeForWrite() bool {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return !c.headerSent
 }
 
 func (c *juicityStreamConn) Write(p []byte) (int, error) {

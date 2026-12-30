@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -66,10 +67,10 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
-	ctx         context.Context
-	logger      logger.ContextLogger
-	dnsRouter   adapter.DNSRouter
-	queryOpts   adapter.DNSQueryOptions
+	ctx       context.Context
+	logger    logger.ContextLogger
+	dnsRouter adapter.DNSRouter
+
 	serverAddr  M.Socksaddr
 	serverHost  string
 	authHeader  string
@@ -169,17 +170,12 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	}
 
 	dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
-	var queryOpts adapter.DNSQueryOptions
-	if rd, ok := outboundDialer.(dialer.ResolveDialer); ok {
-		queryOpts = rd.QueryOptions()
-	}
-
 	return &Outbound{
-		Adapter:     outbound.NewAdapterWithDialerOptions(TypeTrustTunnel, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
-		ctx:         ctx,
-		logger:      logger,
-		dnsRouter:   dnsRouter,
-		queryOpts:   queryOpts,
+		Adapter:   outbound.NewAdapterWithDialerOptions(TypeTrustTunnel, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		ctx:       ctx,
+		logger:    logger,
+		dnsRouter: dnsRouter,
+
 		serverAddr:  serverAddr,
 		serverHost:  serverHost,
 		authHeader:  authHeader,
@@ -348,7 +344,6 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return &ttPacketConn{
 		stream:    stream,
 		dnsRouter: h.dnsRouter,
-		queryOpts: h.queryOpts,
 	}, nil
 }
 
@@ -362,6 +357,8 @@ type ttStreamConn struct {
 	readMu    sync.Mutex
 	writeMu   sync.Mutex
 }
+
+func (*ttStreamConn) NeedAdditionalReadDeadline() bool { return true }
 
 func (c *ttStreamConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
@@ -402,23 +399,28 @@ func (c *ttStreamConn) Close() error {
 
 func (c *ttStreamConn) LocalAddr() net.Addr  { return M.Socksaddr{} }
 func (c *ttStreamConn) RemoteAddr() net.Addr { return c.remote.TCPAddr() }
+
+// The HTTP body and the request pipe cannot set socket deadlines.
+// Report this so sing's canceler installs its timer instead.
 func (c *ttStreamConn) SetDeadline(t time.Time) error {
-	return nil
+	return os.ErrNoDeadline
 }
 func (c *ttStreamConn) SetReadDeadline(t time.Time) error {
-	return nil
+	return os.ErrNoDeadline
 }
 func (c *ttStreamConn) SetWriteDeadline(t time.Time) error {
-	return nil
+	return os.ErrNoDeadline
 }
 
 type ttPacketConn struct {
 	stream    *ttStreamConn
 	dnsRouter adapter.DNSRouter
-	queryOpts adapter.DNSQueryOptions
-	readMu    sync.Mutex
-	writeMu   sync.Mutex
+
+	readMu  sync.Mutex
+	writeMu sync.Mutex
 }
+
+func (*ttPacketConn) NeedAdditionalReadDeadline() bool { return true }
 
 func (c *ttPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	c.readMu.Lock()
@@ -498,7 +500,7 @@ func (c *ttPacketConn) resolveIP(domain string) (netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if c.dnsRouter != nil {
-		addrs, err := c.dnsRouter.Lookup(ctx, domain, c.queryOpts)
+		addrs, err := c.dnsRouter.Lookup(ctx, domain, adapter.DNSQueryOptions{})
 		if err != nil {
 			return netip.Addr{}, err
 		}
@@ -507,14 +509,8 @@ func (c *ttPacketConn) resolveIP(domain string) (netip.Addr, error) {
 		}
 		return addrs[0].Unmap(), nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", domain)
-	if err != nil || len(ips) == 0 {
-		if err == nil {
-			err = errors.New("no IP records")
-		}
-		return netip.Addr{}, err
-	}
-	return ips[0].Unmap(), nil
+	return netip.Addr{}, errors.New("TrustTunnel: DNS router unavailable")
+
 }
 
 func (c *ttPacketConn) Close() error                       { return c.stream.Close() }
@@ -527,6 +523,8 @@ type ttConnectedPacketConn struct {
 	net.PacketConn
 	dst M.Socksaddr
 }
+
+func (*ttConnectedPacketConn) NeedAdditionalReadDeadline() bool { return true }
 
 func (c *ttConnectedPacketConn) Read(p []byte) (int, error) {
 	n, _, err := c.PacketConn.ReadFrom(p)

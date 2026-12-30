@@ -59,10 +59,15 @@ type ModuleMeta struct {
 	ItemCount   int      `json:"itemCount,omitempty"`
 }
 
+// The legacy format had no associated data. New writes authenticate the
+// routing metadata before any version-specific payload handling.
+func envelopeAAD(schema, engine int, updated int64) []byte {
+	return []byte(fmt.Sprintf("hacbox-sync/1:%d:%d:%d", schema, engine, updated))
+}
+
 // Envelope is the outer wire document stored on WebDAV.
-// SchemaVersion stays 1 for full backward compatibility with v0.2.x Android & Desktop clients,
-// while EngineVersion=2 + ModuleMetas unlock decoupled per-module sync in v0.3+.
 type Envelope struct {
+	AADVersion    int                   `json:"aadVersion,omitempty"`
 	SchemaVersion int                   `json:"schemaVersion"`
 	EngineVersion int                   `json:"engineVersion,omitempty"`
 	Encrypted     bool                  `json:"encrypted"`
@@ -285,7 +290,8 @@ func EncodeEnvelope(payload SyncPayload, passphrase string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	ciphertext := gcm.Seal(nil, nonce, plain, nil)
+	env.AADVersion = 1
+	ciphertext := gcm.Seal(nil, nonce, plain, envelopeAAD(env.SchemaVersion, env.EngineVersion, env.UpdatedAtMs))
 
 	env.Encrypted = true
 	env.KDF = DefaultKDF
@@ -367,6 +373,16 @@ func validateLegacyCounts(env Envelope, payload *SyncPayload) error {
 	return nil
 }
 func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
+	return decodeEnvelope(raw, passphrase, false)
+}
+
+// DecodePushBase preserves unselected modules when explicitly upgrading a
+// plaintext backup. A pull must never accept this as authenticated state.
+func DecodePushBase(raw []byte, passphrase string) (*SyncPayload, error) {
+	return decodeEnvelope(raw, passphrase, true)
+}
+
+func decodeEnvelope(raw []byte, passphrase string, push bool) (*SyncPayload, error) {
 	var env Envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("invalid cloud sync document: %w", err)
@@ -375,6 +391,12 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 		return nil, fmt.Errorf("unsupported cloud sync schema version: %d", env.SchemaVersion)
 	}
 	if !env.Encrypted {
+		if env.AADVersion != 0 || env.Ciphertext != "" || env.Nonce != "" || env.Salt != "" || env.KDF != "" || env.Iterations != 0 {
+			return nil, ErrDecryptFailed
+		}
+		if !push && strings.TrimSpace(passphrase) != "" {
+			return nil, fmt.Errorf("%w: expected an encrypted cloud backup", ErrDecryptFailed)
+		}
 		if env.Payload == nil {
 			return nil, errors.New("cloud sync document missing payload")
 		}
@@ -394,6 +416,16 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 			}
 			if err := validateLegacyCounts(env, env.Payload); err != nil {
 				return nil, err
+			}
+		}
+		if push && strings.TrimSpace(passphrase) != "" {
+			// Only carry plaintext modules we can validate into an encrypted backup.
+			engine := DefaultEngine()
+			for id, mod := range env.Payload.Modules {
+				local, ok := engine.byID[id]
+				if !ok || mod.Version != local.Version() || validateModuleStructure(id, mod) != nil {
+					return nil, fmt.Errorf("cannot encrypt unsupported plaintext module %q", id)
+				}
 			}
 		}
 		if env.EngineVersion >= EngineVersion && env.Payload.EngineVersion < EngineVersion {
@@ -433,6 +465,14 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	if iters < 1 || iters > 1_000_000 {
 		return nil, ErrDecryptFailed
 	}
+	var aad []byte
+	switch env.AADVersion {
+	case 0: // legacy: trust only the decrypted payload's engine version
+	case 1:
+		aad = envelopeAAD(env.SchemaVersion, env.EngineVersion, env.UpdatedAtMs)
+	default:
+		return nil, ErrDecryptFailed
+	}
 	key, err := pbkdf2.Key(sha256.New, pass, salt, iters, 32)
 	if err != nil {
 		return nil, ErrDecryptFailed
@@ -448,7 +488,7 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	if len(nonce) != gcm.NonceSize() || len(ciphertext) < gcm.Overhead() {
 		return nil, ErrDecryptFailed
 	}
-	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
+	plain, err := gcm.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
@@ -456,10 +496,7 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 	if err := json.Unmarshal(plain, &payload); err != nil {
 		return nil, fmt.Errorf("decrypted payload invalid: %w", err)
 	}
-	effEngine := env.EngineVersion
-	if payload.EngineVersion > effEngine {
-		effEngine = payload.EngineVersion
-	}
+	effEngine := payload.EngineVersion
 	if effEngine < EngineVersion {
 		if err := validateRawV1PayloadJSON(plain, effEngine); err != nil {
 			return nil, err
@@ -467,9 +504,6 @@ func DecodeEnvelope(raw []byte, passphrase string) (*SyncPayload, error) {
 		if err := validateLegacyCounts(env, &payload); err != nil {
 			return nil, err
 		}
-	}
-	if env.EngineVersion >= EngineVersion && payload.EngineVersion < EngineVersion {
-		payload.EngineVersion = env.EngineVersion
 	}
 	return &payload, nil
 }

@@ -90,6 +90,14 @@ func (b *filterBranch) matchString(s string) bool {
 
 func compileLookaheadPattern(pattern string) ([]filterBranch, error) {
 	flags, rest := extractLeadingInlineFlags(pattern)
+	for {
+		more, inner, ok := unwrapOuterGroup(rest)
+		if !ok {
+			break
+		}
+		flags += more
+		rest = inner
+	}
 	rawBranches, err := splitTopLevelAlternation(rest)
 	if err != nil {
 		return nil, err

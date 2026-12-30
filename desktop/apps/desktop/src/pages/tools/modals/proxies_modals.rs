@@ -317,12 +317,39 @@ pub(super) fn view_qr_import_modal(
     );
 }
 
+fn split_values(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split([',', '\n'])
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+fn set_extra_list(extra: &mut std::collections::BTreeMap<String, Value>, key: &str, raw: &str) {
+    let values: Vec<_> = split_values(raw).map(Value::from).collect();
+    if values.is_empty() {
+        extra.remove(key);
+    } else {
+        extra.insert(key.into(), Value::Array(values));
+    }
+}
+
 fn set_extra_str(extra: &mut std::collections::BTreeMap<String, Value>, key: &str, val: &str) {
     let trimmed = val.trim();
     if trimmed.is_empty() {
         extra.remove(key);
     } else {
         extra.insert(key.to_string(), Value::String(trimmed.to_string()));
+    }
+}
+
+fn valid_optional_uint(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || value.parse::<u32>().is_ok()
+}
+
+#[test]
+fn node_numeric_fields_reject_invalid_text() {
+    assert!(valid_optional_uint("") && valid_optional_uint(" 1200 ") && valid_optional_uint("0"));
+    for bad in ["bad", "-1", "3.5", "4294967296"] {
+        assert!(!valid_optional_uint(bad));
     }
 }
 
@@ -560,6 +587,15 @@ pub(super) fn view_node_editor_modal(
             );
         }
 
+        if matches!(active_proto.as_str(), "TUIC" | "JUICITY") {
+            body.push(labeled_password_input(
+                theme,
+                &TextFieldSpec::new("modal-node-uuid-pass", s.node_password_label).mono(),
+                &state.modal_edits.node_password,
+                state.modal_edits.node_auth_revealed,
+                |st: &mut HacAppState| &mut st.modal_edits.node_password,
+            ));
+        }
         match active_proto.as_str() {
             "VLESS" => {
                 let flow_opts = [
@@ -933,12 +969,6 @@ pub(super) fn view_node_editor_modal(
                     PrismSelectOption::new("native", "native"),
                     PrismSelectOption::new("quic", "quic"),
                 ];
-                body.push(labeled_text_input(
-                    theme,
-                    &TextFieldSpec::new("modal-node-tuic-pass", s.node_password_label).mono(),
-                    &state.modal_edits.node_username,
-                    |st: &mut HacAppState| &mut st.modal_edits.node_username,
-                ));
                 body.push(
                     row()
                         .w_full()
@@ -1206,6 +1236,38 @@ pub(super) fn view_node_editor_modal(
                             ),
                     ),
                 );
+                if cur_tr == "ws" {
+                    tr_section = tr_section.child(
+                        row()
+                            .w_full()
+                            .px(14.0)
+                            .pb(12.0)
+                            .gap(10.0)
+                            .child(
+                                el().grow(1.0).min_w(0.0).child(labeled_text_input(
+                                    theme,
+                                    &TextFieldSpec::new("modal-node-ws-early", "Early Data")
+                                        .mono()
+                                        .surface_card(true),
+                                    &state.modal_edits.node_ws_early_data,
+                                    |st: &mut HacAppState| &mut st.modal_edits.node_ws_early_data,
+                                )),
+                            )
+                            .child(
+                                el().grow(1.0).min_w(0.0).child(labeled_text_input(
+                                    theme,
+                                    &TextFieldSpec::new(
+                                        "modal-node-ws-header",
+                                        "Early Data Header",
+                                    )
+                                    .mono()
+                                    .surface_card(true),
+                                    &state.modal_edits.node_ws_early_header,
+                                    |st: &mut HacAppState| &mut st.modal_edits.node_ws_early_header,
+                                )),
+                            ),
+                    );
+                }
             } else if cur_tr == "grpc" {
                 tr_section = tr_section.child(
                     el().w_full().px(14.0).pb(12.0).child(labeled_text_input(
@@ -1683,7 +1745,24 @@ pub(super) fn view_node_editor_modal(
                     }
                 };
                 let auth = st.modal_edits.node_auth.text.trim().to_string();
+                let paired = matches!(proto.as_str(), "TUIC" | "JUICITY");
                 let uses_uuid = matches!(proto.as_str(), "VLESS" | "VMESS" | "TUIC" | "JUICITY");
+                let invalid = if proto == "WIREGUARD"
+                    && !valid_optional_uint(&st.modal_edits.node_wg_mtu.text)
+                {
+                    Some("MTU")
+                } else if draft_snapshot.transport.eq_ignore_ascii_case("ws")
+                    && !valid_optional_uint(&st.modal_edits.node_ws_early_data.text)
+                {
+                    Some("Early Data")
+                } else {
+                    None
+                };
+                if let Some(label) = invalid {
+                    let warning = format!("{label}: {}", st.strings().node_number_required);
+                    st.push_toast(ToastTone::Warning, warning);
+                    return;
+                }
                 let mut extra = draft_snapshot.extra.clone();
                 set_extra_str(&mut extra, "flow", &draft_snapshot.flow);
                 set_extra_str(
@@ -1703,8 +1782,26 @@ pub(super) fn view_node_editor_modal(
                     "pluginOpts",
                     &st.modal_edits.node_ss_plugin_opts.text,
                 );
-                set_extra_str(&mut extra, "wsHost", &st.modal_edits.node_ws_host.text);
-                set_extra_str(&mut extra, "wsPath", &st.modal_edits.node_ws_path.text);
+                set_extra_i64(
+                    &mut extra,
+                    "wsEarlyData",
+                    &st.modal_edits.node_ws_early_data.text,
+                );
+                set_extra_str(
+                    &mut extra,
+                    "wsEarlyDataHeader",
+                    &st.modal_edits.node_ws_early_header.text,
+                );
+                set_extra_str(
+                    &mut extra,
+                    "transportHost",
+                    &st.modal_edits.node_ws_host.text,
+                );
+                set_extra_str(
+                    &mut extra,
+                    "transportPath",
+                    &st.modal_edits.node_ws_path.text,
+                );
                 set_extra_str(
                     &mut extra,
                     "grpcServiceName",
@@ -1738,7 +1835,7 @@ pub(super) fn view_node_editor_modal(
                     "obfsPassword",
                     &st.modal_edits.node_hy2_obfs_pass.text,
                 );
-                set_extra_str(
+                set_extra_list(
                     &mut extra,
                     "serverPorts",
                     &st.modal_edits.node_hy2_ports.text,
@@ -1759,26 +1856,40 @@ pub(super) fn view_node_editor_modal(
                 if proto == "WIREGUARD" {
                     set_extra_str(
                         &mut extra,
-                        "privateKey",
+                        "wgPrivateKey",
                         &st.modal_edits.node_wg_priv_key.text,
                     );
                     set_extra_str(
                         &mut extra,
-                        "peerPublicKey",
+                        "wgPeerPublicKey",
                         &st.modal_edits.node_wg_peer_pub.text,
                     );
-                    set_extra_str(&mut extra, "preSharedKey", &st.modal_edits.node_wg_psk.text);
                     set_extra_str(
                         &mut extra,
-                        "localAddress",
+                        "wgPreSharedKey",
+                        &st.modal_edits.node_wg_psk.text,
+                    );
+                    set_extra_list(
+                        &mut extra,
+                        "wgLocalAddresses",
                         &st.modal_edits.node_wg_addrs.text,
                     );
-                    set_extra_str(
-                        &mut extra,
-                        "reserved",
-                        &st.modal_edits.node_wg_reserved.text,
-                    );
-                    set_extra_i64(&mut extra, "mtu", &st.modal_edits.node_wg_mtu.text);
+                    let reserved = split_values(&st.modal_edits.node_wg_reserved.text)
+                        .map(str::parse::<u8>)
+                        .collect::<Result<Vec<_>, _>>();
+                    match reserved {
+                        Ok(items) if items.is_empty() => {
+                            extra.remove("wgReserved");
+                        }
+                        Ok(items) if items.len() == 3 => {
+                            extra.insert("wgReserved".into(), serde_json::json!(items));
+                        }
+                        _ => {
+                            st.push_toast(ToastTone::Warning, st.strings().node_wg_reserved_hint);
+                            return;
+                        }
+                    }
+                    set_extra_i64(&mut extra, "wgMtu", &st.modal_edits.node_wg_mtu.text);
                 }
                 if draft_snapshot.mux_enabled {
                     extra.insert("muxEnabled".into(), Value::Bool(true));
@@ -1807,11 +1918,12 @@ pub(super) fn view_node_editor_modal(
                     .filter(|p| !p.is_empty())
                     .collect();
                 let mut profile = if draft_snapshot.id > 0 {
-                    st.profiles
-                        .iter()
-                        .find(|p| p.id == draft_snapshot.id)
-                        .cloned()
-                        .unwrap_or_default()
+                    let Some(existing) = st.profiles.iter().find(|p| p.id == draft_snapshot.id)
+                    else {
+                        st.push_toast(ToastTone::Warning, st.strings().traffic_deleted_node);
+                        return;
+                    };
+                    existing.clone()
                 } else {
                     ProxyProfile::default()
                 };
@@ -1828,9 +1940,11 @@ pub(super) fn view_node_editor_modal(
                     server,
                     server_port: port,
                     uuid: (uses_uuid && !auth.is_empty()).then_some(auth.clone()),
-                    password: if uses_uuid {
-                        let p = st.modal_edits.node_username.text.trim();
-                        (!p.is_empty()).then(|| p.to_string())
+                    password: if paired {
+                        let pass = &st.modal_edits.node_password.text;
+                        (!pass.is_empty()).then(|| pass.clone())
+                    } else if uses_uuid {
+                        None
                     } else {
                         (!auth.is_empty()).then_some(auth)
                     },
@@ -2392,22 +2506,24 @@ pub(super) fn view_chain_editor_modal(
                         n.to_string()
                     }
                 };
-                let profile = ProxyProfile {
-                    id: d.id,
-                    group_id: if d.group_id > 0 {
-                        d.group_id
-                    } else {
-                        st.effective_proxy_group_id().max(1)
-                    },
-                    name,
-                    protocol: "CHAIN".to_string(),
-                    config: ProxyConfig {
-                        protocol: "CHAIN".to_string(),
-                        chain_hops: Some(hops),
-                        ..Default::default()
-                    },
-                    ..Default::default()
+                let mut profile = if d.id > 0 {
+                    let Some(existing) = st.profiles.iter().find(|p| p.id == d.id) else {
+                        st.push_toast(ToastTone::Warning, st.strings().traffic_deleted_node);
+                        return;
+                    };
+                    existing.clone()
+                } else {
+                    ProxyProfile::default()
                 };
+                profile.group_id = if d.group_id > 0 {
+                    d.group_id
+                } else {
+                    st.effective_proxy_group_id().max(1)
+                };
+                profile.name = name;
+                profile.protocol = "CHAIN".into();
+                profile.config.protocol = "CHAIN".into();
+                profile.config.chain_hops = Some(hops);
                 st.dispatch(AppCommand::SaveNode(Box::new(profile)));
                 st.close_modal();
             },

@@ -1892,8 +1892,17 @@ impl CoreClient {
         )
     }
 
-    pub fn sync_test(self: &Arc<Self>) -> CoreResult<Value> {
-        self.call_raw(rpc_method::SYNC_TEST, json!({}), None)
+    pub fn sync_test(
+        self: &Arc<Self>,
+        url: &str,
+        username: &str,
+        password: &str,
+    ) -> CoreResult<Value> {
+        self.call_raw(
+            rpc_method::SYNC_TEST,
+            json!({"draft":{"url":url,"username":username,"password":password}}),
+            None,
+        )
     }
 
     pub fn sync_inspect(self: &Arc<Self>) -> CoreResult<CloudRemoteMeta> {

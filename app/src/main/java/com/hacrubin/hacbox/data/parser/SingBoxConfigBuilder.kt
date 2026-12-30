@@ -1725,7 +1725,7 @@ object SingBoxConfigBuilder {
             if (ruleOut.equals("direct", ignoreCase = true)) continue
             val missing = splitTokens(rule.ruleSets)
                 .map { it.trim().lowercase() }
-                .filter { it.isNotEmpty() && it !in availableRuleSets }
+                .filter { it.isNotEmpty() && it != "geoip-private" && it !in availableRuleSets }
                 .distinct()
             if (missing.isEmpty()) continue
             var canAlterOutbound = !ruleOut.equals(finalOut, ignoreCase = true)
@@ -1820,7 +1820,7 @@ object SingBoxConfigBuilder {
         val keywords = splitTokens(rule.domainKeywords)
         val cidrs = splitTokens(rule.ipCidrs)
         val requestedRuleSets = splitTokens(rule.ruleSets)
-        val ruleSets = requestedRuleSets.map { it.trim().lowercase() }.filter { it in availableRuleSets }
+        val ruleSets = requestedRuleSets.map { it.trim().lowercase() }.filter { it == "geoip-private" || it in availableRuleSets }
         val intervals = rulePorts(rule.ports)
         val ports = intervals.filter { it.first == it.last }.map { it.first }
         val ranges = intervals.filter { it.first != it.last }.map { it.first.toString() + ":" + it.last }
@@ -1857,16 +1857,25 @@ object SingBoxConfigBuilder {
         }
 
         val out = mutableListOf<JsonObject>()
-        if (hasRuleSets && !(rule.invert && hasManualTargets)) {
-            out += buildJsonObject {
-                put("rule_set", JsonArray(ruleSets.map { JsonPrimitive(it) }))
+        val fileTags = ruleSets - "geoip-private"
+        if (hasRuleSets && !rule.invert) {
+            if ("geoip-private" in ruleSets) out += buildJsonObject {
+                put("ip_is_private", true)
+                putCommonFiltersAndAction()
+            }
+            if (fileTags.isNotEmpty()) out += buildJsonObject {
+                put("rule_set", JsonArray(fileTags.map { JsonPrimitive(it) }))
                 putCommonFiltersAndAction()
             }
         }
-        if (hasManualTargets) {
+        if (hasManualTargets || (hasRuleSets && rule.invert)) {
             out += buildJsonObject {
                 if (regexes.isNotEmpty()) put("domain_regex", JsonArray(regexes.map { JsonPrimitive(it) }))
-                if (hasRuleSets && rule.invert) put("rule_set", JsonArray(ruleSets.map { JsonPrimitive(it) }))
+                // Keep all inverted destinations in one matcher. Matching two negations widens the rule.
+                if (hasRuleSets && rule.invert) {
+                    if ("geoip-private" in ruleSets) put("ip_is_private", true)
+                    if (fileTags.isNotEmpty()) put("rule_set", JsonArray(fileTags.map { JsonPrimitive(it) }))
+                }
                 if (domains.isNotEmpty()) put("domain", JsonArray(domains.map { JsonPrimitive(it) }))
                 if (suffixes.isNotEmpty()) put("domain_suffix", JsonArray(suffixes.map { JsonPrimitive(it) }))
                 if (keywords.isNotEmpty()) put("domain_keyword", JsonArray(keywords.map { JsonPrimitive(it) }))

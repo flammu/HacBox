@@ -20,6 +20,22 @@ const (
 	maxUnixSocketPathLen   = 100
 )
 
+// Type=notify keeps systemctl restart waiting for the RPC endpoint. Older
+// Type=simple installations and standalone daemons have no notify socket.
+func notifyServiceReady() error {
+	path := os.Getenv("NOTIFY_SOCKET")
+	if path == "" || os.Getenv("HACBOX_SYSTEMD_SERVICE") != "1" {
+		return nil
+	}
+	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Write([]byte("READY=1"))
+	return err
+}
+
 type peerCredListener struct {
 	*net.UnixListener
 	allowedUID uint32

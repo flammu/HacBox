@@ -244,7 +244,22 @@ func RequestUninstallService(coreExecPath string) error {
 	return nil
 }
 
+func protectedServiceDir() (string, error) {
+	root, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, "HacBoxService"), nil
+}
+
 func InstallAndStartServiceDirect(coreExecPath, dataDir, rulesetDir, userSID string) error {
+	serviceDir, err := protectedServiceDir()
+	if err != nil {
+		return err
+	}
+	if err = prepareServiceDir(serviceDir); err != nil {
+		return err
+	}
 	m, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("connect SCM: %w", err)
@@ -260,19 +275,57 @@ func InstallAndStartServiceDirect(coreExecPath, dataDir, rulesetDir, userSID str
 		svcArgs = append(svcArgs, "--user-sid", strings.TrimSpace(userSID))
 	}
 
-	if existing, err := m.OpenService(ServiceName); err == nil {
-		_, _ = existing.Control(svc.Stop)
-		for i := 0; i < 25; i++ {
-			st, qErr := existing.Query()
-			if qErr != nil || st.State == svc.Stopped {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
+	existing, openErr := m.OpenService(ServiceName)
+	var wasRunning bool
+	if openErr == nil {
+		defer existing.Close()
+		st, err := existing.Query()
+		if err != nil {
+			return err
 		}
-		_ = existing.Delete()
-		_ = existing.Close()
+		wasRunning = st.State != svc.Stopped && st.State != svc.StopPending
+		if err := stopAndWait(existing, 12*time.Second); err != nil {
+			return err
+		}
+	} else if !errors.Is(openErr, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return openErr
 	}
-
+	logger := &updateLogger{}
+	files, err := stageServiceUpdate(coreExecPath, serviceDir)
+	restore := func(cause error) error {
+		if rb := files.rollback(logger); rb != nil {
+			return errors.Join(cause, rb)
+		}
+		if wasRunning {
+			return errors.Join(cause, startAndWait(existing, 12*time.Second))
+		}
+		return cause
+	}
+	if err != nil {
+		return restore(err)
+	}
+	if existing != nil {
+		cfg, err := existing.Config()
+		if err != nil {
+			return restore(err)
+		}
+		prev := cfg
+		cfg.BinaryPathName = windows.ComposeCommandLine(append([]string{filepath.Join(serviceDir, "hacbox-core.exe")}, svcArgs...))
+		cfg.StartType = mgr.StartAutomatic
+		// UpdateConfig may have already changed the image path when a later
+		// configuration call fails.
+		if err := existing.UpdateConfig(cfg); err != nil {
+			return restore(errors.Join(err, existing.UpdateConfig(prev)))
+		}
+		if err := startAndWait(existing, 12*time.Second); err != nil {
+			if stopErr := stopAndWait(existing, 8*time.Second); stopErr != nil {
+				return errors.Join(err, stopErr)
+			}
+			return restore(errors.Join(err, existing.UpdateConfig(prev)))
+		}
+		files.commit()
+		return nil
+	}
 	// Clean any *.old binaries left behind when an earlier non-elevated update renamed the locked core.
 	cleanupStaleBinBackups(filepath.Dir(coreExecPath))
 
@@ -280,7 +333,7 @@ func InstallAndStartServiceDirect(coreExecPath, dataDir, rulesetDir, userSID str
 	for attempt := 0; attempt < 12; attempt++ {
 		s, err = m.CreateService(
 			ServiceName,
-			coreExecPath,
+			filepath.Join(serviceDir, "hacbox-core.exe"),
 			mgr.Config{
 				DisplayName: ServiceDisplayName,
 				Description: ServiceDescription,
@@ -298,13 +351,17 @@ func InstallAndStartServiceDirect(coreExecPath, dataDir, rulesetDir, userSID str
 		break
 	}
 	if err != nil {
-		return fmt.Errorf("create service: %w", err)
+		return restore(fmt.Errorf("create service: %w", err))
 	}
 	defer s.Close()
 
-	if err := s.Start(); err != nil {
-		return fmt.Errorf("start service: %w", err)
+	if err := startAndWait(s, 12*time.Second); err != nil {
+		if stopErr := stopAndWait(s, 8*time.Second); stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		return restore(errors.Join(fmt.Errorf("start service: %w", err), s.Delete()))
 	}
+	files.commit()
 	return nil
 }
 
@@ -467,4 +524,120 @@ func RunWindowsServiceWithPower(
 		onPowerEvent: onPowerEvent,
 		onDiagLog:    onDiagLog,
 	})
+}
+
+// Use a direct child of Program Files. A writable parent would allow
+// replacement of the entire service directory even with a protected DACL.
+func prepareServiceDir(dir string) error {
+	if err := os.Mkdir(dir, 0755); err != nil && !os.IsExist(err) {
+		return err
+	}
+	name, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	attr, err := windows.GetFileAttributes(name)
+	if err != nil {
+		return err
+	}
+	if attr&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || attr&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return fmt.Errorf("invalid service directory")
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")
+	if err != nil {
+		return err
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+}
+
+// Keep backups beside the protected service, never in a user-writable staging directory.
+func stageServiceUpdate(src, dir string) (*mirrorJournal, error) {
+	dll, sys := winbridge.ResolveWinDivertPaths(src)
+	paths := []string{src}
+	if dll != "" {
+		paths = []string{dll, sys, src}
+	}
+	j := &mirrorJournal{}
+	for _, path := range paths {
+		name := filepath.Base(path)
+		if path == src {
+			name = "hacbox-core.exe"
+		}
+		dest := filepath.Join(dir, name)
+		if sameServiceFile(path, dest) {
+			continue
+		}
+		if st, err := os.Lstat(dest); err == nil {
+			if !st.Mode().IsRegular() {
+				return j, fmt.Errorf("invalid service file %s", name)
+			}
+			if j.backupDir == "" {
+				j.backupDir, err = os.MkdirTemp(dir, ".rollback-*")
+				if err != nil {
+					return j, err
+				}
+			}
+			backup := filepath.Join(j.backupDir, name)
+			if err := copyFileDirect(dest, backup); err != nil {
+				return j, err
+			}
+			if err := stageServiceFile(path, dest); err != nil {
+				return j, err
+			}
+			j.replaced = append(j.replaced, mirrorBackupEntry{dstPath: dest, backupPath: backup})
+		} else if os.IsNotExist(err) {
+			if err := stageServiceFile(path, dest); err != nil {
+				return j, err
+			}
+			j.created = append(j.created, dest)
+		} else {
+			return j, err
+		}
+	}
+	return j, nil
+}
+
+func sameServiceFile(src, dst string) bool {
+	st, err := os.Lstat(dst)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	hash := fileSHA256Hex(src)
+	return hash != "" && hash == fileSHA256Hex(dst)
+}
+
+func stageServiceFile(src, dest string) error {
+	if strings.EqualFold(filepath.Clean(src), filepath.Clean(dest)) {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".install-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = io.Copy(tmp, in)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	// SCM can report Stopped just before the old process releases its image.
+	for delay := 50 * time.Millisecond; ; delay *= 2 {
+		err = os.Rename(tmp.Name(), dest)
+		if delay > time.Second || (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) &&
+			!errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_LOCK_VIOLATION)) {
+			return err
+		}
+		time.Sleep(delay)
+	}
 }

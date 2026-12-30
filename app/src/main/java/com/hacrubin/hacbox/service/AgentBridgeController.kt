@@ -141,7 +141,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             authorize()
             if (p.dryRun) return
             val dir = if (before.tags.isEmpty()) null else RuleSetManager.rulesetDir(app)
-            snapshotId = audit.save(method, p.scope, before, dir, keep)
+            snapshotId = audit.save(method, p.scope, before, dir, keep, pending = keep.isNotEmpty())
             authorize()
         }
 
@@ -657,13 +657,26 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
 
         private suspend fun restore() {
             val id = p.snapshotId ?: audit.list(p.scope).first().snapshotId
+            var committed = false
+            try {
+                restoreSnapshot(id)
+                committed = true
+            } finally {
+                if (snapshotId.isNotBlank()) {
+                    audit.finishRestore(snapshotId, id, committed)
+                    if (!committed) snapshotId = ""
+                }
+            }
+        }
+
+        private suspend fun restoreSnapshot(id: String) {
             val saved = audit.load(id, p.scope)
             val next = settings.restoreAgentBackup(saved.settings)
             if (p.scope == "control" && saved.overrideEdit && settings.overrideJson != next.overrideJson) {
                 fun merge(raw: String) = if (raw.isBlank()) null else Json.parseToJsonElement(raw).jsonObject["jsonMergePatch"]
                 requireAgentPermission(merge(settings.overrideJson) == merge(next.overrideJson))
             }
-            val before = db.withTransaction {
+            suspend fun snapshot() = db.withTransaction {
                 AgentSnapshot(
                     settings.agentBackup(saved.settings.keys),
                     ruleId = saved.ruleId,
@@ -686,7 +699,6 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                     graph = saved.graph, overrideEdit = saved.overrideEdit,
                 )
             }
-            backup(before, keep = id)
             if ("exit" in saved.settings && controller.coreState.value == CoreState.RUNNING) {
                 val status = CoreBridge.getTailscaleStatus()
                 require(status.endpointActive && status.backendState == "Running")
@@ -694,7 +706,15 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 val stableId = if (exit.isBlank()) "" else status.peers.single {
                     it.online && it.exitNodeOption && (exit in it.tailscaleIps || exit == it.hostName || exit == it.dnsName)
                 }.stableId
-                if (!p.dryRun) controller.setTailscaleExitNode(stableId, exit, ::authorize).getOrThrow()
+                if (!p.dryRun) {
+                    repo.configurationMutex.withLock {
+                        repo.settings.withWriteLock { live, _ ->
+                            check(live == settings) { "Settings changed during rollback" }
+                            backup(snapshot(), keep = id)
+                        }
+                    }
+                    controller.setTailscaleExitNode(stableId, exit, ::authorize).getOrThrow()
+                }
                 return
             }
             saved.tags.filterNot { RuleSetManager.isBundledTag(it) || saved.entries.any { row -> row.tag == it } }
@@ -703,9 +723,13 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 // Rule-set snapshots are independent from settings/subscription snapshots.
                 require(saved.entries.all { it.tag in saved.tags && !RuleSetManager.isBundledTag(it.tag) })
                 app.cloudSync.publishLocalRuleSets(saved.tags.toSet(), awaitReload = false, authorize = ::authorize) { dir ->
+                    backup(snapshot(), keep = id)
                     audit.restoreFiles(id, saved, dir)
                     saved.tags.filterNot(RuleSetManager::isBundledTag).forEach { repo.deleteCustomRuleSet(it) }
                     saved.entries.forEach { repo.saveCustomRuleSet(it) }
+                    if (controller.coreState.value == CoreState.RUNNING) {
+                        repo.validateCandidateConfig(app, settings).checkedAgentConfig()
+                    }
                     authorize()
                 }
                 reload = true
@@ -715,6 +739,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 repo.configurationMutex.withLock {
                     repo.settings.withWriteLock { live, publish ->
                         check(live == settings) { "Settings changed during rollback" }
+                        val before = snapshot()
                         repo.restoreAgentConfiguration(saved.nodes) {
                             saved.groups?.let { groups ->
                                 val liveGroups = repo.getAllGroups().associateBy { it.id }
@@ -770,7 +795,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                             ).checkedAgentConfig()
                             repo.validateCandidateConfig(app, next, verifyPolicy = true).checkedAgentConfig()
                             if (p.dryRun) throw PreviewComplete()
-                            authorize()
+                            backup(before, keep = id)
                             if (next != settings) publish(next)
                         }
                     }

@@ -7,11 +7,15 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.hacrubin.hacbox.data.db.HacBoxDatabase
 import com.hacrubin.hacbox.data.db.PolicyGroupEntity
+import com.hacrubin.hacbox.data.db.ProxyGroupEntity
+import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppTrafficDelta
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.SmartModeSettings
+import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
+import com.hacrubin.hacbox.data.model.TopologyProfileInputDto
 import com.hacrubin.hacbox.data.prefs.SettingsRepository
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.libcore.Libcore
@@ -47,7 +51,12 @@ object LiveRemovalTest {
         val db = Room.inMemoryDatabaseBuilder(context, HacBoxDatabase::class.java)
             .setJournalMode(RoomDatabase.JournalMode.TRUNCATE).build()
         try {
-            runBlocking(Dispatchers.IO) { runRemoval(db, HacBoxRepository(context, db, SettingsRepository(context))) }
+            runBlocking(Dispatchers.IO) {
+                val repo = HacBoxRepository(context, db, SettingsRepository(context))
+                runRemoval(db, repo)
+                checkPolicyRemoval(db, repo)
+                checkMissingMember(db, repo)
+            }
             println("PASS live removal")
         } catch (failure: Throwable) {
             failure.printStackTrace()
@@ -56,6 +65,91 @@ object LiveRemovalTest {
             Libcore.stop()
             db.close()
         }
+    }
+
+    private suspend fun checkMissingMember(db: HacBoxDatabase, repo: HacBoxRepository) {
+        fun config(members: String, port: Int = 8080) = """
+            proxies:
+              - {name: exit, type: http, server: 127.0.0.1, port: $port}
+            proxy-groups:
+              - {name: Main, type: select, proxies: [$members]}
+            rules:
+              - RULE-SET,external,exit
+              - MATCH,Main
+        """.trimIndent()
+        val before = db.groupDao().count()
+        check(repo.importRawFullConfig("unsafe", config("missing, DIRECT, exit")).isFailure)
+        check(db.groupDao().count() == before)
+        val valid = repo.importRawFullConfig("valid", config("exit, DIRECT")).getOrThrow()
+        val group = repo.decodePolicyGroup(db.policyGroupDao().getByOriginGroup(valid.groupId).single())
+        check(group.selected.startsWith("node:") && group.memberRefs.last() == "direct")
+        println("PASS missing selector cannot promote DIRECT, valid manual option retained")
+        listener().use { relay ->
+            val hits = AtomicInteger()
+            serve(relay, true, hits)
+            val raw = config("missing, DIRECT, exit", relay.localPort).replace("  - RULE-SET,external,exit", "")
+            val id = repo.importRawFullConfig("fallback", raw).getOrThrow().groupId
+            val pg = repo.decodePolicyGroup(db.policyGroupDao().getByOriginGroup(id).single())
+            val node = db.profileDao().getByGroup(id).single()
+            val compiled = CoreBridge.compileTopology(
+                TopologyCompileRequestDto(
+                    activeProfileId = node.id, activeGroupId = id, policyGroupsEnabled = true,
+                    profiles = listOf(TopologyProfileInputDto(node.id, id, node.name, "HTTP", repo.decodeConfig(node))),
+                    policyGroups = listOf(pg),
+                ),
+            ).getOrThrow()
+            val port = listener().use { it.localPort }
+            val json = """
+                {"log":{"level":"error"},"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":$port}],
+                "outbounds":[${compiled.outbounds.joinToString(",")},{"type":"direct","tag":"direct"}],
+                "route":{"final":"${compiled.primaryTag}"}}
+            """.trimIndent()
+            Libcore.start(json, -1, null)
+            check(request(port) && hits.get() == 1)
+            Libcore.stop()
+            println("PASS first connection used imported relay after unresolved first member")
+        }
+    }
+
+    private suspend fun checkPolicyRemoval(db: HacBoxDatabase, repo: HacBoxRepository) {
+        suspend fun group(name: String) = db.groupDao().insert(ProxyGroupEntity(
+            name = name, type = "SUBSCRIPTION", importMode = "FULL_CONFIG", finalOutbound = "pg:edge",
+        ))
+        val first = group("one")
+        val second = group("two")
+        for (id in listOf(first, second)) {
+            db.policyGroupDao().insert(PolicyGroupEntity(tag = "edge", originGroupId = id))
+            repo.saveRule(RoutingRuleEntity(name = "legacy", domains = "host.example", outbound = "edge", originGroupId = id))
+        }
+        val pid = repo.saveProfile(0, second, "relay", ProxyConfig(
+            protocol = ProxyProtocol.HTTP, server = "node.example", serverPort = 8080, detourRef = "pg:edge",
+        ))
+        val toDelete = db.policyGroupDao().getByOriginGroup(first).single().id
+        for (kind in listOf("urltest", "fallback", "selector")) {
+            db.policyGroupDao().insert(PolicyGroupEntity(
+                tag = "keep-$kind", type = kind, selected = "pg:edge", originGroupId = first,
+                memberRefsJson = """["pg:edge","node:3","edge"]""",
+            ))
+        }
+        repo.deletePolicyGroup(toDelete)
+        val retained = db.policyGroupDao().getByOriginGroup(first).map(repo::decodePolicyGroup)
+        check(retained.size == 3)
+        for (pg in retained) {
+            if (pg.type == "selector") {
+                check(pg.memberRefs == listOf("block", "node:3") && pg.selected == "block")
+            } else {
+                check(pg.memberRefs == listOf("node:3") && pg.selected.isEmpty())
+            }
+        }
+        println("PASS removed both aliases, automatic groups retain usable members, selector blocks once")
+        check(db.groupDao().getById(first)?.finalOutbound == "block")
+        check(db.routingRuleDao().getByOriginGroup(first).single().outbound == "block")
+        check(db.routingRuleDao().getByOriginGroup(second).single().outbound == "edge")
+        check(repo.decodeConfig(requireNotNull(repo.getProfile(pid))).detourRef == "pg:edge")
+        repo.updateGroupInfo(second, "two", "", "", false, 24, "NODES_ONLY")
+        check(db.policyGroupDao().getByOriginGroup(second).isEmpty())
+        check(repo.decodeConfig(requireNotNull(repo.getProfile(pid))).detourRef == "block")
+        println("PASS scoped policy removal and subscription downgrade preserve required detours")
     }
 
     private fun listener() = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))

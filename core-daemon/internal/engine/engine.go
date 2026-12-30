@@ -179,9 +179,7 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 		opts.Log = &option.LogOptions{}
 	}
 	opts.Log.DisableColor = true
-	if opts.Log.Output == "" {
-		opts.Log.Output = nullLogOutput()
-	}
+	opts.Log.Output = nullLogOutput()
 	maxLogLevel := log.LevelInfo
 	if opts.Log.Level != "" {
 		if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {

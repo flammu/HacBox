@@ -106,7 +106,14 @@ func (s *linuxSession) forward(ctx context.Context, key routeKey, f *packetFlow,
 		}
 		s.udpMu.Unlock()
 	}()
-	upstream, err := s.cfg.ProxyDialer.ListenPacket(ctx, M.SocksaddrFrom(f.target.Addr(), f.target.Port()))
+	var upstream net.PacketConn
+	var err error
+	if s.cfg.RouteUDP != nil {
+		pid, path := s.ownerOf(ctx, "udp", peer, local.LocalAddr().(*net.UDPAddr).AddrPort())
+		upstream, err = s.cfg.RouteUDP(ctx, peer, f.target, pid, path)
+	} else {
+		upstream, err = s.cfg.ProxyDialer.ListenPacket(ctx, M.SocksaddrFrom(f.target.Addr(), f.target.Port()))
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			s.failures.udp.Add(1)

@@ -68,8 +68,9 @@ func (p *platformBridge) UsePlatformAutoDetectInterfaceControl() bool {
 }
 
 func (p *platformBridge) AutoDetectInterfaceControl(fd int) error {
-	if p.android == nil {
-		// VPN is stopped: let Android's default network route sockets directly.
+	// Probe boxes have no TUN of their own but may share the running VPN.
+	if p.android == nil || (p.isPrimary && p.tunFd < 0) {
+		// No Android bridge or no primary TUN (including proxy-only mode).
 		return nil
 	}
 	if !p.android.ProtectFd(int32(fd)) {
@@ -262,6 +263,7 @@ type interfaceListUpdater interface {
 var (
 	defaultIfaceMu        sync.RWMutex
 	defaultIfaceInfo      *control.Interface
+	interfaceMonitors     = make(map[*androidInterfaceMonitor]struct{})
 	activeInterfaceFinder interfaceListUpdater
 )
 
@@ -342,6 +344,7 @@ func setAndroidDefaultInterface(name string, index int32) {
 func setAndroidDefaultInterfaceDetails(name string, index int32, mtu int32, prefixesCsv string) {
 	name = strings.TrimSpace(name)
 	defaultIfaceMu.Lock()
+	previous := defaultIfaceInfo
 	if name != "" && index > 0 {
 		if mtu <= 0 {
 			mtu = 1500
@@ -358,10 +361,20 @@ func setAndroidDefaultInterfaceDetails(name string, index int32, mtu int32, pref
 	}
 	updater := activeInterfaceFinder
 	snapshot := cloneDefaultInterfaceListLocked()
+	current := cloneControlInterface(defaultIfaceInfo)
+	var callbacks []tun.DefaultInterfaceUpdateCallback
+	if (previous == nil) != (current == nil) || previous != nil && current != nil && (previous.Index != current.Index || previous.Name != current.Name) {
+		for monitor := range interfaceMonitors {
+			callbacks = append(callbacks, monitor.callbacks.Array()...)
+		}
+	}
 	defaultIfaceMu.Unlock()
 
 	if updater != nil {
 		updater.UpdateInterfaces(snapshot)
+	}
+	for _, cb := range callbacks {
+		cb(current, 0)
 	}
 }
 
@@ -373,6 +386,7 @@ func getAndroidDefaultInterface() *control.Interface {
 }
 
 type androidInterfaceMonitor struct {
+	callbacks    list.List[tun.DefaultInterfaceUpdateCallback]
 	mu           sync.Mutex
 	myInterfaces []string
 }
@@ -382,16 +396,33 @@ func newAndroidInterfaceMonitor() *androidInterfaceMonitor {
 }
 
 func (m *androidInterfaceMonitor) Start() error { return nil }
-func (m *androidInterfaceMonitor) Close() error { return nil }
+func (m *androidInterfaceMonitor) Close() error {
+	defaultIfaceMu.Lock()
+	delete(interfaceMonitors, m)
+	defaultIfaceMu.Unlock()
+	return nil
+}
 func (m *androidInterfaceMonitor) DefaultInterface() *control.Interface {
 	return getAndroidDefaultInterface()
 }
 func (m *androidInterfaceMonitor) OverrideAndroidVPN() bool { return false }
 func (m *androidInterfaceMonitor) AndroidVPNEnabled() bool  { return true }
 func (m *androidInterfaceMonitor) RegisterCallback(cb tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
-	return nil
+	defaultIfaceMu.Lock()
+	defer defaultIfaceMu.Unlock()
+	interfaceMonitors[m] = struct{}{}
+	return m.callbacks.PushBack(cb)
 }
 func (m *androidInterfaceMonitor) UnregisterCallback(el *list.Element[tun.DefaultInterfaceUpdateCallback]) {
+	if el == nil {
+		return
+	}
+	defaultIfaceMu.Lock()
+	defer defaultIfaceMu.Unlock()
+	m.callbacks.Remove(el)
+	if m.callbacks.Len() == 0 {
+		delete(interfaceMonitors, m)
+	}
 }
 func (m *androidInterfaceMonitor) RegisterMyInterface(name string) {
 	m.mu.Lock()

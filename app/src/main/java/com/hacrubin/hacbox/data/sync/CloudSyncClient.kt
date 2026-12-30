@@ -943,8 +943,8 @@ class CloudSyncManager(
         return WebDavConfig(s.webdavUrl, s.webdavUsername, s.webdavPassword, s.syncFileName)
     }
 
-    suspend fun testConnection(): String = withContext(Dispatchers.IO) {
-        val s = settingsRepository.current()
+    suspend fun testConnection(draft: AppSettings? = null): String = withContext(Dispatchers.IO) {
+        val s = draft ?: settingsRepository.current()
         val cfg = requireWebDavConfig(s)
         executeWithFallback(clientsFor(s, proxyFirst = false)) { client ->
             CloudSyncTransport.webDavTest(client, cfg)
@@ -1015,17 +1015,19 @@ class CloudSyncManager(
     }
 
     private suspend fun recoverInterruptedSyncLocked() = repository.configurationMutex.withLock {
-        recoverUnderConfigurationLock()
+        recoverUnderConfigurationLock(cleanupOrphanedBackups = true)
     }
 
-    internal suspend fun recoverUnderConfigurationLock() {
+    // A VPN reload can be awaited by the writer that still owns the backups.
+    // Only callers holding ruleSetMutationMutex can retire orphan files.
+    internal suspend fun recoverUnderConfigurationLock(cleanupOrphanedBackups: Boolean = false) {
         val lastCommittedTxId = repository.getLastCommittedSyncTxId()
         RuleSetManager.fileMutex.withLock {
             RuleSetManager.recoverPendingJournal(
                 context,
                 repository.getAllCustomRuleSets(),
                 lastCommittedTxId,
-                cleanupOrphanedBackups = true,
+                cleanupOrphanedBackups = cleanupOrphanedBackups,
             )
         }
         CloudSyncPendingCommitStore.reconcilePendingSettings(
@@ -1055,7 +1057,7 @@ class CloudSyncManager(
 
     suspend fun push(selectedModules: Collection<String>? = null): CloudSyncPushResult = syncMutex.withLock {
         withContext(Dispatchers.IO) {
-            recoverInterruptedSyncLocked()
+            ruleSetMutationMutex.withLock { recoverInterruptedSyncLocked() }
             val devName = deviceName()
             // Recompose after conflicts, including changes detected with weak validators.
             for (attempt in 1..3) {
@@ -1067,7 +1069,7 @@ class CloudSyncManager(
 
                 try {
                     val dl = downloadRawWithMeta(s)
-                    prevPayload = CloudSyncCrypto.decodeEnvelope(dl.bytes, s.syncEncryptionPassword)
+                    prevPayload = CloudSyncCrypto.decodePushBase(dl.bytes, s.syncEncryptionPassword)
                     remoteETag = CloudSyncTransport.resolveReplaceETag(dl.etag)
                     if (remoteETag == null) {
                         baseDigest = java.security.MessageDigest.getInstance("SHA-256").digest(dl.bytes)
@@ -1143,7 +1145,7 @@ class CloudSyncManager(
         stagedByTag: MutableMap<String, RuleSetManager.StagedRuleSet>,
     ): CloudSyncPullResult =
         withContext(Dispatchers.IO) {
-            recoverInterruptedSyncLocked()
+            ruleSetMutationMutex.withLock { recoverInterruptedSyncLocked() }
             val s = settingsRepository.current()
             val raw = downloadRaw(s)
             val payload = CloudSyncCrypto.decodeEnvelope(raw, s.syncEncryptionPassword)
@@ -1178,6 +1180,11 @@ class CloudSyncManager(
 
             if (previewOutcome.customRuleSets != null) {
                 val effectiveSource = previewOutcome.settings.ruleSetSource
+                // Only bypass a broken local proxy when the user explicitly selected DIRECT.
+                val proxyPort = if (
+                    coreController.coreState.value == CoreState.RUNNING &&
+                    s.outboundMode != com.hacrubin.hacbox.data.model.OutboundMode.DIRECT
+                ) s.mixedPort.coerceIn(1024, 65535) else 0
                 for (entry in previewOutcome.customRuleSets) {
                     if (RuleSetManager.isBundledTag(entry.tag)) continue
                     val prev = prevRuleSetsByTag[entry.tag]
@@ -1196,7 +1203,7 @@ class CloudSyncManager(
                         reusableReadyTags += entry.tag.trim().lowercase()
                         continue
                     }
-                    val fetched = RuleSetManager.fetchStagedRuleSet(context, entry, effectiveSource)
+                    val fetched = RuleSetManager.fetchStagedRuleSet(context, entry, effectiveSource, proxyPort)
                     val staged = fetched.getOrNull()
                     if (staged != null) {
                         stagedByTag[entry.tag] = staged

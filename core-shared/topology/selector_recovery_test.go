@@ -19,6 +19,9 @@ func TestSelectorRecovery(t *testing.T) {
 		{"runtime tag", "node_1", "^US", "block"},
 		{"another matching node", "node:1", "^JP", "node_2"},
 		{"active member", "node:99", "", "node_1"},
+		{"unresolved imported name", "proxy", "", "node_1"},
+		{"unresolved without replacement", "proxy", "^US", "block"},
+		{"stale named group", "oldGroup", "", "node_1"},
 		{"valid selection", "node:2", "", "node_2"},
 		{"explicit direct", "direct", "^US", "direct"},
 		{"initial selection", "", "^US", ""},
@@ -80,6 +83,9 @@ func TestSelectorRecoveryForDetour(t *testing.T) {
 	}{
 		{"no replacement", "node:99", "^US", ""},
 		{"matching replacement", "node:99", "^HK", "node_1"},
+		{"unresolved name", "proxy", "^HK", "node_1"},
+		{"unresolved name without replacement", "proxy", "^US", ""},
+		{"stale group", "pg:old", "^HK", "node_1"},
 		{"explicit direct", "direct", "^HK", "direct"},
 		{"initial selection", "", "^HK", "direct"},
 	} {

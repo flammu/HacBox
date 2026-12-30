@@ -938,7 +938,7 @@ pub fn view_settings(
             .settings
             .rule_set_source
             .trim()
-            .eq_ignore_ascii_case("GITHUB"),
+            .eq_ignore_ascii_case("GITHUB_FIRST"),
     );
 
     let mixed_port_title = s.mixed_port_label.to_string();
@@ -1134,9 +1134,9 @@ pub fn view_settings(
                         false,
                         |st: &mut HacAppState, idx| {
                             st.settings.rule_set_source = if idx == 1 {
-                                "GITHUB".to_string()
+                                "GITHUB_FIRST".to_string()
                             } else {
-                                "JSDELIVR".to_string()
+                                "JSDELIVR_FIRST".to_string()
                             };
                             save_single_field(st, "ruleSetSource", false);
                         },

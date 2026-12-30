@@ -189,3 +189,5 @@ require (
 	lukechampine.com/blake3 v1.4.1 // indirect
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
+
+replace github.com/metacubex/restls-client-go v0.1.9 => github.com/onesyue/restls-client-go v0.1.10-yueto.2

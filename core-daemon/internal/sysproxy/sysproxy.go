@@ -66,11 +66,6 @@ func HelperError(code uint32) error {
 }
 
 var DefaultBypassDomains = []string{
-	"*jd.com",
-	"*360buyimg.com",
-	"*zhihu.com",
-	"*zhimg.com",
-	"100ime-iat-api.xfyun.cn",
 	"localhost",
 	"127.*",
 	"::1",

@@ -136,18 +136,28 @@ func startTailscaleWatcher(instance *box.Box, ctx context.Context) {
 	}()
 }
 
-func activeLibcoreTailscaleEndpoint() (adapter.TailscaleEndpoint, error) {
+// Stop cancels mainCtx before waiting for instanceMu. Keep the endpoint
+// alive until the upstream call returns, including the ping worker.
+var tsControlMu sync.Mutex
+
+func withTailscaleControl(timeout time.Duration, fn func(adapter.TailscaleEndpoint, context.Context) error) error {
 	instanceMu.RLock()
-	instance := mainBox
-	instanceMu.RUnlock()
-	if instance == nil {
-		return nil, fmt.Errorf("core is not running")
+	defer instanceMu.RUnlock()
+	if mainBox == nil {
+		return fmt.Errorf("core is not running")
 	}
-	tsEp, ok := findLibcoreTailscaleEndpoint(instance)
+	tsControlMu.Lock()
+	defer tsControlMu.Unlock()
+	if err := mainCtx.Err(); err != nil {
+		return err
+	}
+	ep, ok := findLibcoreTailscaleEndpoint(mainBox)
 	if !ok {
-		return nil, fmt.Errorf("Tailscale endpoint is not enabled")
+		return fmt.Errorf("Tailscale endpoint is not enabled")
 	}
-	return tsEp, nil
+	ctx, cancel := context.WithTimeout(mainCtx, timeout)
+	defer cancel()
+	return fn(ep, ctx)
 }
 
 // GetTailscaleStatusJson returns the latest Tailscale status snapshot as JSON.
@@ -188,31 +198,25 @@ func GetTailscaleStatusJson() string {
 
 // SetTailscaleExitNode switches the active Tailscale exit node at runtime (empty clears it).
 func SetTailscaleExitNode(stableID string) error {
-	tsEp, err := activeLibcoreTailscaleEndpoint()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return tsEp.SetTailscaleExitNode(ctx, strings.TrimSpace(stableID))
+	return withTailscaleControl(15*time.Second, func(ep adapter.TailscaleEndpoint, ctx context.Context) error {
+		return ep.SetTailscaleExitNode(ctx, strings.TrimSpace(stableID))
+	})
 }
 
 // LogoutTailscale signs out of the current Tailscale tailnet and requests a fresh login URL.
 func LogoutTailscale() error {
-	tsEp, err := activeLibcoreTailscaleEndpoint()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	return tsEp.Logout(ctx)
+	return withTailscaleControl(20*time.Second, func(ep adapter.TailscaleEndpoint, ctx context.Context) error {
+		return ep.Logout(ctx)
+	})
 }
 
 // PingTailscalePeerJson runs a single disco ping against a Tailscale peer IP and returns JSON.
 func PingTailscalePeerJson(peerIP string, timeoutMs int32) (string, error) {
-	tsEp, err := activeLibcoreTailscaleEndpoint()
-	if err != nil {
-		return "", err
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	tsEp, ok := findLibcoreTailscaleEndpoint(mainBox)
+	if !ok {
+		return "", fmt.Errorf("Tailscale endpoint is not enabled")
 	}
 	peerIP = strings.TrimSpace(peerIP)
 	if peerIP == "" {
@@ -222,7 +226,7 @@ func PingTailscalePeerJson(peerIP string, timeoutMs int32) (string, error) {
 	if timeout <= 0 || timeout > 30*time.Second {
 		timeout = 8 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(mainCtx, timeout)
 	defer cancel()
 
 	resultCh := make(chan tailscalePingSnapshot, 1)

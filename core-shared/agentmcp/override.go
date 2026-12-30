@@ -117,7 +117,20 @@ func PatchOverride(raw string, patch json.RawMessage, admin bool) (string, error
 	}
 	for k, v := range args {
 		switch k {
-		case "enabled", "prependRules", "appendRules", "hosts", "appendNodeGroups", "directDns", "remoteDns":
+		case "enabled", "hosts", "appendNodeGroups", "directDns", "remoteDns":
+		case "prependRules", "appendRules":
+			if !admin {
+				var rules []string
+				if json.Unmarshal(v, &rules) != nil {
+					return "", ErrInvalid
+				}
+				for _, rule := range rules {
+					atom, ok := parser.ParseMihomoRuleLine(rule)
+					if strings.HasPrefix(strings.TrimSpace(rule), "{") || (ok && atom.Kind == "MATCH") {
+						return "", ErrInvalid
+					}
+				}
+			}
 		case "jsonMergePatch":
 			if !admin {
 				return "", ErrInvalid
@@ -135,13 +148,72 @@ func PatchOverride(raw string, patch json.RawMessage, admin bool) (string, error
 	if err != nil || json.Unmarshal(data, &c) != nil {
 		return "", ErrInvalid
 	}
-	if strings.TrimSpace(c.JsonMergePatch) != "" {
-		var obj map[string]json.RawMessage
+	// A Control edit may disable an existing Admin patch without replacing it.
+	if _, supplied := args["jsonMergePatch"]; (supplied || c.Enabled) && strings.TrimSpace(c.JsonMergePatch) != "" {
+		var obj map[string]any
 		if json.Unmarshal([]byte(c.JsonMergePatch), &obj) != nil || obj == nil {
 			return "", ErrInvalid
 		}
+		if hasHostFileReference(obj, "") {
+			return "", ErrInvalid
+		}
+		// The Agent must not configure host listeners or file outputs.
+		for key, value := range obj {
+			switch strings.ToLower(key) {
+			case "log":
+				log, valid := value.(map[string]any)
+				if !valid && value != nil {
+					return "", ErrInvalid
+				}
+				for field := range log {
+					if strings.EqualFold(field, "output") {
+						return "", ErrInvalid
+					}
+				}
+			case "route", "dns", "outbounds":
+			default:
+				return "", ErrInvalid
+			}
+		}
 	}
 	return string(data), nil
+}
+
+// A transport's URL path is not a filesystem path. Check the containing option.
+func hasHostFileReference(value any, parent string) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for k, child := range v {
+			key := strings.ToLower(k)
+			switch key {
+			case "dhcp_lease_files", "protect_path", "usages_path", "cache_path", "certificate_path", "key_path", "private_key_path", "client_certificate_path", "client_key_path", "config_path", "initial_path",
+				"certificate_authority_path", "certificate_directory_path", "static_key_path", "credential_path",
+				"crl_path", "mca_certificate_path", "mca_key_path", "secret_path", "executable_path", "wrapper_path":
+				return true
+			case "path":
+				if parent == "rule_set" {
+					return true
+				}
+				if parent == "servers" {
+					for name, val := range v {
+						if typ, ok := val.(string); ok && strings.EqualFold(name, "type") && strings.EqualFold(typ, "hosts") {
+							return true
+						}
+					}
+				}
+			}
+			if hasHostFileReference(child, key) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if hasHostFileReference(child, parent) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // The compiler's original messages quote user-supplied rules and DNS URLs.

@@ -768,6 +768,47 @@ fn policy_and_node_modals_render_visible_checkbox_labels_and_group_picker() {
 }
 
 #[test]
+fn paired_node_password_follows_the_reveal_button() {
+    use crate::app_state::NodeEditorDraft;
+    for protocol in ["TUIC", "JUICITY"] {
+        let (mut state, _rx) = fixture(1, 1);
+        state.open_node_editor(NodeEditorDraft {
+            group_id: 1,
+            protocol: protocol.into(),
+            uuid_or_password: "fixture-uuid".into(),
+            password: "fixture-password".into(),
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(
+            state,
+            crate::view_shell,
+            (1200.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.enable_key_warnings();
+        rt.set_renderer_kind(rune::RendererKind::Cpu);
+        rt.set_render_tier(Some(rune::RenderTier::SoftwareCpu));
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let password_pixels = |rt: &mut Runtime<HacAppState>| {
+            rt.capture_subtree_pixels("modal-node-uuid-pass")
+                .unwrap()
+                .to_png()
+                .unwrap()
+        };
+        let hidden = password_pixels(&mut rt);
+        click(&mut rt, "modal-node-auth-reveal");
+        let visible = password_pixels(&mut rt);
+        assert!(visible != hidden, "{protocol} password stayed masked");
+        click(&mut rt, "modal-node-auth-reveal");
+        assert!(
+            password_pixels(&mut rt) != visible,
+            "{protocol} password stayed visible"
+        );
+    }
+}
+
+#[test]
 fn policy_draft_round_trips_mcp_members_and_does_not_rebind_generic_routes() {
     use hacbox_core_client::RoutingRule;
     let pg = PolicyGroup {

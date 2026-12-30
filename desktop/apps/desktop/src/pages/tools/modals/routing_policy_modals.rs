@@ -2487,7 +2487,8 @@ pub(super) fn view_routing_rule_modal(
     let mut body: Vec<El> = vec![
         labeled_text_input(
             theme,
-            &TextFieldSpec::new("modal-rule-name", s.rule_name_label).placeholder("Proxy GitHub"),
+            &TextFieldSpec::new("modal-rule-name", s.rule_name_label)
+                .placeholder(s.rule_name_example),
             &state.modal_edits.rule_name,
             |st: &mut HacAppState| &mut st.modal_edits.rule_name,
         ),
@@ -2548,7 +2549,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-domains", s.rule_domains_label)
-                .placeholder("example.com, api.example.com")
+                .placeholder(&s.rule_example("example.com, api.example.com"))
                 .mono(),
             &state.modal_edits.rule_domains,
             |st: &mut HacAppState| &mut st.modal_edits.rule_domains,
@@ -2556,7 +2557,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-suffixes", s.rule_suffixes_label)
-                .placeholder(".github.com, .openai.com")
+                .placeholder(&s.rule_example(".example.com, .example.org"))
                 .mono(),
             &state.modal_edits.rule_suffixes,
             |st: &mut HacAppState| &mut st.modal_edits.rule_suffixes,
@@ -2564,7 +2565,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-keywords", s.rule_keywords_label)
-                .placeholder("google, youtube")
+                .placeholder(&s.rule_example("video, music"))
                 .mono(),
             &state.modal_edits.rule_keywords,
             |st: &mut HacAppState| &mut st.modal_edits.rule_keywords,
@@ -2580,7 +2581,7 @@ pub(super) fn view_routing_rule_modal(
                     .child(labeled_text_input(
                         theme,
                         &TextFieldSpec::new("modal-rule-cidrs", s.rule_cidrs_label)
-                            .placeholder("10.0.0.0/8, 192.168.0.0/16")
+                            .placeholder(&s.rule_example("10.0.0.0/8, 192.168.0.0/16"))
                             .mono(),
                         &state.modal_edits.rule_cidrs,
                         |st: &mut HacAppState| &mut st.modal_edits.rule_cidrs,
@@ -2594,7 +2595,7 @@ pub(super) fn view_routing_rule_modal(
                     .child(labeled_text_input(
                         theme,
                         &TextFieldSpec::new("modal-rule-ports", s.rule_ports_label)
-                            .placeholder("443, 8080")
+                            .placeholder(&s.rule_example("443, 8080"))
                             .mono(),
                         &state.modal_edits.rule_ports,
                         |st: &mut HacAppState| &mut st.modal_edits.rule_ports,
@@ -2603,7 +2604,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-sets", s.rule_sets_label)
-                .placeholder("geosite-cn, geoip-cn")
+                .placeholder(&s.rule_example("geosite-cn, geoip-cn"))
                 .mono(),
             &state.modal_edits.rule_sets,
             |st: &mut HacAppState| &mut st.modal_edits.rule_sets,
@@ -2643,7 +2644,7 @@ pub(super) fn view_routing_rule_modal(
             .center_y()
             .justify_between()
             .child(
-                text(s.rule_process_name_label)
+                text(s.rule_process_section)
                     .font(theme.ty.caption_medium)
                     .color(t.text_muted),
             )
@@ -2669,30 +2670,23 @@ pub(super) fn view_routing_rule_modal(
     body.push(labeled_text_input(
         theme,
         &TextFieldSpec::new("modal-rule-proc-names", s.rule_process_name_label)
-            .placeholder("git.exe, code.exe")
+            .placeholder(&s.rule_example("git.exe, code.exe"))
             .mono(),
         &state.modal_edits.rule_proc_names,
         |st: &mut HacAppState| &mut st.modal_edits.rule_proc_names,
     ));
     body.push(labeled_text_input(
         theme,
-        &TextFieldSpec::new(
-            "modal-rule-proc-paths",
-            if is_en {
-                "Process Paths"
-            } else {
-                "进程路径"
-            },
-        )
-        .placeholder("C:\\Program Files\\Git\\bin\\git.exe")
-        .mono(),
+        &TextFieldSpec::new("modal-rule-proc-paths", s.rule_process_paths)
+            .placeholder(&s.rule_example("C:\\Program Files\\Git\\bin\\git.exe"))
+            .mono(),
         &state.modal_edits.rule_proc_paths,
         |st: &mut HacAppState| &mut st.modal_edits.rule_proc_paths,
     ));
     body.push(labeled_text_input(
         theme,
         &TextFieldSpec::new("modal-rule-proc-regexes", s.rule_process_regex_label)
-            .placeholder(".*\\\\cursor\\\\.*\\.exe$")
+            .placeholder(&s.rule_example(".*\\\\cursor\\\\.*\\.exe$"))
             .mono(),
         &state.modal_edits.rule_proc_regexes,
         |st: &mut HacAppState| &mut st.modal_edits.rule_proc_regexes,
@@ -3983,8 +3977,7 @@ pub(super) fn view_per_app_manual_rule_modal(
                 if d.scope.eq_ignore_ascii_case("win_bridge") {
                     let mut entries = st.settings.win_bridge_entries.clone();
                     entries.push(entry);
-                    st.settings.win_bridge_entries = entries.clone();
-                    st.dispatch(AppCommand::SaveWinBridge {
+                    st.dispatch_app_edit(AppCommand::SaveWinBridge {
                         enabled: st.settings.win_bridge_enabled,
                         entries,
                         bundles: st.settings.win_bridge_bundles.clone(),
@@ -3994,13 +3987,7 @@ pub(super) fn view_per_app_manual_rule_modal(
                     entries.push(entry);
                     let bundles = st.active_tun_bundles().to_vec();
                     let bypass = st.settings.per_app_bypass_mode;
-                    st.settings.per_app_entries = entries.clone();
-                    if bypass {
-                        st.settings.per_app_bypass_entries = Some(entries.clone());
-                    } else {
-                        st.settings.per_app_proxy_entries = Some(entries.clone());
-                    }
-                    st.dispatch(AppCommand::SaveAppProxy {
+                    st.dispatch_app_edit(AppCommand::SaveAppProxy {
                         enabled: st.settings.per_app_enabled,
                         bypass_mode: bypass,
                         entries,

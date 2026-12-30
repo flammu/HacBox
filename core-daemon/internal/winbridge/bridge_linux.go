@@ -16,6 +16,8 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
+	"github.com/sagernet/sing-box/common/process"
+	"github.com/sagernet/sing-box/log"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,6 +32,7 @@ type Bridge struct {
 }
 
 type linuxSession struct {
+	searcher         process.Searcher
 	owner            *Bridge
 	cfg              Config
 	ctx              context.Context
@@ -161,6 +164,9 @@ func (b *Bridge) Start(cfg Config) error {
 	s := &linuxSession{owner: b, cfg: cfg, ctx: ctx, cancel: cancel, matcher: matcher,
 		config: hookConfig{UID: uint32(uid), Self: uint32(os.Getpid()), Ready: 1},
 		udp:    make(map[routeKey]*packetFlow), tcpSlots: make(chan struct{}, 1024)}
+	if cfg.RouteTCP != nil || cfg.RouteUDP != nil {
+		s.searcher, _ = process.NewSearcher(process.Config{Logger: log.NewNOPFactory().Logger()})
+	}
 	if err := s.start(cgroupRoot, netip.IPv6Loopback()); err != nil {
 		s.close()
 		return fmt.Errorf("start eBPF transparent proxy: %w", err)
@@ -305,6 +311,9 @@ func (s *linuxSession) close() {
 	s.cfg.warn(s.links.close())
 	s.cfg.warn(s.listeners.close())
 	s.workers.Wait()
+	if s.searcher != nil {
+		_ = s.searcher.Close()
+	}
 	s.failures.flush(s.cfg)
 	if s.obj.Config != nil {
 		s.cfg.warn(s.obj.Close())
@@ -422,7 +431,7 @@ func (s *linuxSession) accept(ln net.Listener) {
 			s.workers.Go(func() {
 				defer func() { <-s.tcpSlots }()
 				defer c.Close()
-				if err := relayTCP(s.ctx, c, dst, s.cfg.MixedPort); err != nil && s.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				if err := s.routeTCP(c, peer, dst); err != nil && s.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
 					s.failures.tcp.Add(1)
 				}
 			})
@@ -431,4 +440,22 @@ func (s *linuxSession) accept(ln net.Listener) {
 			s.failures.busy.Add(1)
 		}
 	}
+}
+
+// The redirected socket belongs to the client, not the SOCKS relay.
+func (s *linuxSession) ownerOf(ctx context.Context, network string, peer, relay netip.AddrPort) (uint32, string) {
+	if s.searcher != nil {
+		if owner, err := s.searcher.FindProcessInfo(ctx, network, peer, relay); err == nil && owner != nil {
+			return owner.ProcessID, owner.ProcessPath
+		}
+	}
+	return 0, ""
+}
+func (s *linuxSession) routeTCP(c net.Conn, peer, dst netip.AddrPort) error {
+	if s.cfg.RouteTCP == nil {
+		return relayTCP(s.ctx, c, dst, s.cfg.MixedPort)
+	}
+	pid, path := s.ownerOf(s.ctx, "tcp", peer, c.LocalAddr().(*net.TCPAddr).AddrPort())
+	host, peeked := peekClientDomain(c, 500*time.Millisecond)
+	return s.cfg.RouteTCP(s.ctx, c, peer, dst, host, peeked, pid, path)
 }

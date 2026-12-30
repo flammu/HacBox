@@ -817,7 +817,11 @@ func TestManualDirectMixedInboundTraffic(t *testing.T) {
 			if len(conns) != 1 || conns[0].Outbound != "direct" || !strings.Contains(conns[0].Rule, "example") {
 				t.Fatalf("active connection: %+v", conns)
 			}
-			if st := s.engine.Stats(); st.DirectDownlinkTotal == 0 || st.ProxyDownlinkTotal != 0 {
+			// The peer can read the payload before the writer accounts for it.
+			waitForCondition(t, time.Second, "direct traffic accounted", func() bool {
+				return s.engine.Stats().DirectDownlinkTotal > 0
+			})
+			if st := s.engine.Stats(); st.ProxyDownlinkTotal != 0 {
 				t.Fatalf("traffic: %+v", st)
 			}
 		})

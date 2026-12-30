@@ -637,6 +637,50 @@ func TestQuickRuleSaveScopeAndReload(t *testing.T) {
 	}
 }
 
+func TestGroupSaveUpgradesAndRefreshesFullConfigOnce(t *testing.T) {
+	s := newTestRPCServer(t)
+	var requests atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		io.WriteString(w, `{"outbounds":[{"type":"http","tag":"relay","server":"127.0.0.1","server_port":1},{"type":"direct","tag":"direct"},{"type":"dns","tag":"dns-out"}],
+        "route":{"rules":[{"port":53,"outbound":"dns-out"},{"type":"logical","mode":"or","rules":[{"port":53},{"protocol":"dns"}],"outbound":"dns-out"},
+        {"port":53,"domain":"probe.example","outbound":"direct"},{"protocol":"quic","outbound":"relay"}],"final":"relay"}}`)
+	}))
+	defer remote.Close()
+	group, err := s.store.CreateGroup(model.ProxyGroup{Type: model.GroupSubscription, Name: "example", SubscriptionUrl: remote.URL, ImportMode: "NODES_ONLY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upgrade and then save the unchanged group. Only the first save should fetch.
+	group.ImportMode = "FULL_CONFIG"
+	for range 2 {
+		raw, err := json.Marshal(group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.dispatch("group/save", raw); err != nil {
+			t.Fatal(err)
+		}
+		if requests.Load() != 1 {
+			t.Fatal("unexpected refresh count", requests.Load())
+		}
+		group, _ = s.store.GetGroup(group.ID)
+	}
+	reopened, err := store.Open(s.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules []model.RoutingRule
+	for _, rule := range reopened.Rules() {
+		if rule.OriginGroupId == group.ID {
+			rules = append(rules, rule)
+		}
+	}
+	if len(rules) != 2 || rules[0].Ports != "53" || rules[0].Domains != "probe.example" || rules[0].Outbound != "direct" || rules[1].Protocols != "quic" || rules[1].Outbound == "direct" {
+		t.Fatalf("unexpected upgraded routes: %+v", rules)
+	}
+}
+
 func TestFullConfigTemplateImportAndRefresh(t *testing.T) {
 	s := newTestRPCServer(t)
 	const body = `{"outbounds":[{"type":"http","tag":"exit","server":"127.0.0.1","server_port":1},{"type":"direct","tag":"local"}],
@@ -748,5 +792,44 @@ func TestLocalFullConfigCannotDropOnlyRejectRule(t *testing.T) {
 	fileCall(t, s, "group/importFile", args)
 	if len(s.store.Profiles()) != 1 {
 		t.Fatal("unrelated node import failed")
+	}
+}
+
+func TestMissingClashMemberCannotPromoteDirect(t *testing.T) {
+	s := newTestRPCServer(t)
+	const input = `proxies:
+  - {name: exit, type: http, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: Final, type: select, proxies: [%s, DIRECT, exit]}
+rules:
+  - RULE-SET,custom_proxy_list,exit
+  - MATCH,Final`
+	bad := fmt.Sprintf(input, "SkippedOrMissing")
+	data, _ := json.Marshal(groupImportParams{Name: "missing", ImportMode: "FULL_CONFIG", Content: bad})
+	before := len(s.store.Groups())
+	if _, err := s.dispatch("group/importFile", data); err == nil || !strings.Contains(err.Error(), "rule #1") || len(s.store.Groups()) != before {
+		t.Fatalf("unsafe file committed: %v", err)
+	}
+	var body atomic.Value
+	body.Store(fmt.Sprintf(input, "exit"))
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body.Load()) }))
+	defer remote.Close()
+	result, err := s.importSubscriptionURLWithOptions(remote.URL, "original", "FULL_CONFIG", "", false, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := result.(map[string]any)["group"].(model.ProxyGroup)
+	snapshot := func(st *store.Store) string {
+		v, _ := json.Marshal([]any{st.Profiles(), st.PolicyGroups(), st.Rules(), st.Groups()})
+		return string(v)
+	}
+	prior := snapshot(s.store)
+	body.Store(bad)
+	if _, err = s.refreshSubscriptionGroup(group); err == nil || !strings.Contains(err.Error(), "rule #1") {
+		t.Fatalf("accepted unsafe refresh: %v", err)
+	}
+	reopened, err := store.Open(s.dataDir)
+	if err != nil || snapshot(reopened) != prior {
+		t.Fatalf("previous configuration changed: %v", err)
 	}
 }

@@ -255,3 +255,43 @@ func TestLivePolicyRejectsDeletedMember(t *testing.T) {
 	}
 	checkPolicySelection(t, s, one)
 }
+
+func TestLostSelectorUsesRelayOnFirstConnection(t *testing.T) {
+	for _, selected := range []string{"proxy", ""} {
+		s, pg, one, _ := newPolicySelectionServer(t, "")
+		port, hits := countingSOCKSRelay(t)
+		one.Config.ServerPort = port
+		if _, err := s.store.SaveProfile(one); err != nil {
+			t.Fatal(err)
+		}
+		pg.Selected = selected
+		pg.MemberRefs = []string{"proxy", "direct", fmt.Sprintf("node:%d", one.ID)}
+		pg.IncludeAllNodes = false
+		pg.SourceGroupIds = nil
+		if _, err := s.store.SavePolicyGroup(pg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			st.OutboundMode = "GLOBAL"
+			st.BypassLanInCore = false
+			st.BypassLan = false
+			st.SniffEnabled = false
+			st.UrlTestUrl = "http://127.0.0.1:1/"
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.startCore(); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(make([]byte, 8192)) }))
+		defer srv.Close()
+		before := hits.Load()
+		sendTrafficThroughMixedProxy(t, s.store.Settings().MixedPort, srv.URL)
+		if err := s.stopCore(); err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() == before {
+			t.Fatalf("selected %q: first request bypassed relay", selected)
+		}
+	}
+}

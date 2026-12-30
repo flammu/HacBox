@@ -61,6 +61,7 @@
 - **Embedded Tailscale**: Built directly into the proxy core with live peer inspection, Exit Node switching, MagicDNS, and peer latency probing — no extra daemon required.
 - **AI Agent Native Integration (CLI & MCP)**: Desktop ships a standalone `hacbox-cli` and local stdio MCP server; both desktop and Android support Remote HTTPS MCP over localhost or Tailscale Tailnet / Funnel (off by default, with read-only / temporary write-lease controls, audit log, and 1-click snapshot rollback). See [Agent Setup Guide](docs/agent-setup.md) and [MCP Actions Matrix](docs/mcp-actions.md).
 - **Modular WebDAV Cloud Sync**: Sync across Android, Windows, and Linux via standard WebDAV (Nextcloud, Alist, Jianguoyun, etc.) with 7 independently selectable modules and optional **AES-256 end-to-end encryption**.
+  Upgrade every device before pushing an encrypted backup. Updated clients can read older backups. Older clients cannot read new encrypted backups with `aadVersion: 1`.
 - **Traffic Analytics, Lightweight Mode & External Control**: Track proxy vs. direct traffic over Today / 7 Days / 30 Days with App, Domain, and Node rankings; automatic **Keep Tray** or **Core Only** desktop lightweight mode; opt-in Clash API / sing-box API and built-in **sing-box Dashboard**.
 
 ---

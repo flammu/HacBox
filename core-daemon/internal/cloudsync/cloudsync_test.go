@@ -1578,6 +1578,15 @@ func TestSyncRoutingOwnershipAcrossSplitTransfers(t *testing.T) {
 		return next
 	}
 	empty := SyncState{Settings: model.DefaultAppSettings()}
+	orphan := state
+	orphan.Rules = []model.RoutingRule{{ID: 1, Enabled: true, Outbound: "node:10", Domains: "host.example"}}
+	orphan.PolicyGroups = []model.PolicyGroup{{ID: 1, Tag: "Global", MemberRefs: []string{"node:10"}}}
+	original := push(orphan, nil, ModuleRouting, ModulePolicyGroups)
+	beforeRules, beforeGroups := string(original.Modules[ModuleRouting].Data), string(original.Modules[ModulePolicyGroups].Data)
+	next := push(state, original, ModuleSubscriptions)
+	if beforeRules != string(next.Modules[ModuleRouting].Data) || beforeGroups != string(next.Modules[ModulePolicyGroups].Data) {
+		t.Fatal("subscription push rewrote independent remote references")
+	}
 	old := push(empty, nil, ModuleRouting)
 	direct := state
 	direct.Groups = slices.Clone(state.Groups)
@@ -1592,6 +1601,22 @@ func TestSyncRoutingOwnershipAcrossSplitTransfers(t *testing.T) {
 		t.Fatal("unrelated routing activated direct")
 	}
 	full := push(state, nil, ModuleSubscriptions, ModuleRouting, ModulePolicyGroups)
+	existing := state
+	existing.Groups = slices.Clone(state.Groups)
+	existing.Groups[0].ID = 42
+	existing.Profiles = slices.Clone(state.Profiles)
+	existing.Profiles[0].GroupID = 42
+	existing.Profiles[0].ID = 100
+	existing.PolicyGroups = []model.PolicyGroup{{ID: 5, Tag: "Old", OriginGroupId: 42}}
+	existing.Rules = []model.RoutingRule{{ID: 5, Domains: "old.example", OriginGroupId: 42, Outbound: "block"}}
+	active := pull(existing, full, ModuleRouting)
+	if len(active.Rules) != 1 || active.Rules[0].OriginGroupId != 42 || active.Rules[0].Domains != "blocked.test" || active.PolicyGroups[0].Tag != "Old" {
+		t.Fatal("selective routing pull did not update active full config")
+	}
+	active = pull(active, full, ModulePolicyGroups)
+	if len(active.PolicyGroups) != 1 || active.PolicyGroups[0].OriginGroupId != 42 || active.PolicyGroups[0].Tag != "Owned" || !slices.Equal(active.PolicyGroups[0].MemberRefs, []string{"node:100"}) {
+		t.Fatal("selective policy pull did not remap active full config")
+	}
 	local := pull(empty, full, ModuleSubscriptions)
 	relayed := pull(empty, push(local, nil, ModuleSubscriptions), ModuleSubscriptions)
 	if !relayed.Groups[0].PendingSyncRouting || !local.Groups[0].PendingSyncRouting {

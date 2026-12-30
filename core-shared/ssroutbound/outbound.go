@@ -168,6 +168,12 @@ type lazyAddrConn struct {
 	writeMu   sync.Mutex
 }
 
+func (c *lazyAddrConn) NeedHandshakeForWrite() bool {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return !c.sentAddr
+}
+
 func (c *lazyAddrConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()

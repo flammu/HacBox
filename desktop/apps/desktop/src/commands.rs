@@ -256,7 +256,11 @@ pub enum AppCommand {
     },
 
     // Cloud sync & backup
-    CloudSyncTest,
+    CloudSyncTest {
+        url: String,
+        username: String,
+        password: String,
+    },
     CloudSyncInspect,
     CloudSyncUpload {
         modules: Vec<String>,

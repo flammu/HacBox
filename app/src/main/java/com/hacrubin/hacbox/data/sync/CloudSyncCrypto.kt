@@ -26,6 +26,9 @@ object CloudSyncCrypto {
         return !CloudSyncEngine.canProjectV1(payload.modules)
     }
 
+    private fun envelopeAAD(schema: Int, engine: Int, updated: Long) =
+        "hacbox-sync/1:$schema:$engine:$updated".toByteArray(Charsets.UTF_8)
+
     fun encodeEnvelope(payload: SyncPayloadDto, passphrase: String): ByteArray {
         // P1-06: Never re-promote a v2 payload whose schemaVersion was explicitly downgraded to 0
         // (or whose v1 core modules fail unified structural eligibility).
@@ -64,11 +67,13 @@ object CloudSyncCrypto {
                 SecretKeySpec(keyBytes, "AES"),
                 GCMParameterSpec(128, nonce),
             )
+            cipher.updateAAD(envelopeAAD(effectiveSchema, normalized.engineVersion, normalized.updatedAtMs))
             val ciphertext = cipher.doFinal(plain)
             SyncEnvelopeDto(
                 schemaVersion = effectiveSchema,
                 engineVersion = normalized.engineVersion,
                 encrypted = true,
+                aadVersion = 1,
                 kdf = SYNC_KDF_PBKDF2_SHA256,
                 iterations = SYNC_KDF_ITERATIONS,
                 salt = b64Encoder.encodeToString(salt),
@@ -166,10 +171,23 @@ object CloudSyncCrypto {
         ) throw CloudSyncException(CloudSyncErrorCode.INVALID_DATA, "Legacy backup item counts do not match")
     }
 
-    fun decodeEnvelope(raw: ByteArray, passphrase: String): SyncPayloadDto {
+    fun decodeEnvelope(raw: ByteArray, passphrase: String): SyncPayloadDto =
+        decode(raw, passphrase, push = false)
+
+    // Only an explicit push may preserve unselected modules from a plaintext backup.
+    fun decodePushBase(raw: ByteArray, passphrase: String): SyncPayloadDto =
+        decode(raw, passphrase, push = true)
+
+    private fun decode(raw: ByteArray, passphrase: String, push: Boolean): SyncPayloadDto {
         val rawText = raw.toString(Charsets.UTF_8)
         val env = parseEnvelope(raw)
         if (!env.encrypted) {
+            if (env.aadVersion != 0 || !env.ciphertext.isNullOrEmpty() || !env.salt.isNullOrEmpty() ||
+                !env.nonce.isNullOrEmpty() || !env.kdf.isNullOrEmpty() || (env.iterations ?: 0) != 0
+            ) throw CloudSyncException(CloudSyncErrorCode.INVALID_DATA, "Inconsistent cloud backup format")
+            if (!push && passphrase.isNotBlank()) throw CloudSyncException(
+                CloudSyncErrorCode.DECRYPT_FAILED, "Expected an encrypted cloud backup",
+            )
             val payload = env.payload ?: throw CloudSyncException(
                 CloudSyncErrorCode.INVALID_DATA,
                 "Cloud sync document is missing payload",
@@ -179,6 +197,15 @@ object CloudSyncCrypto {
                 val rootObj = runCatching { CloudSyncJson.parseToJsonElement(rawText) as? JsonObject }.getOrNull()
                 validateRawV1PayloadJson(rootObj?.get("payload"), effEngine)
                 validateLegacyCounts(env, payload)
+            }
+            if (push && passphrase.isNotBlank()) {
+                for ((id, module) in payload.modules) {
+                    if (id !in SyncModuleIds.ALL || module.version != 1 ||
+                        CloudSyncEngine.validateModuleStructure(id, module) != null
+                    ) {
+                        throw CloudSyncException(CloudSyncErrorCode.INVALID_DATA, "Cannot encrypt unsupported plaintext module")
+                    }
+                }
             }
             return if (env.engineVersion >= SYNC_ENGINE_VERSION && payload.engineVersion < SYNC_ENGINE_VERSION) {
                 payload.copy(engineVersion = env.engineVersion)
@@ -222,6 +249,9 @@ object CloudSyncCrypto {
             rawIters in 1..1_000_000 -> rawIters
             else -> throw CloudSyncException(CloudSyncErrorCode.DECRYPT_FAILED, "Invalid sync KDF iterations")
         }
+        if (env.aadVersion !in 0..1) {
+            throw CloudSyncException(CloudSyncErrorCode.DECRYPT_FAILED, "Unsupported cloud backup format")
+        }
         val plain = try {
             val keyBytes = deriveKey(pass, salt, iterations)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -230,6 +260,9 @@ object CloudSyncCrypto {
                 SecretKeySpec(keyBytes, "AES"),
                 GCMParameterSpec(128, nonce),
             )
+            if (env.aadVersion == 1) {
+                cipher.updateAAD(envelopeAAD(env.schemaVersion, env.engineVersion, env.updatedAtMs))
+            }
             cipher.doFinal(ciphertext)
         } catch (e: AEADBadTagException) {
             throw CloudSyncException(
@@ -254,17 +287,13 @@ object CloudSyncCrypto {
                 it,
             )
         }
-        val effEngine = maxOf(env.engineVersion, decoded.engineVersion)
+        val effEngine = decoded.engineVersion
         if (effEngine < SYNC_ENGINE_VERSION) {
             val plainObj = runCatching { CloudSyncCompactJson.parseToJsonElement(plainText) }.getOrNull()
             validateRawV1PayloadJson(plainObj, effEngine)
             validateLegacyCounts(env, decoded)
         }
-        return if (env.engineVersion >= SYNC_ENGINE_VERSION && decoded.engineVersion < SYNC_ENGINE_VERSION) {
-            decoded.copy(engineVersion = env.engineVersion)
-        } else {
-            decoded
-        }
+        return decoded
     }
 
     private fun parseEnvelope(raw: ByteArray): SyncEnvelopeDto {

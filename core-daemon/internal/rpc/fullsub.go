@@ -346,7 +346,7 @@ func (s runtimeBuilder) applyFullBundle(
 				continue
 			}
 			if prevSel, ok := prevSubSelected[pg.Tag]; ok {
-				if _, wasNodeRef := parsePolicyNodeSelectionID(prevSel); wasNodeRef {
+				if !strings.EqualFold(prevSel, "direct") && !strings.EqualFold(prevSel, "block") && !strings.EqualFold(prevSel, "reject") {
 					lostSelections[pg.Tag] = prevSel
 				}
 			}

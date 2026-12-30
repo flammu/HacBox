@@ -103,8 +103,7 @@ fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
             .any(|e| e.pattern.eq_ignore_ascii_case(&pattern))
         {
             entries.push(new_entry);
-            st.settings.win_bridge_entries = entries.clone();
-            st.dispatch(AppCommand::SaveWinBridge {
+            st.dispatch_app_edit(AppCommand::SaveWinBridge {
                 enabled: true,
                 entries,
                 bundles: st.settings.win_bridge_bundles.clone(),
@@ -124,13 +123,7 @@ fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
             let bundles = st.active_tun_bundles().to_vec();
             let bypass_mode = st.settings.per_app_bypass_mode;
             st.settings.per_app_enabled = true;
-            st.settings.per_app_entries = entries.clone();
-            if bypass_mode {
-                st.settings.per_app_bypass_entries = Some(entries.clone());
-            } else {
-                st.settings.per_app_proxy_entries = Some(entries.clone());
-            }
-            st.dispatch(AppCommand::SaveAppProxy {
+            st.dispatch_app_edit(AppCommand::SaveAppProxy {
                 enabled: true,
                 bypass_mode,
                 entries,
@@ -138,7 +131,14 @@ fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
             });
             st.push_toast(
                 ToastTone::Success,
-                format!("{}: {display_name}", st.strings().conn_add_app_proxy),
+                format!(
+                    "{}: {display_name}",
+                    if bypass_mode {
+                        st.strings().conn_add_bypass
+                    } else {
+                        st.strings().conn_add_app_proxy
+                    }
+                ),
             );
         }
     }
@@ -900,7 +900,11 @@ pub fn view_connections(
     let add_app_label = if use_winbridge {
         Some(s.conn_add_winbridge)
     } else if use_tun_per_app {
-        Some(s.conn_add_app_proxy)
+        Some(if state.settings.per_app_bypass_mode {
+            s.conn_add_bypass
+        } else {
+            s.conn_add_app_proxy
+        })
     } else {
         None
     };

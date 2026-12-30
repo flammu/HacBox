@@ -2424,6 +2424,62 @@ func (s *Store) rulesLocked() []model.RoutingRule {
 	return out
 }
 
+// SwapRuleOrder swaps positions in the current scope, not the contents of
+// possibly stale UI rows. Normalize ties in one transaction.
+func (s *Store) SwapRuleOrder(a, b int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var first *model.RoutingRule
+	for i := range s.data.Rules {
+		if s.data.Rules[i].ID == a {
+			first = &s.data.Rules[i]
+			break
+		}
+	}
+	if first == nil || a == b {
+		return errors.New("invalid rule pair")
+	}
+	var rows []*model.RoutingRule
+	for i := range s.data.Rules {
+		r := &s.data.Rules[i]
+		if r.OriginGroupId == first.OriginGroupId && (r.OriginGroupId > 0 || effectiveRuleProfileID(*r) == effectiveRuleProfileID(*first)) {
+			rows = append(rows, r)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].OrderIndex == rows[j].OrderIndex {
+			return rows[i].ID < rows[j].ID
+		}
+		return rows[i].OrderIndex < rows[j].OrderIndex
+	})
+	ia, ib := -1, -1
+	for i, r := range rows {
+		if r.ID == a {
+			ia = i
+		}
+		if r.ID == b {
+			ib = i
+		}
+	}
+	if ia < 0 || ib < 0 {
+		return errors.New("rule not found in same scope")
+	}
+	prev := clonePersistedData(s.data)
+	rows[ia].OrderIndex, rows[ib].OrderIndex = rows[ib].OrderIndex, rows[ia].OrderIndex
+	rows[ia], rows[ib] = rows[ib], rows[ia]
+	// Preserve existing indices whenever swapping the weights is sufficient.
+	for i := 1; i < len(rows); i++ {
+		left, right := rows[i-1], rows[i]
+		if left.OrderIndex == right.OrderIndex && left.ID > right.ID {
+			for pos, r := range rows {
+				r.OrderIndex = pos
+			}
+			break
+		}
+	}
+	return s.commitLocked(prev)
+}
+
 func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2829,6 +2885,8 @@ func (s *Store) ExportBackupJSON() (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	backup := s.data
+	backup.Settings.WebdavPassword = ""
+	backup.Settings.SyncEncryptionPassword = ""
 	backup.Settings.AgentControl = model.DefaultAgentControl()
 	backup.Settings.ExternalController = controller.Defaults()
 	// Tailscale settings (especially local authKey, exitNode, and login state) are device-local.
@@ -2856,6 +2914,17 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	if d.Settings.WebdavPassword == "" {
+		d.Settings.WebdavPassword = prev.Settings.WebdavPassword
+		// Never pair a local credential with a different backup server.
+		if prev.Settings.WebdavPassword != "" {
+			d.Settings.WebdavUrl = prev.Settings.WebdavUrl
+			d.Settings.WebdavUsername = prev.Settings.WebdavUsername
+		}
+	}
+	if d.Settings.SyncEncryptionPassword == "" {
+		d.Settings.SyncEncryptionPassword = prev.Settings.SyncEncryptionPassword
+	}
 	d.Settings.AgentControl = prev.Settings.AgentControl
 	d.Settings.ExternalController = prev.Settings.ExternalController
 	// Always preserve the local device's Tailscale configuration across backup imports.
@@ -3120,7 +3189,7 @@ func (s *Store) SavePolicyGroupWithRules(g model.PolicyGroup, edits []PolicyRule
 				s.data.PolicyGroups[i] = g
 				// Keep references aligned if renamed
 				if oldTag != g.Tag {
-					s.renamePolicyGroupRefsLocked(g.OriginGroupId, oldTag, g.Tag)
+					s.rewritePolicyGroupRefsLocked(g.OriginGroupId, oldTag, "pg:"+g.Tag)
 				}
 				found = true
 				break
@@ -3139,8 +3208,7 @@ func (s *Store) SavePolicyGroupWithRules(g model.PolicyGroup, edits []PolicyRule
 	return g, nil
 }
 
-func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string) {
-	newRef := "pg:" + newTag
+func (s *Store) rewritePolicyGroupRefsLocked(origin int64, oldTag, newRef string) {
 	rewrite := func(ref string) string {
 		if topology.IsPolicyRef(ref, oldTag) {
 			return newRef
@@ -3152,6 +3220,26 @@ func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string)
 	for i := range s.data.PolicyGroups {
 		pg := &s.data.PolicyGroups[i]
 		if pg.OriginGroupId != origin {
+			continue
+		}
+		if newRef == "block" {
+			auto := strings.EqualFold(pg.Type, "urltest") || strings.EqualFold(pg.Type, "fallback")
+			if auto && topology.IsPolicyRef(pg.Selected, oldTag) {
+				pg.Selected = ""
+			} else {
+				pg.Selected = rewrite(pg.Selected)
+			}
+			refs := pg.MemberRefs[:0]
+			for _, ref := range pg.MemberRefs {
+				if auto && topology.IsPolicyRef(ref, oldTag) {
+					continue
+				}
+				ref = rewrite(ref)
+				if ref != "block" || !slices.Contains(refs, ref) {
+					refs = append(refs, ref)
+				}
+			}
+			pg.MemberRefs = refs
 			continue
 		}
 		pg.Selected = rewrite(pg.Selected)
@@ -3193,7 +3281,7 @@ func (s *Store) DeletePolicyGroup(id int64) error {
 		if g.ID != id {
 			next = append(next, g)
 		} else {
-			s.blockDeletedFinalLocked(g.OriginGroupId, "pg:"+g.Tag)
+			s.rewritePolicyGroupRefsLocked(g.OriginGroupId, g.Tag, "block")
 		}
 	}
 	s.data.PolicyGroups = next

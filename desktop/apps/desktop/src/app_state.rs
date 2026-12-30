@@ -382,6 +382,7 @@ pub struct NodeEditorDraft {
     pub server: String,
     pub server_port: String,
     pub uuid_or_password: String,
+    pub password: String,
     pub username: String,
     pub method: String,
     pub transport: String,
@@ -415,6 +416,17 @@ pub struct NodeEditorDraft {
 }
 
 fn extra_str(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> String {
+    if let Some(items) = extra.get(key).and_then(|v| v.as_array()) {
+        return items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
     extra
         .get(key)
         .and_then(|v| {
@@ -432,7 +444,23 @@ fn extra_bool(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> bool {
 
 impl NodeEditorDraft {
     pub fn from_profile(p: &ProxyProfile) -> Self {
-        let extra = p.config.extra.clone();
+        let mut extra = p.config.extra.clone();
+        for (legacy, key) in [
+            ("wsHost", "transportHost"),
+            ("wsPath", "transportPath"),
+            ("wsMaxEarlyData", "wsEarlyData"),
+            ("wsEarlyDataHeaderName", "wsEarlyDataHeader"),
+            ("privateKey", "wgPrivateKey"),
+            ("peerPublicKey", "wgPeerPublicKey"),
+            ("preSharedKey", "wgPreSharedKey"),
+            ("localAddress", "wgLocalAddresses"),
+            ("reserved", "wgReserved"),
+            ("mtu", "wgMtu"),
+        ] {
+            if let Some(value) = extra.remove(legacy) {
+                extra.entry(key.to_owned()).or_insert(value);
+            }
+        }
         Self {
             id: p.id,
             group_id: p.group_id,
@@ -440,12 +468,16 @@ impl NodeEditorDraft {
             protocol: p.protocol.clone(),
             server: p.config.server.clone(),
             server_port: p.config.server_port.to_string(),
-            uuid_or_password: p
-                .config
-                .uuid
-                .clone()
-                .or_else(|| p.config.password.clone())
-                .unwrap_or_default(),
+            uuid_or_password: if matches!(
+                p.protocol.as_str(),
+                "TUIC" | "JUICITY" | "VMESS" | "VLESS"
+            ) {
+                p.config.uuid.clone()
+            } else {
+                p.config.password.clone()
+            }
+            .unwrap_or_default(),
+            password: p.config.password.clone().unwrap_or_default(),
             username: p.config.username.clone().unwrap_or_default(),
             method: p.config.method.clone().unwrap_or_default(),
             transport: p.config.transport.clone().unwrap_or_default(),
@@ -1323,6 +1355,7 @@ pub struct ModalEdits {
     pub node_server: TextEdit,
     pub node_port: TextEdit,
     pub node_auth: TextEdit,
+    pub node_password: TextEdit,
     pub node_username: TextEdit,
     pub node_method: TextEdit,
     pub node_transport: TextEdit,
@@ -1670,6 +1703,7 @@ pub struct HacAppState {
     pub pending_clipboard_copy: Option<String>,
     pub pending_open_url: Option<String>,
     pub pending_qr_clipboard_group_id: Option<i64>,
+    pending_app_edits: std::collections::VecDeque<AppCommand>,
 }
 
 impl Default for HacAppState {
@@ -1904,6 +1938,60 @@ impl HacAppState {
             pending_clipboard_copy: None,
             pending_open_url: None,
             pending_qr_clipboard_group_id: None,
+            pending_app_edits: Default::default(),
+        }
+    }
+
+    pub fn dispatch_app_edit(&mut self, cmd: AppCommand) {
+        if self.bus.send(cmd.clone()) {
+            Self::apply_app_edit(&mut self.settings, &cmd);
+            self.pending_app_edits.push_back(cmd);
+        }
+    }
+
+    pub fn finish_app_edit(&mut self) {
+        self.pending_app_edits.pop_front();
+    }
+
+    pub fn restore_settings(&mut self, mut settings: AppSettings) {
+        // The RPC worker serializes edits. A snapshot can acknowledge an older
+        // click while a later click is still waiting for a reload.
+        for edit in &self.pending_app_edits {
+            Self::apply_app_edit(&mut settings, edit);
+        }
+        self.settings = settings;
+    }
+
+    fn apply_app_edit(settings: &mut AppSettings, cmd: &AppCommand) {
+        match cmd {
+            AppCommand::SaveAppProxy {
+                enabled,
+                bypass_mode,
+                entries,
+                bundles,
+            } => {
+                settings.per_app_enabled = *enabled;
+                settings.per_app_bypass_mode = *bypass_mode;
+                settings.per_app_entries.clone_from(entries);
+                settings.tun_app_bundles.clone_from(bundles);
+                if *bypass_mode {
+                    settings.per_app_bypass_entries = Some(entries.clone());
+                    settings.tun_bypass_bundles = Some(bundles.clone());
+                } else {
+                    settings.per_app_proxy_entries = Some(entries.clone());
+                    settings.tun_proxy_bundles = Some(bundles.clone());
+                }
+            }
+            AppCommand::SaveWinBridge {
+                enabled,
+                entries,
+                bundles,
+            } => {
+                settings.win_bridge_enabled = *enabled;
+                settings.win_bridge_entries.clone_from(entries);
+                settings.win_bridge_bundles.clone_from(bundles);
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -2286,6 +2374,23 @@ impl HacAppState {
         self.toasts.dismiss(id);
     }
 
+    pub fn begin_egress_probe(&mut self, seq: u64) -> bool {
+        if seq < self.egress_probe_seq {
+            return false;
+        }
+        self.egress_probe_seq = seq;
+        true
+    }
+
+    pub fn defer_egress_probe(&mut self, seq: u64) {
+        if self.begin_egress_probe(seq) {
+            self.egress_ip = None;
+            self.egress_loading = false;
+            self.egress_has_probed = false;
+            self.egress_error = None;
+        }
+    }
+
     /// Applies a resolved egress IP payload and caches direct country code for disconnected landmarks.
     pub fn apply_egress_result(&mut self, info: EgressIpInfo) {
         let cc = info.country_code.trim();
@@ -2452,7 +2557,7 @@ impl HacAppState {
         }
         self.core_connected = true;
         self.core_error = snap.status.last_error.clone();
-        self.settings = snap.settings;
+        self.restore_settings(snap.settings);
         self.groups = snap.groups;
         self.profiles = snap.profiles;
         self.traffic_profile_index = OnceLock::new();
@@ -2624,6 +2729,9 @@ impl HacAppState {
                     .node_auth
                     .replace_text(d.uuid_or_password.clone());
                 self.modal_edits
+                    .node_password
+                    .replace_text(d.password.clone());
+                self.modal_edits
                     .node_username
                     .replace_text(d.username.clone());
                 self.modal_edits.node_method.replace_text(d.method.clone());
@@ -2659,16 +2767,16 @@ impl HacAppState {
                     .replace_text(extra_str(&d.extra, "alterId"));
                 self.modal_edits
                     .node_ws_host
-                    .replace_text(extra_str(&d.extra, "wsHost"));
+                    .replace_text(extra_str(&d.extra, "transportHost"));
                 self.modal_edits
                     .node_ws_path
-                    .replace_text(extra_str(&d.extra, "wsPath"));
+                    .replace_text(extra_str(&d.extra, "transportPath"));
                 self.modal_edits
                     .node_ws_early_data
-                    .replace_text(extra_str(&d.extra, "wsMaxEarlyData"));
+                    .replace_text(extra_str(&d.extra, "wsEarlyData"));
                 self.modal_edits
                     .node_ws_early_header
-                    .replace_text(extra_str(&d.extra, "wsEarlyDataHeaderName"));
+                    .replace_text(extra_str(&d.extra, "wsEarlyDataHeader"));
                 self.modal_edits
                     .node_grpc_service
                     .replace_text(extra_str(&d.extra, "grpcServiceName"));
@@ -2695,22 +2803,22 @@ impl HacAppState {
                     .replace_text(extra_str(&d.extra, "hopInterval"));
                 self.modal_edits
                     .node_wg_priv_key
-                    .replace_text(extra_str(&d.extra, "privateKey"));
+                    .replace_text(extra_str(&d.extra, "wgPrivateKey"));
                 self.modal_edits
                     .node_wg_peer_pub
-                    .replace_text(extra_str(&d.extra, "peerPublicKey"));
+                    .replace_text(extra_str(&d.extra, "wgPeerPublicKey"));
                 self.modal_edits
                     .node_wg_psk
-                    .replace_text(extra_str(&d.extra, "preSharedKey"));
+                    .replace_text(extra_str(&d.extra, "wgPreSharedKey"));
                 self.modal_edits
                     .node_wg_addrs
-                    .replace_text(extra_str(&d.extra, "localAddress"));
+                    .replace_text(extra_str(&d.extra, "wgLocalAddresses"));
                 self.modal_edits
                     .node_wg_reserved
-                    .replace_text(extra_str(&d.extra, "reserved"));
+                    .replace_text(extra_str(&d.extra, "wgReserved"));
                 self.modal_edits
                     .node_wg_mtu
-                    .replace_text(extra_str(&d.extra, "mtu"));
+                    .replace_text(extra_str(&d.extra, "wgMtu"));
                 self.modal_edits
                     .node_mux_max_conns
                     .replace_text(extra_str(&d.extra, "muxMaxConnections"));

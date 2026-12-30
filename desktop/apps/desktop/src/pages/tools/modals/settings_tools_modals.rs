@@ -1343,22 +1343,11 @@ pub(super) fn view_cloud_sync_editor_modal(
                     PrismButtonSize::Md,
                     state.cloud_sync_busy,
                     |st: &mut HacAppState| {
-                        st.settings.sync_provider = "WEBDAV".to_string();
-                        st.settings.webdav_url = st.tools.sync_url_edit.text.trim().to_string();
-                        st.settings.webdav_username =
-                            st.tools.sync_user_edit.text.trim().to_string();
-                        st.settings.webdav_password = st.tools.sync_pass_edit.text.clone();
-                        st.dispatch(AppCommand::SaveSettings {
-                            settings: Box::new(st.settings.clone()),
-                            fields: vec![
-                                "syncProvider".into(),
-                                "webdavUrl".into(),
-                                "webdavUsername".into(),
-                                "webdavPassword".into(),
-                            ],
-                            reload_if_running: false,
+                        st.dispatch(AppCommand::CloudSyncTest {
+                            url: st.tools.sync_url_edit.text.trim().to_string(),
+                            username: st.tools.sync_user_edit.text.trim().to_string(),
+                            password: st.tools.sync_pass_edit.text.clone(),
                         });
-                        st.dispatch(AppCommand::CloudSyncTest);
                     },
                 ),
                 prism_pill_button(

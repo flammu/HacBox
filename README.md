@@ -61,6 +61,7 @@
 - **内嵌 Tailscale 组网**：在代理内核中直接集成 Tailscale，支持一键查看在线设备、切换 Exit Node、MagicDNS 解析与节点延迟探测，无需额外常驻客户端。
 - **AI Agent 原生接入（CLI 与 MCP）**：桌面端提供独立命令行工具 `hacbox-cli` 与本地 stdio MCP；桌面端与 Android 均支持基于本机或 Tailscale Tailnet / Funnel HTTPS 的远程 MCP 服务（默认关闭，支持只读模式、临时写入授权租约、操作审计与快照一键回滚），详见 [Agent 接入指南](docs/agent-setup.md) 与 [MCP 动作矩阵](docs/mcp-actions.md)。
 - **模块化 WebDAV 云同步**：支持坚果云、Nextcloud、Alist 等标准 WebDAV 服务，按 7 个独立模块（订阅、策略组、路由、规则集、代理网络、分应用、外观）选择性上传与恢复，可选 **AES-256 端到端加密**。
+  首次推送新版加密备份前，请先升级所有同步设备。新版可以读取旧备份，旧版无法读取带 `aadVersion: 1` 的新加密备份。
 - **流量统计、轻量模式与外部控制**：支持今日 / 7 天 / 30 天代理与直连流量趋势及应用/域名/节点排行；桌面端支持窗口隐藏后自动进入「保留托盘」或「仅保留内核」轻量模式；按需开启 Clash API / sing-box API 与内置 **sing-box 仪表板**。
 
 ---

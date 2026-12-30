@@ -57,6 +57,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -425,7 +426,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             val intent = Intent(context, HacBoxVpnService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }.onFailure { context.stopService(intent) }
         }
     }
 
@@ -437,6 +438,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private val networkStateMachine = UnderlyingNetworkStateMachine()
     private val coreOpMutex = Mutex()
     private var startJob: Job? = null
+    private val reloads = SupervisorJob(serviceScope.coroutineContext[Job])
     @Volatile private var bootstrapping = false
     private val monitorWakeSignal = Channel<Unit>(Channel.CONFLATED)
     @Volatile
@@ -532,6 +534,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         when (intent?.action) {
             ACTION_STOP -> {
                 startJob?.cancel()
+                reloads.cancelChildren()
                 serviceScope.launch {
                     stopCoreAndSelf()
                 }
@@ -543,7 +546,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     "Starting sing-box…"
                 }
                 promoteToForeground(reloadTitle)
-                serviceScope.launch {
+                serviceScope.launch(reloads) {
                     try {
                         startOrReloadCore(isReloadOnly = true)
                     } catch (ce: CancellationException) {
@@ -576,6 +579,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
     override fun onRevoke() {
         startJob?.cancel()
+        reloads.cancelChildren()
         serviceScope.launch {
             stopCoreAndSelf()
         }
@@ -788,6 +792,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             val canBootstrap = !isReloadOnly && !CoreBridge.isRunning()
             publishConfiguration(isReloadOnly, if (canBootstrap) ({ plan = it }) else null)
             bootstrapping = plan != null
+            if (bootstrapping) app.coreController.onServiceStarting()
         }
         val pending = plan ?: return
         // A rule-set writer may itself be waiting for a reload. Release both
@@ -955,7 +960,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
         val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode, if (policyMode) settings.overrideJson else "")
         val hasCustomRuleTargets = targets.any { it.isTopologyTarget() }
-        val smart = settings.smartMode.takeIf { !isDirectMode && !policyMode && it.enabled && it.active }
+        val smart = if (isDirectMode) null else settings.smartMode.forGroup(resolvedActiveGroupId, policyMode)
         val needsTopologyCompiler = !isDirectMode && (
             smart != null || usePolicyGroups ||
                 config.protocol == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN ||
@@ -1256,7 +1261,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
 
         // Candidate config is verified valid: now transition out of any previous live run.
-        controller.onServiceStarting()
+        if (controller.coreState.value != CoreState.STARTING) controller.onServiceStarting()
         unregisterNetworkCallback()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
@@ -1281,6 +1286,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         if (effectiveSettings.serviceMode == ServiceMode.VPN) {
             val pfd = buildTunInterface(effectiveSettings, sessionTitle, validAllowedPackages, tunIpv6Enabled)
             if (pfd == null) {
+                if (isReloadOnly && tryRollbackToLastGoodLocked(cm, effectiveSettings, observedSettingsRev, "Failed to establish Android VPN TUN interface")) return
                 controller.onServiceError("Failed to establish Android VPN TUN interface. Please grant VPN permission.")
                 stopCoreAndSelfLocked()
                 return
@@ -1604,8 +1610,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     ): Boolean {
         val lastGood = lastGoodRuntime ?: return false
         val controller = app.coreController
-        var rollbackTunFd = tunPfd?.fd ?: -1
-        if (lastGood.serviceMode == ServiceMode.VPN && rollbackTunFd < 0) {
+        // The attempted interface may have different routes, allowed apps or MTU.
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+        var rollbackTunFd = -1
+        if (lastGood.serviceMode == ServiceMode.VPN) {
             val pfd = buildTunInterface(
                 lastGood.settings,
                 lastGood.sessionTitle,
@@ -2493,7 +2502,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
     // ---- AndroidPlatform callbacks from Go libcore ----
 
-    override fun protectFd(fd: Int): Boolean = protect(fd)
+    override fun protectFd(fd: Int): Boolean = tunPfd == null || protect(fd)
 
     override fun bindPhysicalSocket(fd: Int, networkHandle: Long): Boolean = runCatching {
         if (tunPfd != null && !protect(fd)) return false

@@ -102,3 +102,82 @@ func TestLinuxTunDNSResolvConfBackupAndRespectExternalEdit(t *testing.T) {
 		t.Fatalf("release clobbered external resolv.conf edit: got %q", string(afterExternal))
 	}
 }
+
+func TestServiceDNSRecoveryBeforeEngineStart(t *testing.T) {
+	const original = "nameserver 192.0.2.1\n"
+	const managed = hacboxResolvConfSentinel + "nameserver 172.19.0.2\n"
+	for _, tc := range []struct {
+		name, current    string
+		symlink, missing bool
+	}{
+		{"crash", managed, false, false},
+		{"external edit", "nameserver 192.0.2.9\n", false, false},
+		{"resolver manager", managed, true, false},
+		{"missing backup", managed, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, backup := filepath.Join(dir, "resolv.conf"), filepath.Join(dir, "state", "resolv.conf.bak")
+			if err := os.Mkdir(filepath.Dir(backup), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.missing {
+				if err := os.WriteFile(backup, []byte(original), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.symlink {
+				if err := os.Symlink(filepath.Join(dir, "stub"), path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(path, []byte(tc.current), 0644); err != nil {
+				t.Fatal(err)
+			}
+			recoverManagedResolver(path, backup)
+			recoverManagedResolver(path, backup)
+			want := tc.current
+			if tc.name == "crash" {
+				want = original
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != want {
+				t.Fatalf("resolver = %q, %v, want %q", got, err, want)
+			}
+			if _, err := os.Stat(backup); os.IsNotExist(err) != (tc.missing || tc.name == "crash") {
+				t.Fatalf("unexpected backup state: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolverRecoveredAfterCrash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resolv.conf")
+	const before = "nameserver 192.0.2.1\n"
+	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ops := linuxTunDNSOps{resolvConfPath: path, lookPath: func(string) (string, error) { return "", os.ErrNotExist }, systemdResolved: func() bool { return false }}
+	for i := 0; i < 2; i++ {
+		stop, err := installTunDNSWithOps(sampleTunInbounds(), ops)
+		if err != nil || stop == nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			stop()
+		}
+	}
+	raw, _ := os.ReadFile(path)
+	if string(raw) != before {
+		t.Fatal("original resolver lost")
+	}
+	if cleanup, err := installTunDNSWithOps(sampleTunInbounds(), ops); err != nil || cleanup == nil {
+		t.Fatal("setup", err)
+	}
+	if _, err := installTunDNSWithOps(nil, ops); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(path)
+	if string(raw) != before {
+		t.Fatal("resolver not recovered when restarting without TUN")
+	}
+}

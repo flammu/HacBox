@@ -102,7 +102,7 @@ fn view_sidebar(
             .trim()
             .eq_ignore_ascii_case("DIRECT")
         {
-            s.mode_direct.to_string()
+            s.status_connected.to_string()
         } else if state.smart_active() {
             state.smart_title()
         } else if state.settings.policy_groups_enabled.unwrap_or(false)
@@ -156,15 +156,7 @@ fn view_sidebar(
         s.status_disconnected.to_string()
     };
 
-    let intake_label = if state.settings.tun_enabled {
-        "TUN"
-    } else if state.bridge_supported() && state.settings.win_bridge_enabled {
-        s.win_bridge_mode
-    } else if state.settings.system_proxy_enabled {
-        s.system_proxy
-    } else {
-        s.off_label
-    };
+    let intake_label = crate::pages::core_pages::intake_summary_label(state, s);
     let intake_tone = match proxy_health_badge(state) {
         ProxyHealthBadge::Failed => StatusTone::Danger,
         ProxyHealthBadge::ExternalTakeover
@@ -214,7 +206,7 @@ fn view_sidebar(
             is_running,
             is_busy,
             headline: &headline,
-            intake_label,
+            intake_label: &intake_label,
             mode_label,
             intake_tone,
             down_speed: down_speed.as_ref(),
@@ -2252,7 +2244,14 @@ mod tests {
             rt.state.modal,
             app_state::ActiveModal::CloudSyncEditor(app_state::CloudSyncEditorKind::WebDav)
         ));
+        let saved_url = rt.state.settings.webdav_url.clone();
+        rt.update(|st, _| {
+            st.tools
+                .sync_url_edit
+                .replace_text("https://dav.example".to_owned())
+        });
         click_key(&mut rt, "modal-sync-test");
+        assert_eq!(rt.state.settings.webdav_url, saved_url);
         click_key(&mut rt, "modal-sync-cancel");
         click_key(&mut rt, "sync-download");
         assert!(matches!(
@@ -2261,7 +2260,11 @@ mod tests {
         ));
         click_key(&mut rt, "modal-sync-rc-confirm");
         let cmds = drain_commands(&rx);
-        assert!(cmds.iter().any(|c| matches!(c, AppCommand::CloudSyncTest)));
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, AppCommand::CloudSyncTest{url,..} if url=="https://dav.example")
+            )
+        );
         assert!(
             cmds.iter()
                 .any(|c| matches!(c, AppCommand::CloudSyncDownload { .. }))

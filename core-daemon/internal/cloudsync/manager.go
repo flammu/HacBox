@@ -298,10 +298,14 @@ func downloadRaw(ctx context.Context, settings *model.AppSettings, proxyDialer N
 		Password: settings.WebdavPassword,
 		FileName: settings.SyncFileName,
 	}
-	directClient := NewHTTPClient(nil, 20*time.Second)
+	budget := 20 * time.Second
+	if deadline, ok := ctx.Deadline(); ok && proxyDialer != nil {
+		budget = min(budget, max(time.Millisecond, time.Until(deadline)/4))
+	}
+	directClient := NewHTTPClient(nil, budget)
 	raw, etag, err := downloadWebDAV(ctx, directClient, cfg, forUpdate)
 	if err != nil && !errors.Is(err, ErrRemoteNotFound) && !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrRemoteConflict) && proxyDialer != nil {
-		proxyClient := NewHTTPClient(proxyDialer, 25*time.Second)
+		proxyClient := NewHTTPClient(proxyDialer, min(25*time.Second, budget*2))
 		if raw2, etag2, err2 := downloadWebDAV(ctx, proxyClient, cfg, forUpdate); err2 == nil || errors.Is(err2, ErrRemoteNotFound) || errors.Is(err2, ErrRemoteConflict) || errors.Is(err2, ErrAuthFailed) {
 			return raw2, etag2, err2
 		}
@@ -336,7 +340,11 @@ func UploadRawMerged(ctx context.Context, settings *model.AppSettings, proxyDial
 		Password: settings.WebdavPassword,
 		FileName: settings.SyncFileName,
 	}
-	directClient := NewHTTPClient(nil, 25*time.Second)
+	budget := 25 * time.Second
+	if deadline, ok := ctx.Deadline(); ok && proxyDialer != nil {
+		budget = min(budget, max(time.Millisecond, time.Until(deadline)/2))
+	}
+	directClient := NewHTTPClient(nil, budget)
 	err := uploadWebDAV(ctx, directClient, cfg, data, expectedETag, createOnly, baseDigest)
 	if err != nil && !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrRemoteConflict) && proxyDialer != nil {
 		proxyClient := NewHTTPClient(proxyDialer, 25*time.Second)

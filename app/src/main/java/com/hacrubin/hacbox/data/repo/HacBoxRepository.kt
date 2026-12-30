@@ -1010,7 +1010,7 @@ class HacBoxRepository(
                 val refList = refs.toList()
                 val srcIds = if (pg.includeAllNodes) listOf(groupId) else emptyList()
                 val rawPrevSel = prevSelectedByTag[pg.tag]?.trim().orEmpty()
-                val prevWasNodeRef = rawPrevSel.startsWith("node:") || rawPrevSel.startsWith("node_")
+                val prevWasProxy = rawPrevSel.isNotEmpty() && rawPrevSel.lowercase() !in setOf("direct", "block", "reject")
                 val prevSel = if (rawPrevSel.isNotEmpty()) remapPrevSelected(rawPrevSel) else ""
                 val explicitMatch = refList.any { ref ->
                     ref.equals(prevSel, ignoreCase = true) ||
@@ -1039,7 +1039,7 @@ class HacBoxRepository(
                     }
                     else -> ""
                 }
-                val finalSel = if (keepSel.isEmpty() && prevWasNodeRef && pg.type.equals("selector", ignoreCase = true)) {
+                val finalSel = if (keepSel.isEmpty() && prevWasProxy && pg.type.equals("selector", ignoreCase = true)) {
                     val explicitFirstNode = refList.firstOrNull { it.startsWith("node:") }
                     val dynamicFirstNode = if (pg.includeAllNodes) {
                         updatedProfiles.firstOrNull { cand ->
@@ -1809,6 +1809,8 @@ class HacBoxRepository(
         )
         db.withTransaction {
             if (downgradedFromFull) {
+                val tags = db.policyGroupDao().getByOriginGroup(groupId).mapTo(hashSetOf()) { it.tag }
+                clearPolicyReferences(groupId, tags)
                 db.policyGroupDao().deleteByOriginGroup(groupId)
                 db.routingRuleDao().deleteByOriginGroup(groupId)
             }
@@ -2941,8 +2943,46 @@ class HacBoxRepository(
         }
     }
 
+    private suspend fun clearPolicyReferences(origin: Long, tags: Set<String>) {
+        if (tags.isEmpty()) return
+        fun removed(ref: String): Boolean {
+            val tag = ref.trim().removePrefix("pg:")
+            return tag in tags && ref.referencesPolicy(tag)
+        }
+        fun resolve(ref: String) = if (removed(ref)) "block" else ref
+        val groups = db.groupDao().getAll()
+        val owned = ownedPolicyScopes(groups)
+        groups.filter { it.id == origin && removed(it.finalOutbound) }.forEach {
+            db.groupDao().update(it.copy(finalOutbound = "block"))
+        }
+        db.profileDao().getAll().forEach { row ->
+            if ((if (row.groupId in owned) row.groupId else 0L) != origin) return@forEach
+            val cfg = decodeConfigOrNull(row) ?: return@forEach
+            if (!removed(cfg.detourRef) && cfg.chainHops.none(::removed)) return@forEach
+            // Never silently shorten a chain or drop a required upstream.
+            val next = cfg.copy(detourRef = resolve(cfg.detourRef), chainHops = cfg.chainHops.map(::resolve))
+            db.profileDao().update(row.copy(configJson = encodeConfig(next)))
+        }
+        db.routingRuleDao().getByOriginGroup(origin).filter { removed(it.outbound) }.forEach {
+            db.routingRuleDao().update(it.copy(outbound = "block"))
+        }
+        db.policyGroupDao().getByOriginGroup(origin).forEach { row ->
+            val pg = decodePolicyGroup(row)
+            val automatic = pg.type == "urltest" || pg.type == "fallback"
+            val next = pg.copy(
+                memberRefs = if (automatic) pg.memberRefs.filterNot(::removed) else pg.memberRefs.map(::resolve).distinct(),
+                selected = if (automatic && removed(pg.selected)) "" else resolve(pg.selected),
+            )
+            if (next != pg) db.policyGroupDao().update(encodePolicyGroup(next))
+        }
+    }
+
     suspend fun deletePolicyGroup(id: Long): Boolean = withContext(Dispatchers.IO) {
-        db.policyGroupDao().deleteById(id)
+        db.withTransaction {
+            val row = db.policyGroupDao().getById(id) ?: return@withTransaction
+            clearPolicyReferences(row.originGroupId, setOf(row.tag))
+            db.policyGroupDao().deleteById(id)
+        }
         if (db.policyGroupDao().count() == 0) {
             settings.update { it.copy(policyGroupsEnabled = false) }
             true
@@ -3424,7 +3464,7 @@ class HacBoxRepository(
                     globalProfileId = finalSettings.activeRoutingProfileId,
                 )
                 val enabledRules = rawEnabledRules.filter {
-                    it.enabled && (finalSettings.tailscale.enabled || !it.outbound.trim().equals("ts-ep", ignoreCase = true))
+                    it.enabled && (finalSettings.tailscale.enabled || !it.outbound.trim().equals(com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.TAILSCALE_ENDPOINT_TAG, ignoreCase = true))
                 }
                 try {
                     com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.validateRuleSetDependencies(

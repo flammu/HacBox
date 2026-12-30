@@ -38,6 +38,8 @@ func (cfg SmartCompileConfig) ForGroup(groupID int64, policy bool) *SmartCompile
 
 // CandidateFilter compiles the same name filters for selection, removal and the runtime pool.
 func (cfg SmartCompileConfig) CandidateFilter() (func(string, string) bool, error) {
+	cfg.IncludeRegex = strings.TrimSpace(cfg.IncludeRegex)
+	cfg.ExcludeRegex = strings.TrimSpace(cfg.ExcludeRegex)
 	include, err := CompileFilterRegex(cfg.IncludeRegex)
 	if err != nil {
 		return nil, fmt.Errorf("smart include: %w", err)

@@ -117,6 +117,9 @@ pub fn view_active_modal(
         ActiveModal::QrImport(draft) => {
             proxies_modals::view_qr_import_modal(state, draft, theme, s, &mut modal_layer);
         }
+        ActiveModal::SmartSettings(draft) => {
+            proxies_modals::view_smart_settings(state, draft, theme, s, &mut modal_layer)
+        }
         ActiveModal::NodeEditor(draft) => {
             proxies_modals::view_node_editor_modal(state, draft, theme, s, &mut modal_layer);
         }

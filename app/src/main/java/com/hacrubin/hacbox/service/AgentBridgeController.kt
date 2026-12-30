@@ -394,8 +394,9 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                                 }
                                 "agent/nodes/removeFailed" -> {
                                     requireNotNull(db.groupDao().getById(p.groupId))
-                                    val rows = repo.getProfilesInGroup(p.groupId).filter { it.latencyMs == 0 }
-                                    repo.deleteFailedRows(p.groupId, controller.testingProfileIds.value)
+                                    val keepId = repo.settings.current().selectedProfileId
+                                    val rows = repo.getProfilesInGroup(p.groupId).filter { it.latencyMs == 0 && it.id != keepId }
+                                    repo.deleteFailedRows(p.groupId, controller.testingProfileIds.value, keepId = keepId)
                                     rows
                                 }
                                 else -> listOf(requireNotNull(repo.getProfile(p.id.toLong())).also { db.profileDao().delete(it) })

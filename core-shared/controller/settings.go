@@ -132,6 +132,45 @@ func (s Settings) LocalOrigin() string {
 	return "http://" + net.JoinHostPort(host, strconv.Itoa(s.Port))
 }
 
+// ClashRuntimeEqual reports whether two Settings produce the exact same
+// effective Clash API listener & CORS behavior in sing-box, ignoring field
+// edits while Clash API is disabled and path-only PanelURL edits that share
+// the same CORS origin.
+func (s Settings) ClashRuntimeEqual(other Settings) bool {
+	if s.Enabled != other.Enabled || s.SuppressCustom != other.SuppressCustom {
+		return false
+	}
+	if !s.Enabled {
+		return true
+	}
+	originA, _ := panelOrigin(s.PanelURL)
+	originB, _ := panelOrigin(other.PanelURL)
+	return s.EffectiveHost() == other.EffectiveHost() &&
+		s.Port == other.Port &&
+		s.Secret == other.Secret &&
+		originA == originB
+}
+
+// NativeRuntimeEqual reports whether two Settings produce the exact same
+// effective native sing-box API service, ignoring field edits while disabled.
+func (s Settings) NativeRuntimeEqual(other Settings) bool {
+	if s.Native.Enabled != other.Native.Enabled || s.Native.SuppressCustom != other.Native.SuppressCustom {
+		return false
+	}
+	if !s.Native.Enabled {
+		return true
+	}
+	return s.Native.Port == other.Native.Port &&
+		s.Native.Secret == other.Native.Secret &&
+		s.Native.Dashboard == other.Native.Dashboard
+}
+
+// RuntimeEqual reports whether both managed controller APIs have identical
+// runtime behavior in sing-box.
+func (s Settings) RuntimeEqual(other Settings) bool {
+	return s.ClashRuntimeEqual(other) && s.NativeRuntimeEqual(other)
+}
+
 func hasInvalidPercentEscape(raw string) bool {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '%' {

@@ -4,6 +4,7 @@ import android.content.Context
 import com.hacrubin.hacbox.data.model.RemoteMcpSettings
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import com.hacrubin.hacbox.data.model.SmartModeSettings
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
@@ -35,6 +36,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private val Context.hacBoxDataStore: DataStore<Preferences> by preferencesDataStore(name = "hacbox_settings")
+
+private val smartJson = Json { ignoreUnknownKeys = true }
 
 class SettingsRepository(private val context: Context) {
 
@@ -110,10 +113,13 @@ class SettingsRepository(private val context: Context) {
         val EXPANDED_PROFILE_GROUP_IDS = stringSetPreferencesKey("expanded_profile_group_ids")
         val PROXY_GRID_COLUMNS = intPreferencesKey("proxy_grid_columns")
         val PROXY_SORT_MODE = stringPreferencesKey("proxy_sort_mode")
+        val HIDE_TIMEOUT_NODES = booleanPreferencesKey("hide_timeout_nodes")
+        val SMART_MODE = stringPreferencesKey("smart_mode")
         val POLICY_GROUPS_ENABLED = booleanPreferencesKey("policy_groups_enabled")
         val STRIP_GROUP_EMOJIS = booleanPreferencesKey("strip_group_emojis")
         val OVERRIDE_JSON = stringPreferencesKey("override_json")
         val PROXY_FLOATING_TEST_FAB = booleanPreferencesKey("proxy_floating_test_fab")
+        val PROXY_FLOATING_LOCATE_FAB = booleanPreferencesKey("proxy_floating_locate_fab")
         val DEFAULTS_INITIALIZED = booleanPreferencesKey("defaults_initialized")
         val NAV_BAR_HAPTICS_ENABLED = booleanPreferencesKey("nav_bar_haptics_enabled")
         val AUTO_CHECK_UPDATE = booleanPreferencesKey("auto_check_update")
@@ -307,10 +313,15 @@ class SettingsRepository(private val context: Context) {
             proxySortMode = prefs[Keys.PROXY_SORT_MODE]
                 ?.let { runCatching { ProxySortMode.valueOf(it) }.getOrNull() }
                 ?: ProxySortMode.DEFAULT,
+            hideTimeoutNodes = prefs[Keys.HIDE_TIMEOUT_NODES] ?: false,
+            smartMode = prefs[Keys.SMART_MODE]?.let {
+                runCatching { smartJson.decodeFromString<SmartModeSettings>(it) }.getOrNull()
+            } ?: SmartModeSettings(),
             policyGroupsEnabled = prefs[Keys.POLICY_GROUPS_ENABLED] ?: false,
             stripGroupEmojis = prefs[Keys.STRIP_GROUP_EMOJIS] ?: true,
             overrideJson = prefs[Keys.OVERRIDE_JSON] ?: "",
             proxyFloatingTestFab = prefs[Keys.PROXY_FLOATING_TEST_FAB] ?: false,
+            proxyFloatingLocateFab = prefs[Keys.PROXY_FLOATING_LOCATE_FAB] ?: true,
             navBarHapticsEnabled = prefs[Keys.NAV_BAR_HAPTICS_ENABLED] ?: false,
             autoCheckUpdate = prefs[Keys.AUTO_CHECK_UPDATE] ?: true,
             dismissedUpdateVersion = prefs[Keys.DISMISSED_UPDATE_VERSION].orEmpty(),
@@ -463,10 +474,13 @@ class SettingsRepository(private val context: Context) {
                 .mapTo(HashSet()) { it.toString() }
             prefs[Keys.PROXY_GRID_COLUMNS] = updated.proxyGridColumns
             prefs[Keys.PROXY_SORT_MODE] = updated.proxySortMode.name
+            prefs[Keys.HIDE_TIMEOUT_NODES] = updated.hideTimeoutNodes
+            prefs[Keys.SMART_MODE] = Json.encodeToString(updated.smartMode)
             prefs[Keys.POLICY_GROUPS_ENABLED] = updated.policyGroupsEnabled
             prefs[Keys.STRIP_GROUP_EMOJIS] = updated.stripGroupEmojis
             prefs[Keys.OVERRIDE_JSON] = updated.overrideJson
             prefs[Keys.PROXY_FLOATING_TEST_FAB] = updated.proxyFloatingTestFab
+            prefs[Keys.PROXY_FLOATING_LOCATE_FAB] = updated.proxyFloatingLocateFab
             prefs[Keys.NAV_BAR_HAPTICS_ENABLED] = updated.navBarHapticsEnabled
             prefs[Keys.AUTO_CHECK_UPDATE] = updated.autoCheckUpdate
             prefs[Keys.DISMISSED_UPDATE_VERSION] = updated.dismissedUpdateVersion.trim()

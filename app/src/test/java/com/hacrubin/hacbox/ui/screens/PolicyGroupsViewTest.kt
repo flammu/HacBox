@@ -120,6 +120,13 @@ class PolicyGroupsViewTest {
         assertEquals(30_000, models.sumOf { it.candidates.size })
         val expanded = groups.mapTo(mutableSetOf()) { it.tag }
         assertEquals(19 * 751, policyHeaderIndex(models, groups.last().tag, expanded, 2, false))
+        val target = models.last().copy(selectedTag = models.last().candidates.last().targetTag)
+        val page = models.dropLast(1) + target
+        assertEquals(19 * 751 + 750, policyFocusIndex(page, target.tag, expanded, 2, false))
+        assertEquals(19 * 1501 + 1500, policyFocusIndex(page, target.tag, expanded, 1, true))
+        val filtered = target.copy(candidates = target.candidates.take(2))
+        assertEquals(-1, policyFocusIndex(listOf(filtered), target.tag, expanded, 2, true))
+        assertEquals(0, policyFocusIndex(listOf(target.copy(candidates = target.candidates.takeLast(2))), target.tag, expanded, 2, true))
         assertTrue(samePolicyProfiles(rows, rows.map { it.copy(uplinkBytes = 500) }))
     }
 
@@ -267,5 +274,101 @@ class PolicyGroupsViewTest {
         )
         assertEquals(listOf("Multi"), built.map { it.tag })
         assertEquals(listOf("node_1", "node_2"), built.single().candidates.map { it.targetTag })
+    }
+
+    @Test
+    fun persistedOrderIndexTakesPrecedenceOverStaleRuntimeGroupOrder() {
+        val gA = PolicyGroupDto(id = 1, tag = "Alpha", orderIndex = 1, sourceGroupIds = listOf(-1L), includeAllNodes = true)
+        val gB = PolicyGroupDto(id = 2, tag = "Beta", orderIndex = 0, sourceGroupIds = listOf(-1L), includeAllNodes = true)
+        val staleRuntime = listOf(
+            OutboundGroupSnapshot(tag = "Alpha", type = "selector", selected = "node_1", all = listOf("node_1", "node_2")),
+            OutboundGroupSnapshot(tag = "Beta", type = "selector", selected = "node_2", all = listOf("node_1", "node_2")),
+        )
+        val built = models(
+            groups = listOf(gA, gB),
+            runtime = staleRuntime,
+            nodes = profiles,
+            subscription = 1L,
+        )
+        assertEquals(listOf("Beta", "Alpha"), built.map { it.tag })
+        assertTrue(built.first().isPrimary)
+        assertFalse(built.last().isPrimary)
+    }
+
+    @Test
+    fun hideTimeoutNodesFiltersTimedOutLeavesWhileProtectingSelectedUntestedBuiltInsSubGroupsAndTesting() {
+        val okNode = first.copy(id = 1, name = "OK", latencyMs = 35)
+        val timedOutSelected = first.copy(id = 2, name = "SelectedDead", latencyMs = 0)
+        val timedOutIdle = first.copy(id = 3, name = "IdleDead", latencyMs = 0)
+        val timedOutTesting = first.copy(id = 4, name = "TestingDead", latencyMs = 0)
+        val untestedNode = first.copy(id = 5, name = "Untested", latencyMs = -1)
+        val allNodes = listOf(okNode, timedOutSelected, timedOutIdle, timedOutTesting, untestedNode)
+
+        val subGroup = PolicyGroupDto(
+            id = 2,
+            tag = "Auto",
+            type = "urltest",
+            orderIndex = 1,
+            sourceGroupIds = listOf(-1L),
+            includeAllNodes = true,
+        )
+        val mainGroup = PolicyGroupDto(
+            id = 1,
+            tag = "Main",
+            type = "selector",
+            selected = "node:2",
+            orderIndex = 0,
+            memberRefs = listOf("pg:Auto", "direct", "block"),
+            sourceGroupIds = listOf(-1L),
+            includeAllNodes = true,
+        )
+        val built = models(groups = listOf(mainGroup, subGroup), nodes = allNodes, subscription = 1L)
+        val (filtered, totalHidden) = filterPolicyGroupTimeouts(
+            models = built,
+            hideTimeoutNodes = true,
+            testingProfileIds = setOf(4L),
+        )
+        // Unique hidden timed-out leaf IDs: node 3 in Main (and nodes 2 & 3 in Auto where node 1 is selected).
+        val mainFiltered = filtered.first { it.tag == "Main" }
+        assertEquals(
+            listOf("Auto", "direct", "block", "node_1", "node_2", "node_4", "node_5"),
+            mainFiltered.candidates.map { it.targetTag },
+        )
+        assertEquals(1, mainFiltered.hiddenTimeoutCount)
+        val autoFiltered = filtered.first { it.tag == "Auto" }
+        assertEquals(
+            listOf("node_1", "node_4", "node_5"),
+            autoFiltered.candidates.map { it.targetTag },
+        )
+        assertEquals(2, autoFiltered.hiddenTimeoutCount)
+        assertEquals(2, totalHidden)
+
+        // Node Mode helper preserves selected, untested, reachable, and testing nodes.
+        val (nodeVisible, nodeHidden) = filterNodeModeProfiles(
+            profiles = allNodes,
+            searchQuery = "",
+            sortMode = com.hacrubin.hacbox.data.model.ProxySortMode.DEFAULT,
+            hideTimeoutNodes = true,
+            selectedProfileId = 2L,
+            testingProfileIds = setOf(4L),
+        )
+        assertEquals(listOf(1L, 2L, 4L, 5L), nodeVisible.map { it.id })
+        assertEquals(1, nodeHidden)
+    }
+
+    @Test
+    fun deletedLeafNodesAbsentFromRoomAreOmittedFromRuntimeSnapshotCandidates() {
+        val rt = OutboundGroupSnapshot(
+            tag = "Select",
+            type = "selector",
+            selected = "node_1",
+            all = listOf("node_1", "node_999", "direct"),
+        )
+        val built = models(
+            groups = listOf(selector.copy(selected = "node:1", memberRefs = listOf("node:1", "direct"))),
+            runtime = listOf(rt),
+            nodes = listOf(first),
+        )
+        assertEquals(listOf("node_1", "direct"), built.first().candidates.map { it.targetTag })
     }
 }

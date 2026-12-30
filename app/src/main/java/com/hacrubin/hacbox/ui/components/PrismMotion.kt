@@ -191,6 +191,37 @@ object PrismMotion {
         stiffness = 440f,
     )
 
+    // COUI-tuned Fluid Cloud dock springs (dampingRatio = 1 - bounce, stiffness = (2*pi / response)^2)
+    val DockLensGlideSpring = spring<Float>(
+        dampingRatio = 0.72f,
+        stiffness = 322f,
+        visibilityThreshold = 0.5f,
+    )
+
+    val DockLensSnapSpring = spring<Float>(
+        dampingRatio = 0.68f,
+        stiffness = 380f,
+        visibilityThreshold = 0.5f,
+    )
+
+    val DockLensLiftSpring = spring<Float>(
+        dampingRatio = 0.76f,
+        stiffness = 620f,
+        visibilityThreshold = 0.001f,
+    )
+
+    val DockShellBreathSpring = spring<Float>(
+        dampingRatio = 0.70f,
+        stiffness = 420f,
+        visibilityThreshold = 0.001f,
+    )
+
+    val DockShellFollowSpring = spring<Float>(
+        dampingRatio = 0.65f,
+        stiffness = 322f,
+        visibilityThreshold = 0.25f,
+    )
+
     val SegmentedSpring = spring<Float>(
         dampingRatio = 0.80f,
         stiffness = 480f,

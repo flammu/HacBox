@@ -28,6 +28,7 @@ import com.hacrubin.hacbox.data.repo.EgressIpInfo
 import com.hacrubin.hacbox.data.repo.EgressIpInspector
 import com.hacrubin.hacbox.data.repo.EgressIpUiState
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
+import com.hacrubin.hacbox.data.repo.parseNodeRefId
 import com.hacrubin.hacbox.data.repo.sameProbeTarget
 import com.hacrubin.hacbox.data.repo.validateCandidateConfig
 import kotlinx.coroutines.CancellationException
@@ -49,6 +50,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import com.hacrubin.hacbox.data.model.SmartModeSettings
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -501,11 +509,21 @@ class CoreController(
     private fun isCurrent(run: ProbeRun?) =
         run != null && run === probeRun && _coreState.value == CoreState.RUNNING
 
+    private fun List<OutboundGroupSnapshot>.smartLeaf() =
+        firstOrNull { it.type == "smart" && it.tag == "proxy" }?.resolved
+
     private fun refreshProbeGroups(run: ProbeRun?) {
         if (!isCurrent(run)) return
         val fresh = CoreBridge.getOutboundGroups()
-        synchronized(probeLock) {
-            if (isCurrent(run)) _runtimeGroups.value = fresh
+        val switched = synchronized(probeLock) {
+            if (!isCurrent(run)) return
+            val old = _runtimeGroups.value.smartLeaf()
+            _runtimeGroups.value = fresh
+            old != null && old != fresh.smartLeaf()
+        }
+        if (switched) {
+            if (dashboardVisible.get()) refreshEgressIp(delayMs = 350, evictPools = true)
+            else pendingEgressResync.set(true)
         }
     }
 
@@ -534,6 +552,28 @@ class CoreController(
 
     private val _egressTargetGroupTag = MutableStateFlow<String?>(null)
     val egressTargetGroupTag: StateFlow<String?> = _egressTargetGroupTag.asStateFlow()
+
+    private val appliedPolicy = MutableStateFlow(false)
+    private val titlePolicy = combine(appliedPolicy, repository.settings.settingsFlow.map { it.language }.distinctUntilChanged()) { policy, language ->
+        policy to com.hacrubin.hacbox.ui.i18n.resolveStrings(language)
+    }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal val activeOutboundTitle = combine(
+        activeProfileId, activeProfileName, runtimeGroups, egressTargetGroupTag, titlePolicy,
+    ) { id, name, groups, watched, policy ->
+        outboundTitle(id, name, policy.first, groups, watched, policy.second.modeDirect, policy.second.outboundBlockLabel)
+    }.distinctUntilChanged().flatMapLatest { target ->
+        if (target.id == null) flowOf(target.display(null))
+        else repository.observeProfile(target.id).map { target.display(it?.name) }
+    }.distinctUntilChanged().conflate().transform { title ->
+        // Publish the first value immediately and keep only the latest during a burst.
+        emit(title)
+        delay(1_000)
+    }
+
+    internal fun pollActiveGroups() {
+        if (_runtimeGroups.value.isNotEmpty()) refreshProbeGroups(probeRun)
+    }
 
     fun setEgressTargetGroup(tag: String?) {
         val clean = tag?.trim()?.takeIf { it.isNotEmpty() }
@@ -588,6 +628,7 @@ class CoreController(
 
     private val egressProbeSeq = AtomicLong(0L)
     private val coreEpoch = AtomicLong(0L)
+    private val statusEpoch = AtomicLong(0L)
     private val hostEpoch = AtomicLong(0L)
     private val routeEpoch = AtomicLong(0L)
     private val appForeground = AtomicBoolean(false)
@@ -898,11 +939,18 @@ class CoreController(
     ) {
         val appCtx = context.applicationContext
         scope.launch(settingsWriteDispatcher) {
+            var changed = false
             settingsWriteMutex.withLock {
-                repository.settings.update(transform)
-                settingsCommitSeq.incrementAndGet()
+                repository.settings.update { cur ->
+                    val next = transform(cur)
+                    if (next != cur) changed = true
+                    next
+                }
+                if (changed) settingsCommitSeq.incrementAndGet()
             }
-            reloadIfRunning(appCtx)
+            if (changed) {
+                reloadIfRunning(appCtx)
+            }
         }
     }
 
@@ -1068,6 +1116,7 @@ class CoreController(
         require(current == expected && current.outboundMode != OutboundMode.DIRECT)
         require(repository.getProfile(target.id)?.sameProbeTarget(target) == true)
         val candidate = current.copy(
+            smartMode = current.smartMode.deselect(),
             selectedProfileId = target.id,
             selectedGroupId = target.groupId,
             lastProfileByGroup = current.lastProfileByGroup + (target.groupId to target.id),
@@ -1087,6 +1136,7 @@ class CoreController(
         else if (sync != null) repository.updatePolicyGroupSelection(sync.first, sync.second, sync.third)
         repository.settings.update { latest ->
             latest.copy(
+                smartMode = latest.smartMode.deselect(),
                 selectedProfileId = target.id,
                 selectedGroupId = target.groupId,
                 lastProfileByGroup = latest.lastProfileByGroup + (target.groupId to target.id),
@@ -1094,6 +1144,68 @@ class CoreController(
         }
         settingsCommitSeq.incrementAndGet()
         !canSwitch
+    }
+
+    fun selectSmartNode(context: Context, groupId: Long) = changeSmart(context) { current ->
+        check(current.smartMode.enabled && !current.policyGroupsEnabled && current.outboundMode != OutboundMode.DIRECT)
+        val nodes = CoreBridge.smartCandidates(current.smartMode, repository.getProfilesInGroup(groupId))
+        val fallback = nodes.firstOrNull { it.id == current.selectedProfileId }
+            ?: nodes.firstOrNull { it.id == current.lastProfileByGroup[groupId] }
+            ?: nodes.firstOrNull()
+            ?: error(com.hacrubin.hacbox.ui.i18n.resolveStrings(current.language).smartNoNode)
+        current.copy(
+            selectedProfileId = fallback.id, selectedGroupId = groupId,
+            smartMode = current.smartMode.copy(active = true, activeGroupId = groupId),
+        )
+    }
+
+    fun updateSmartModeSettings(context: Context, value: SmartModeSettings) = changeSmart(context) { current ->
+        if (value.enabled && (!current.smartMode.active || current.outboundMode == OutboundMode.DIRECT)) {
+            CoreBridge.smartCandidates(value, emptyList())
+        }
+        val smart = value.copy(active = current.smartMode.active, activeGroupId = current.smartMode.activeGroupId)
+        current.copy(smartMode = if (smart.enabled) smart else smart.deselect())
+    }
+
+    private fun changeSmart(context: Context, transform: suspend (AppSettings) -> AppSettings) {
+        val app = context.applicationContext
+        scope.launch(settingsWriteDispatcher) {
+            try {
+                val reload = withConfigurationWrite {
+                    val current = repository.settings.current()
+                    val next = transform(current)
+                    if (next == current) return@withConfigurationWrite false
+                    val liveChange = (next.smartMode.active || current.smartMode.active) &&
+                        !(current.outboundMode == OutboundMode.DIRECT && next.outboundMode == OutboundMode.DIRECT)
+                    if (liveChange) repository.validateCandidateConfig(app, next, requireNodeForPreview = true).getOrThrow()
+                    repository.settings.update { it.copy(
+                        smartMode = next.smartMode, selectedProfileId = next.selectedProfileId,
+                        selectedGroupId = next.selectedGroupId,
+                    ) }
+                    settingsCommitSeq.incrementAndGet()
+                    liveChange
+                }
+                if (reload) {
+                    routeEpoch.incrementAndGet()
+                    reloadIfRunning(app)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onServiceError(e.message ?: "Smart")
+            }
+        }
+    }
+
+    fun resetSmartStats(reset: Boolean = true, onResult: ((Result<Unit>) -> Unit)? = null) {
+        scope.launch {
+            val res = CoreBridge.smartAction(reset)
+            res.onFailure { onServiceError(it.message ?: "Smart") }
+            refreshProbeGroups(probeRun)
+            if (onResult != null) {
+                withContext(Dispatchers.Main) { onResult(res) }
+            }
+        }
     }
 
     fun selectProfile(context: Context, profileId: Long, groupId: Long) {
@@ -1114,6 +1226,7 @@ class CoreController(
                 if (_coreState.value == CoreState.RUNNING && sameGroup && tryHotSwitchPrimaryNode(target, prevGroupId)) {
                     repository.settings.update {
                         it.copy(
+                            smartMode = it.smartMode.deselect(),
                             selectedProfileId = profileId,
                             selectedGroupId = targetGroupId,
                             lastProfileByGroup = it.lastProfileByGroup + (targetGroupId to profileId),
@@ -1125,6 +1238,7 @@ class CoreController(
                 }
 
                 val candidate = latest.copy(
+                    smartMode = latest.smartMode.deselect(),
                     selectedProfileId = profileId,
                     selectedGroupId = targetGroupId,
                     lastProfileByGroup = latest.lastProfileByGroup + (targetGroupId to profileId),
@@ -1154,6 +1268,7 @@ class CoreController(
                 }
                 repository.settings.update {
                     it.copy(
+                        smartMode = it.smartMode.deselect(),
                         selectedProfileId = profileId,
                         selectedGroupId = targetGroupId,
                         lastProfileByGroup = it.lastProfileByGroup + (targetGroupId to profileId),
@@ -1199,8 +1314,9 @@ class CoreController(
                 val chosen = HacBoxRepository.pickDefaultProfile(profiles, cur.lastProfileByGroup[groupId])
                     ?: profiles.first()
                 chosenProfile = chosen
-                outboundChanged = cur.selectedProfileId != chosen.id || cur.selectedGroupId != groupId
+                outboundChanged = cur.smartMode.active || cur.selectedProfileId != chosen.id || cur.selectedGroupId != groupId
                 val candidate = cur.copy(
+                    smartMode = cur.smartMode.deselect(),
                     selectedProfileId = chosen.id,
                     selectedGroupId = groupId,
                     lastProfileByGroup = cur.lastProfileByGroup + (groupId to chosen.id),
@@ -1227,6 +1343,7 @@ class CoreController(
                 }
                 repository.settings.update {
                     it.copy(
+                        smartMode = it.smartMode.deselect(),
                         selectedProfileId = chosen.id,
                         selectedGroupId = groupId,
                         lastProfileByGroup = it.lastProfileByGroup + (groupId to chosen.id),
@@ -1313,6 +1430,10 @@ class CoreController(
         if (!useProxy) {
             return Triple("direct:h$probeHostEpoch", true, "direct")
         }
+        snaps.smartLeaf()?.let { leaf ->
+            val key = "smart:${settings.smartMode.activeGroupId}:$leaf"
+            return Triple("$key:h$probeHostEpoch", false, key)
+        }
         if (settings.policyGroupsEnabled) {
             val chosenSnap = chosenGroupTag?.let { tag -> snaps.firstOrNull { it.tag == tag } }
             val leafTag = chosenSnap?.chain?.lastOrNull()?.ifBlank { null }
@@ -1369,7 +1490,7 @@ class CoreController(
         val settings = repository.settings.current()
         val state = _coreState.value
         val useProxy = state == CoreState.RUNNING && settings.outboundMode != OutboundMode.DIRECT
-        val snaps = if (useProxy && settings.policyGroupsEnabled) _runtimeGroups.value else emptyList()
+        val snaps = if (useProxy) _runtimeGroups.value else emptyList()
         val chosenGroupTag = if (useProxy && settings.policyGroupsEnabled) {
             val wanted = _egressTargetGroupTag.value
             when {
@@ -1394,7 +1515,7 @@ class CoreController(
         val probeKey = buildString {
             append(if (useProxy) "proxy" else "direct")
             append(':').append(settings.outboundMode.name)
-            append(':').append(if (settings.policyGroupsEnabled) "pg:${chosenGroupTag.orEmpty()}:$resolvedLeafTag" else "node:${if (useProxy) settings.selectedProfileId else -1L}")
+            append(':').append(if (settings.policyGroupsEnabled) "pg:${chosenGroupTag.orEmpty()}:$resolvedLeafTag" else resolvedLeafTag)
             append(':').append(settings.mixedPort)
             append(":c").append(coreEpoch.get())
             append(":h").append(probeHostEpoch)
@@ -1555,6 +1676,43 @@ class CoreController(
         }
     }
 
+    suspend fun clearGroupLatencies(groupId: Long) = withContext(Dispatchers.IO) {
+        val targets = if (groupId > 0L) {
+            repository.getProfilesInGroup(groupId)
+        } else {
+            repository.getAllProfiles()
+        }
+        if (groupId > 0L) {
+            repository.clearGroupLatencies(groupId)
+        } else {
+            targets.map { it.groupId }.distinct().forEach { gid -> repository.clearGroupLatencies(gid) }
+        }
+        val clearedTags = targets.mapTo(HashSet(targets.size)) { "node_${it.id}" }
+        val run = probeRun
+        if (run != null && isCurrent(run) && CoreBridge.isRunning()) {
+            // Clear URLTest history entries for all affected node tags in one JNI batch so
+            // subsequent runtime group snapshots stop surfacing stale delays.
+            if (clearedTags.isNotEmpty()) {
+                CoreBridge.clearOutboundDelaysForGen(run.generation, clearedTags)
+            }
+            synchronized(probeLock) {
+                if (isCurrent(run)) {
+                    _runtimeGroups.value = _runtimeGroups.value.map { group ->
+                        val nextDelays = if (group.delays.keys.any { it in clearedTags }) {
+                            group.delays.filterKeys { it !in clearedTags }
+                        } else {
+                            group.delays
+                        }
+                        val nextDelayMs = if (group.resolved in clearedTags || group.selected in clearedTags) -1 else group.delayMs
+                        if (nextDelays === group.delays && nextDelayMs == group.delayMs) group
+                        else group.copy(delays = nextDelays, delayMs = nextDelayMs)
+                    }
+                }
+            }
+            refreshProbeGroups(run)
+        }
+    }
+
     fun testGroupProfiles(groupId: Long?) {
         synchronized(groupTestLock) {
             val prevJob = groupTestJob
@@ -1698,6 +1856,7 @@ class CoreController(
             reportProbeFailure(e)
         } finally {
             profileTestTracker.finish(taskId)
+            // Smart consumes these same history entries on the next snapshot or dial.
             refreshProbeGroups(run)
             if (ranStandaloneProbes) {
                 CoreBridge.trimMemory()
@@ -1723,7 +1882,8 @@ class CoreController(
                 if (liveMs == null &&
                     !settings.policyGroupsEnabled &&
                     settings.outboundMode != OutboundMode.DIRECT &&
-                    profile.id == run.activeId && profile.id == settings.selectedProfileId && isCurrent(run)
+                    profile.id == run.activeId && profile.id == settings.selectedProfileId &&
+                    _runtimeGroups.value.none { it.type == "smart" } && isCurrent(run)
                 ) {
                     liveMs = CoreBridge.testSingleOutbound(run.generation, "proxy", settings.urlTestUrl, 5000).getOrNull()
                 }
@@ -2039,7 +2199,7 @@ class CoreController(
                     }
                     val live = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
                     if (preset == null) {
-                        repository.settings.update { it.copy(policyGroupsEnabled = enabled) }
+                        repository.settings.update { it.copy(policyGroupsEnabled = enabled, smartMode = it.smartMode.deselect()) }
                     } else if (!live) {
                         repository.applyDefaultPolicyGroups(preset)
                     }
@@ -2135,6 +2295,7 @@ class CoreController(
                     ?: HacBoxRepository.pickDefaultProfile(profiles, latest.lastProfileByGroup[subGroupId])
                     ?: profiles.first()
                 val candidate = latest.copy(
+                    smartMode = latest.smartMode.deselect(),
                     selectedProfileId = chosen.id,
                     selectedGroupId = subGroupId,
                     lastProfileByGroup = latest.lastProfileByGroup + (subGroupId to chosen.id),
@@ -2166,6 +2327,7 @@ class CoreController(
                 repository.updatePolicyGroupSelection(groupTag, persistedRef, originId)
                 repository.settings.update {
                     it.copy(
+                        smartMode = it.smartMode.deselect(),
                         selectedProfileId = chosen.id,
                         selectedGroupId = subGroupId,
                         lastProfileByGroup = it.lastProfileByGroup + (subGroupId to chosen.id),
@@ -2176,6 +2338,12 @@ class CoreController(
                 return@withConfigurationWrite
             }
 
+            // An idle member can remain in the live selector after timeout cleanup.
+            val targetId = parseNodeRefId(persistedRef)
+            if (targetId != null && repository.getProfile(targetId) == null) {
+                opError = IllegalStateException("Target $targetTag is not a member of policy group $groupTag")
+                return@withConfigurationWrite
+            }
             beforeCommit()
             // Same-subscription selection serialized inside settingsWriteMutex:
             val preRes = selectionCoordinator.trySelectLiveBeforePersist(
@@ -2519,12 +2687,14 @@ class CoreController(
         profileId: Long,
         probeIdentities: Map<Long, ByteArray>,
         profileName: String,
+        policyMode: Boolean = false,
         controllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
         initialRuntimeGroups: List<OutboundGroupSnapshot>? = null,
         appliedNativeSecret: String = "",
     ) {
         invalidateProbes()
-        val epoch = beginCoreEpoch()
+        beginCoreEpoch()
+        val epoch = statusEpoch.incrementAndGet()
         val generation = CoreBridge.getCoreInstanceGen()
         if (initialRuntimeGroups != null) {
             _runtimeGroups.value = initialRuntimeGroups
@@ -2543,6 +2713,7 @@ class CoreController(
         probeRun = ProbeRun(generation, probeIdentities, profileId)
         _coreState.value = CoreState.RUNNING
         _activeProfileId.value = profileId
+        appliedPolicy.value = policyMode
         _activeProfileName.value = profileName
         _connectedSinceMs.value = System.currentTimeMillis()
         _lastError.value = null
@@ -2636,6 +2807,37 @@ class CoreController(
         Result.success(Unit)
     }
 
+    internal fun onReloadNoOp(
+        profileId: Long,
+        probeIdentities: Map<Long, ByteArray>,
+        profileName: String,
+        policyMode: Boolean = false,
+        controllerStatus: ActiveControllerStatus = ActiveControllerStatus(),
+        appliedNativeSecret: String = "",
+    ) {
+        val generation = CoreBridge.getCoreInstanceGen()
+        synchronized(probeLock) {
+            probeRun = ProbeRun(generation, probeIdentities, profileId)
+        }
+        val epoch = statusEpoch.incrementAndGet()
+        val stampedStatus = controllerStatus.copy(runEpoch = epoch)
+        val credVer = if (stampedStatus.nativeActive) nativeCredentialSeq.incrementAndGet() else 0L
+        _appliedNativeController.value = AppliedNativeController(
+            active = stampedStatus.nativeActive,
+            port = stampedStatus.nativePort,
+            dashboardReady = stampedStatus.nativeDashboardReady,
+            secret = if (stampedStatus.nativeActive) appliedNativeSecret else "",
+            runEpoch = epoch,
+            credentialVersion = credVer,
+        )
+        _activeControllerStatus.value = stampedStatus
+        _coreState.value = CoreState.RUNNING
+        _activeProfileId.value = profileId
+        appliedPolicy.value = policyMode
+        _activeProfileName.value = profileName
+        _lastError.value = null
+    }
+
     internal fun onReloadRejected(
         restoredStatus: ActiveControllerStatus,
         failureMessage: String,
@@ -2645,7 +2847,8 @@ class CoreController(
             probeRun = probeRun?.let { ProbeRun(it.generation, it.identities, it.activeId) }
             policyTests.reset()
         }
-        val epoch = beginCoreEpoch()
+        beginCoreEpoch()
+        val epoch = statusEpoch.incrementAndGet()
         val stampedStatus = restoredStatus.copy(runEpoch = epoch)
         val credVer = if (stampedStatus.nativeActive) nativeCredentialSeq.incrementAndGet() else 0L
         _appliedNativeController.value = AppliedNativeController(

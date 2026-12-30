@@ -635,6 +635,41 @@ object CloudSyncEngine {
         )
     }
 
+    private val smartInfoExcludeRegex =
+        Regex("(?i)剩余|流量|到期|过期|重置|官网|网址|订阅|通知|公告|客服|群组|expire|traffic|reset")
+
+    private fun compileSmartFilterRegexForJvm(pattern: String): Regex? {
+        if (pattern.isEmpty()) return null
+        val (re, _) = HacBoxRepository.compileGoRe2ForJvm(pattern)
+        if (re != null) return re
+        if (("(?=" in pattern || "(?!" in pattern) && "(?<=" !in pattern && "(?<!" !in pattern) {
+            return runCatching { Regex(pattern) }.getOrNull()
+        }
+        return null
+    }
+
+    private fun hasEligibleSmartCandidate(
+        mode: com.hacrubin.hacbox.data.model.SmartModeSettings,
+        candidates: List<ProxyProfileEntity>,
+    ): Boolean {
+        if (candidates.isEmpty()) return false
+        return try {
+            com.hacrubin.hacbox.service.CoreBridge.smartCandidates(mode, candidates).isNotEmpty()
+        } catch (_: LinkageError) {
+            val includeRe = if (mode.includeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.includeRegex) ?: return false
+            val excludeRe = if (mode.excludeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.excludeRegex) ?: return false
+            candidates.any { p ->
+                !p.protocol.equals("CUSTOM", ignoreCase = true) &&
+                    !p.protocol.equals("SHADOWTLS", ignoreCase = true) &&
+                    (!mode.excludeInfoNodes || !smartInfoExcludeRegex.containsMatchIn(p.name)) &&
+                    (includeRe == null || includeRe.containsMatchIn(p.name)) &&
+                    (excludeRe == null || !excludeRe.containsMatchIn(p.name))
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /**
      * Reconciles persisted active selection (`selectedGroupId`, `selectedProfileId`, and
      * `lastProfileByGroup`) through node & group fingerprint reconciliation so colliding numeric IDs
@@ -646,6 +681,7 @@ object CloudSyncEngine {
         groupRec: PreservedGroupReconciliation,
         insertedGroupIds: List<Long>,
         insertedProfileByGroup: Map<Long, List<Long>>,
+        insertedProfiles: List<ProxyProfileEntity> = emptyList(),
     ): AppSettings {
         val profileGroupById = HashMap<Long, Long>()
         for ((gid, pids) in insertedProfileByGroup) {
@@ -680,6 +716,18 @@ object CloudSyncEngine {
             nextLastByGroup[targetGid] = mappedPid
         }
         return cur.copy(
+            smartMode = if (cur.smartMode.active) {
+                val mapped = groupRec.remapOriginGroupId(cur.smartMode.activeGroupId)
+                val mappedProfiles = if (mapped != null && mapped > 0L) {
+                    insertedProfiles.filter { it.id > 0L && it.groupId == mapped }
+                } else {
+                    emptyList()
+                }
+                if (mapped == null || mapped <= 0L || mapped !in insertedGroupIds || mapped != nextGroupId ||
+                    nextProfileId !in insertedProfileByGroup[mapped].orEmpty() ||
+                    !hasEligibleSmartCandidate(cur.smartMode, mappedProfiles)) cur.smartMode.deselect()
+                else cur.smartMode.copy(activeGroupId = mapped)
+            } else cur.smartMode,
             selectedGroupId = nextGroupId,
             selectedProfileId = nextProfileId,
             lastProfileByGroup = nextLastByGroup,

@@ -543,9 +543,55 @@ pub struct AgentAction {
     pub scope: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SmartModeSettings {
+    pub enabled: bool,
+    pub active: bool,
+    pub active_group_id: i64,
+    pub strategy: String,
+    pub latency_weight: i32,
+    pub stability_weight: i32,
+    pub throughput_weight: i32,
+    pub sticky_session: bool,
+    pub sticky_ttl_sec: i32,
+    pub tolerance_ms: i32,
+    pub fast_failover: bool,
+    pub probe_interval_sec: i32,
+    pub exclude_info_nodes: bool,
+    pub include_regex: String,
+    pub exclude_regex: String,
+    pub priority_rules: String,
+}
+
+impl Default for SmartModeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active: false,
+            active_group_id: 0,
+            strategy: "balanced".into(),
+            latency_weight: 45,
+            stability_weight: 40,
+            throughput_weight: 15,
+            sticky_session: true,
+            sticky_ttl_sec: 900,
+            tolerance_ms: 50,
+            fast_failover: true,
+            probe_interval_sec: 300,
+            exclude_info_nodes: true,
+            include_regex: "".into(),
+            exclude_regex: "".into(),
+            priority_rules: "".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub smart_mode: SmartModeSettings,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub agent_control: AgentControl,
     #[serde(default)]
@@ -646,6 +692,8 @@ pub struct AppSettings {
     pub policy_groups_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_group_emojis: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_timeout_nodes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_json: Option<String>,
     #[serde(default)]
@@ -949,6 +997,10 @@ pub struct NodeTrafficTotals {
     pub tx_bytes: i64,
     #[serde(default)]
     pub rx_bytes: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1303,4 +1355,24 @@ fn routing_rule_toggle_preserves_imported_matchers_and_ownership() {
         assert_eq!(&saved[key], expected, "{key}");
     }
     assert!(saved.get("quickGroupId").is_none());
+}
+
+#[test]
+fn node_traffic_totals_deserializes_legacy_and_snapshot_fields() {
+    let legacy: NodeTrafficTotals =
+        serde_json::from_value(serde_json::json!({"txBytes": 120, "rxBytes": 340})).unwrap();
+    assert_eq!(legacy.tx_bytes, 120);
+    assert_eq!(legacy.rx_bytes, 340);
+    assert!(legacy.profile_name.is_empty());
+    assert!(legacy.protocol.is_empty());
+
+    let with_meta: NodeTrafficTotals = serde_json::from_value(serde_json::json!({
+        "txBytes": 500,
+        "rxBytes": 900,
+        "profileName": "🇯🇵 Tokyo-01",
+        "protocol": "VLESS"
+    }))
+    .unwrap();
+    assert_eq!(with_meta.profile_name, "🇯🇵 Tokyo-01");
+    assert_eq!(with_meta.protocol, "VLESS");
 }

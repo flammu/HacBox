@@ -27,11 +27,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -194,6 +197,7 @@ fun PolicyGroupEditorScreen(
     var sourceMenuOpen by remember { mutableStateOf(false) }
     var subsPickerOpen by remember { mutableStateOf(false) }
     var outboundsPickerOpen by remember { mutableStateOf(false) }
+    var memberOrderOpen by remember { mutableStateOf(false) }
     var rulesPickerOpen by remember { mutableStateOf(false) }
     var nodePickerOpen by remember { mutableStateOf(false) }
     var nodeFilter by remember { mutableStateOf("") }
@@ -268,8 +272,8 @@ fun PolicyGroupEditorScreen(
         val count = sourceNodeCount(m)
         return when {
             m == "manual" && count == 0 -> base
-            isEnglish -> "$base · $count"
-            else -> "$base · $count 个"
+            isEnglish -> "$base $count"
+            else -> "$base $count 个"
         }
     }
 
@@ -459,6 +463,14 @@ fun PolicyGroupEditorScreen(
                                 },
                                 onClick = { outboundsPickerOpen = true },
                             )
+                            if (selectedMemberRefs.size >= 2) {
+                                PrismHairlineDivider()
+                                PrismSettingRow(
+                                    title = strings.memberOrderTitle,
+                                    valueText = "${selectedMemberRefs.size}",
+                                    onClick = { memberOrderOpen = true },
+                                )
+                            }
                             if (editorRules.isNotEmpty()) {
                                 PrismHairlineDivider()
                                 PrismSettingRow(
@@ -765,7 +777,7 @@ fun PolicyGroupEditorScreen(
                         val subtitle = listOfNotNull(
                             matchSummary.takeIf { it.isNotEmpty() },
                             targetLabel,
-                        ).joinToString(" · ").takeIf { it.isNotEmpty() }
+                        ).joinToString("  ").takeIf { it.isNotEmpty() }
                         PickerCheckRow(
                             title = strings.presetRuleDisplayName(r.name),
                             subtitle = subtitle,
@@ -828,6 +840,143 @@ fun PolicyGroupEditorScreen(
             }
         }
     }
+
+    if (memberOrderOpen) {
+        val profileById = remember(allProfiles) { allProfiles.associateBy { it.id } }
+        fun resolveMemberLabel(ref: String): Pair<String, String> = when {
+            ref.equals("direct", true) -> (if (isEnglish) "Direct" else "直连") to "DIRECT"
+            ref.equals("block", true) || ref.equals("reject", true) -> (if (isEnglish) "Reject" else "拦截") to "REJECT"
+            ref.startsWith("pg:") -> stripLeadingGroupEmoji(ref.removePrefix("pg:"), stripEmojis) to "GROUP"
+            ref.startsWith("node:") -> {
+                val p = ref.removePrefix("node:").toLongOrNull()?.let { profileById[it] }
+                if (p != null) {
+                    stripLeadingGroupEmoji(p.name, stripEmojis) to p.protocolEnum.shortTag
+                } else {
+                    ref to "NODE"
+                }
+            }
+            else -> ref to ""
+        }
+        PrismDialog(
+            title = strings.memberOrderTitle,
+            onDismiss = { memberOrderOpen = false },
+            onConfirm = { memberOrderOpen = false },
+            actionMode = PrismDialogActionMode.HEADER_CHECK,
+            scrollable = false,
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 390.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                itemsIndexed(selectedMemberRefs, key = { _, ref -> ref }) { idx, ref ->
+                    val (label, tagBadge) = resolveMemberLabel(ref)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = surfaces.block,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                FlagSafeText(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (tagBadge.isNotEmpty()) {
+                                    Text(
+                                        text = tagBadge,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .prismPressable(enabled = idx > 0, scaleDown = 0.84f) {
+                                            if (idx > 0) {
+                                                HacHaptics.tabTick(view)
+                                                val item = selectedMemberRefs.removeAt(idx)
+                                                selectedMemberRefs.add(idx - 1, item)
+                                                sourceModeTouched = true
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    HacIcon(
+                                        glyph = HacGlyph.ArrowUp,
+                                        size = 16.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                            alpha = if (idx > 0) 0.85f else 0.28f,
+                                        ),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .prismPressable(enabled = idx < selectedMemberRefs.lastIndex, scaleDown = 0.84f) {
+                                            if (idx < selectedMemberRefs.lastIndex) {
+                                                HacHaptics.tabTick(view)
+                                                val item = selectedMemberRefs.removeAt(idx)
+                                                selectedMemberRefs.add(idx + 1, item)
+                                                sourceModeTouched = true
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    HacIcon(
+                                        glyph = HacGlyph.ArrowDown,
+                                        size = 16.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                            alpha = if (idx < selectedMemberRefs.lastIndex) 0.85f else 0.28f,
+                                        ),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .prismPressable(scaleDown = 0.84f) {
+                                            HacHaptics.tabTick(view)
+                                            selectedMemberRefs.removeAt(idx)
+                                            sourceModeTouched = true
+                                            if (selectedMemberRefs.size < 2) {
+                                                memberOrderOpen = false
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    HacIcon(
+                                        glyph = HacGlyph.Close,
+                                        size = 16.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun summarizeRuleMatch(r: RoutingRuleEntity): String {
@@ -847,7 +996,7 @@ private fun summarizeRuleMatch(r: RoutingRuleEntity): String {
     addField("port", r.ports)
     addField("app", r.packages)
     if (parts.size < 3 && r.network.isNotBlank()) parts += r.network.trim().uppercase()
-    return parts.joinToString(" · ")
+    return parts.joinToString("  ")
 }
 
 @Composable

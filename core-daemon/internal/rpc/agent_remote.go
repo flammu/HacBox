@@ -40,9 +40,10 @@ type remoteAccess struct {
 	updating atomic.Bool
 	// The newest post-flush callback owns any durable change to this generation.
 	// These fields are guarded by opMu.
-	sequence          uint64
-	pendingReload     bool
-	pendingGeneration uint64
+	sequence           uint64
+	pendingReload      bool
+	pendingForceReload bool
+	pendingGeneration  uint64
 }
 
 func (s *Server) remoteHandler(c *agentmcp.Call) (any, error) {

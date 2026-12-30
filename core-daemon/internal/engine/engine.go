@@ -373,6 +373,26 @@ func (e *Engine) HasGroupMember(groupTag, targetTag string) bool {
 	return ok && slices.Contains(group.All(), targetTag)
 }
 
+func (e *Engine) SmartAction(reset bool) error {
+	_, instance := e.AgentRuntime()
+	return coreruntime.SmartAction(instance, reset)
+}
+
+func (e *Engine) SmartRunning() bool {
+	_, instance := e.AgentRuntime()
+	if instance == nil {
+		return false
+	}
+	proxy, _ := instance.Outbound().Outbound("proxy")
+	_, ok := proxy.(coreruntime.SmartInspector)
+	return ok
+}
+
+func (e *Engine) RemoveSmartCandidates(tags []string) bool {
+	_, instance := e.AgentRuntime()
+	return coreruntime.RemoveSmartCandidates(instance, tags)
+}
+
 func (e *Engine) OutboundGroups() []model.OutboundGroupSnapshot {
 	e.mu.Lock()
 	inst := e.box

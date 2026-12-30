@@ -394,6 +394,30 @@ data class RemoteMcpSettings(
     }
 }
 
+@Serializable
+data class SmartModeSettings(
+    val enabled: Boolean = false,
+    val active: Boolean = false,
+    val activeGroupId: Long = 0L,
+    val strategy: String = "balanced",
+    val latencyWeight: Int = 45,
+    val stabilityWeight: Int = 40,
+    val throughputWeight: Int = 15,
+    val stickySession: Boolean = true,
+    val stickyTtlSec: Int = 900,
+    val toleranceMs: Int = 50,
+    val fastFailover: Boolean = true,
+    val probeIntervalSec: Int = 300,
+    val excludeInfoNodes: Boolean = true,
+    val includeRegex: String = "",
+    val excludeRegex: String = "",
+    val priorityRules: String = "",
+) {
+    fun forGroup(groupId: Long, policy: Boolean): SmartModeSettings? =
+        takeIf { enabled && active && !policy && groupId > 0 && groupId == activeGroupId }
+    fun deselect() = copy(active = false, activeGroupId = 0L)
+}
+
 data class AppSettings(
     val outboundMode: OutboundMode = OutboundMode.RULE,
     val serviceMode: ServiceMode = ServiceMode.VPN,
@@ -447,10 +471,13 @@ data class AppSettings(
     val expandedProfileGroupIds: Set<Long> = emptySet(),
     val proxyGridColumns: Int = 2,
     val proxySortMode: ProxySortMode = ProxySortMode.DEFAULT,
+    val hideTimeoutNodes: Boolean = false,
+    val smartMode: SmartModeSettings = SmartModeSettings(),
     val policyGroupsEnabled: Boolean = false,
     val stripGroupEmojis: Boolean = true,
     val overrideJson: String = "",
     val proxyFloatingTestFab: Boolean = false,
+    val proxyFloatingLocateFab: Boolean = true,
     val navBarHapticsEnabled: Boolean = false,
     val autoCheckUpdate: Boolean = true,
     val dismissedUpdateVersion: String = "",

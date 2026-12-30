@@ -55,6 +55,7 @@ func NewOutboundRegistry() *outbound.Registry {
 	registry := include.OutboundRegistry()
 	RegisterURLTest(registry)
 	RegisterFallback(registry)
+	outbound.Register[SmartOptions](registry, TypeSmart, NewSmart)
 	registerHysteria2(registry)
 	xhttp.RegisterOutbounds(registry)
 	naiveoutbound.RegisterOutbound(registry)

@@ -436,8 +436,9 @@ fun TrafficStatsScreen(
     val displayedNodes = nodeResult.orEmpty()
     val maxNodeBytes = displayedNodes.firstOrNull()?.let { (it.uplinkBytes + it.downlinkBytes).coerceAtLeast(1L) } ?: 1L
     val rankedProfiles = remember(profiles, displayedNodes) {
-        val ids = displayedNodes.mapTo(HashSet()) { it.profileId }
-        profiles.asSequence().filter { it.id in ids }.take(ids.size).associateBy { it.id }
+        val ids = displayedNodes.asSequence().map { it.profileId }.filter { it > 0L }.toHashSet()
+        if (ids.isEmpty()) emptyMap()
+        else profiles.asSequence().filter { it.id in ids }.associateBy { it.id }
     }
 
     // Resolve friendly app names off main thread without blocking frame 0,
@@ -824,7 +825,13 @@ fun TrafficStatsScreen(
                             key = { _, node -> "node:${node.profileId}" },
                             contentType = { _, _ -> "node_row" },
                         ) { index, node ->
-                            val profile = rankedProfiles[node.profileId]
+                            val profile = if (node.profileId > 0L) rankedProfiles[node.profileId] else null
+                            val (rawDisplayName, protocolTag) = resolveNodeTrafficDisplay(
+                                node = node,
+                                liveProfile = profile,
+                                deletedFallback = strings.trafficDeletedNode,
+                                deletedWithIdFallback = strings.trafficDeletedNodeWithId,
+                            )
                             val isLast = index == displayedNodes.lastIndex
                             val rowKey = "node:${node.profileId}"
                             val expanded = expandedKey == rowKey
@@ -836,8 +843,8 @@ fun TrafficStatsScreen(
                                     .padding(bottom = if (isLast) 6.dp else 0.dp),
                             ) {
                                 NodeTrafficRow(
-                                    name = stripLeadingGroupEmoji(profile?.name ?: "#${node.profileId}", settings.stripGroupEmojis),
-                                    protocolTag = profile?.protocolEnum?.shortTag.orEmpty(),
+                                    name = stripLeadingGroupEmoji(rawDisplayName, settings.stripGroupEmojis),
+                                    protocolTag = protocolTag,
                                     totalBytes = nodeTotal,
                                     downBytes = node.downlinkBytes,
                                     upBytes = node.uplinkBytes,

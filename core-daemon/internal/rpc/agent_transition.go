@@ -47,10 +47,13 @@ func (s *Server) agentHotSelection(view *store.Store, method string, p agentPara
 // A configuration publication is durable at this point. It must take effect
 // even if the write lease ends between the HTTP flush and the callback.
 // Runtime-only operations, by contrast, still need their authorization.
-func (s *Server) deferRemoteOperationLocked(ep *agentEndpoint, method string, result map[string]any) {
+func (s *Server) deferRemoteOperationLocked(ep *agentEndpoint, method string, forceReload bool, result map[string]any) {
 	seq, gen := s.remote.sequence+1, s.runtimeGen
 	s.remote.sequence = seq
-	s.remote.pendingReload = method == "" || s.remote.pendingReload && s.remote.pendingGeneration == gen
+	sameGen := s.remote.pendingGeneration == gen
+	s.remote.pendingReload = method == "" || (s.remote.pendingReload && sameGen)
+	durableForce := method == "" && forceReload
+	s.remote.pendingForceReload = durableForce || (s.remote.pendingForceReload && sameGen)
 	s.remote.pendingGeneration = gen
 	result["scheduled"] = true
 	ep.remote.AfterFlush = func() {
@@ -68,12 +71,16 @@ func (s *Server) deferRemoteOperationLocked(ep *agentEndpoint, method string, re
 		if !authorized && !s.remote.pendingReload {
 			return
 		}
+		shouldForce := s.remote.pendingForceReload || (authorized && forceReload)
 		s.remote.pendingReload = false
+		s.remote.pendingForceReload = false
 		var err error
 		if authorized && method == "agent/core/stop" {
 			err = s.stopCoreLocked()
-		} else {
+		} else if shouldForce {
 			err = s.reloadCoreIfRunningLocked()
+		} else {
+			_, err = s.reloadCoreIfRunningIfChangedLocked()
 		}
 		if err != nil {
 			s.engine.LogHub().AppendSystem(3, "Remote MCP runtime transition failed")

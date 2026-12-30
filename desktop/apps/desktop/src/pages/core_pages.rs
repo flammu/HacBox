@@ -23,6 +23,7 @@ pub(crate) use policy_groups::{
     PolicyProjectionCache, RuntimeGroups, primary_test_group, request_group_test,
 };
 pub use profiles::view_profiles;
+pub(crate) use proxies::locate_current_node;
 pub use proxies::view_proxies;
 pub use routing::view_routing;
 
@@ -54,7 +55,7 @@ pub(super) fn micro_icon_button<M>(
         .radius(14.0)
         .fill(Color::TRANSPARENT)
         .center()
-        .child(hac_icon(glyph, 14.5, fg, false));
+        .child(hac_icon(glyph, 15.5, fg, false));
 
     if disabled {
         btn = btn.disabled(true).opacity(0.35);
@@ -346,6 +347,7 @@ mod tests {
             })
             .collect();
 
+        st.settings.selected_profile_id = 3100;
         let mut rt = Runtime::new(st, view_shell, (1200.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
 
@@ -361,6 +363,117 @@ mod tests {
         assert!(
             mounted_cards > 0 && mounted_cards < 300,
             "expected virtual_grid to mount only visible window + overscan (got {mounted_cards} of 3200)"
+        );
+        assert!(rt.find("node-select-3100").is_none());
+        rt.update(|st, _| {
+            st.proxy_search_edit
+                .replace_text("no-such-node".to_string());
+            super::locate_current_node(st, false);
+        });
+        for _ in 0..18 {
+            rt.frame(0.05);
+        }
+        let (_, y) = rt.find("node-select-3100").expect("target in virtual grid");
+        assert!((0.0..760.0).contains(&y), "target outside viewport: {y}");
+        assert!(!rt.state.locate_pending);
+        assert_eq!(rt.state.settings.selected_profile_id, 3100);
+        let expiry = rt.state.locate_flash.as_ref().expect("pending highlight").1;
+        rt.update(move |st, tx| {
+            let early = expiry - std::time::Duration::from_millis(20);
+            assert!(!st.expire_locate_flash(early, tx));
+            assert!(st.locate_flash.is_some());
+            assert!(st.expire_locate_flash(expiry, tx));
+            assert!(!st.expire_locate_flash(expiry, tx));
+        });
+        rt.frame(0.05);
+        assert!(rt.state.locate_flash.is_none());
+        rt.update(|st, _| {
+            let smart = &mut st.settings.smart_mode;
+            smart.enabled = true;
+            smart.active = true;
+            smart.active_group_id = 1;
+            st.settings.policy_groups_enabled = Some(false);
+            st.settings.outbound_mode = "RULE".into();
+            super::locate_current_node(st, false);
+        });
+        for _ in 0..18 {
+            rt.frame(0.05);
+        }
+        let (x, y) = rt.find("smart-select").expect("Smart at index zero");
+        let (rx, ry) = rt.find("node-select-1").expect("first real node");
+        assert!(y < ry || (y == ry && x < rx));
+        assert_eq!(rt.state.profiles.len(), 3200);
+        assert_eq!(rt.state.settings.selected_profile_id, 3100);
+        for (query, show) in [("HK-Node", false), ("Smart", true), ("智能", true)] {
+            rt.update(move |st, _| {
+                st.proxy_search_edit.replace_text(query.to_string());
+            });
+            rt.frame(0.05);
+            assert_eq!(rt.find("smart-select").is_some(), show, "search {query}");
+        }
+        rt.update(|st, _| {
+            st.settings.policy_groups_enabled = Some(true);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("smart-select").is_none());
+        rt.update(|st, _| {
+            st.settings.policy_groups_enabled = Some(false);
+            st.open_smart_settings();
+        });
+        for _ in 0..6 {
+            rt.frame(0.05);
+        }
+        assert!(rt.find("smart-enable").is_some());
+        assert!(rt.find("smart-save").is_some());
+    }
+
+    #[test]
+    fn locate_flash_reschedules_early_wake_and_sleeps_when_none() {
+        let (st, _rx) = make_state_with_bus();
+        let mut rt = Runtime::new(
+            st,
+            |_: &HacAppState, _| rune::el(),
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let base = std::time::Instant::now();
+        rt.update(move |st, tx| {
+            assert!(!st.expire_locate_flash(base, tx));
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.next_wake().is_none(),
+            "expected 0 wakes when locate_flash is None"
+        );
+
+        let due = base + std::time::Duration::from_millis(80);
+        rt.update(move |st, tx| {
+            st.locate_flash = Some(("node-select-1".into(), due));
+            assert!(!st.expire_locate_flash(base + std::time::Duration::from_millis(30), tx));
+            assert!(st.locate_flash.is_some());
+        });
+        rt.frame(0.0);
+        let wake = rt
+            .next_wake()
+            .expect("expected re-armed wake when polled before expiry");
+        assert!(
+            wake <= std::time::Duration::from_millis(50) && wake > std::time::Duration::ZERO,
+            "unexpected remaining wake: {wake:?}"
+        );
+
+        rt.update(move |st, tx| {
+            assert!(st.expire_locate_flash(due, tx));
+            assert!(st.locate_flash.is_none());
+        });
+        rt.frame(0.1);
+        rt.update(move |st, tx| {
+            assert!(!st.expire_locate_flash(due + std::time::Duration::from_millis(100), tx));
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.next_wake().is_none(),
+            "expected 0 wakes after locate_flash cleared"
         );
     }
 
@@ -1432,5 +1545,130 @@ mod tests {
                 .any(|c| matches!(c, AppCommand::ActivateGroup(20))),
             "clicking newly imported group 20 must dispatch ActivateGroup(20), got {cmds:?}"
         );
+    }
+
+    #[test]
+    fn proxies_hide_timeout_nodes_filters_keeps_active_and_testing_and_unhides() {
+        let (mut st, rx) = make_state_with_bus();
+        seed_rich_state(&mut st);
+        st.page = NavPage::Proxies;
+        st.settings.policy_groups_enabled = Some(false);
+        st.settings.language = "zh-CN".to_string();
+        st.settings.hide_timeout_nodes = Some(true);
+        st.status.active_profile_id = 1;
+        st.settings.selected_profile_id = 1;
+        st.profiles = vec![
+            // Active node with timeout (0ms) -> MUST stay visible
+            ProxyProfile {
+                id: 1,
+                group_id: 10,
+                name: "Active-TimedOut".into(),
+                protocol: "VLESS".into(),
+                latency_ms: 0,
+                order_index: 0,
+                ..Default::default()
+            },
+            // Testing node with timeout (0ms) -> MUST stay visible
+            ProxyProfile {
+                id: 2,
+                group_id: 10,
+                name: "Testing-TimedOut".into(),
+                protocol: "VLESS".into(),
+                latency_ms: 0,
+                order_index: 1,
+                ..Default::default()
+            },
+            // Untested node (-1ms) -> MUST stay visible
+            ProxyProfile {
+                id: 3,
+                group_id: 10,
+                name: "Untested-Node".into(),
+                protocol: "TROJAN".into(),
+                latency_ms: -1,
+                order_index: 2,
+                ..Default::default()
+            },
+            // Reachable node (52ms) -> MUST stay visible
+            ProxyProfile {
+                id: 4,
+                group_id: 10,
+                name: "Reachable-Node".into(),
+                protocol: "HYSTERIA2".into(),
+                latency_ms: 52,
+                order_index: 3,
+                ..Default::default()
+            },
+            // Two inactive non-testing timed-out nodes -> MUST be hidden
+            ProxyProfile {
+                id: 5,
+                group_id: 10,
+                name: "Hidden-Dead-1".into(),
+                protocol: "VMESS".into(),
+                latency_ms: 0,
+                order_index: 4,
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 6,
+                group_id: 10,
+                name: "Hidden-Dead-2".into(),
+                protocol: "SHADOWSOCKS".into(),
+                latency_ms: 0,
+                order_index: 5,
+                ..Default::default()
+            },
+            // Group 20 has ONLY a timed-out inactive node -> tests all-hidden empty state
+            ProxyProfile {
+                id: 7,
+                group_id: 20,
+                name: "Only-Dead-In-Group20".into(),
+                protocol: "VLESS".into(),
+                latency_ms: 0,
+                order_index: 0,
+                ..Default::default()
+            },
+        ];
+        st.testing_profile_ids.insert(2);
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt.find("node-select-1").is_some());
+        assert!(rt.find("node-select-2").is_some());
+        assert!(rt.find("node-select-3").is_some());
+        assert!(rt.find("node-select-4").is_some());
+        assert!(rt.find("node-select-5").is_none());
+        assert!(rt.find("node-select-6").is_none());
+        assert!(rt.find("proxies-hidden-timeout-banner").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == "已隐藏 2 个超时节点"));
+        assert!(!texts.iter().any(|t| t.contains('·')));
+
+        rt.capture_subtree_pixels("root")
+            .expect("Node Mode hidden-timeout banner must pass CpuFirst::Only");
+
+        // Switch to Group 20 where all nodes are timed-out & inactive -> hidden empty state.
+        rt.update(|s, _| s.proxy_group_filter = 20);
+        rt.frame(0.05);
+        assert!(rt.find("proxies-empty-hidden").is_some());
+        assert!(rt.find("proxies-empty-show-all").is_some());
+        assert!(rt.find("node-select-7").is_none());
+
+        // Click "显示全部" -> disables hide_timeout_nodes and restores node 7!
+        let (x, y) = rt.find("proxies-empty-show-all").expect("show-all button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        assert_eq!(rt.state.settings.hide_timeout_nodes, Some(false));
+        assert!(rt.find("node-select-7").is_some());
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SaveSettings {
+                fields,
+                reload_if_running: false,
+                ..
+            } if fields.iter().any(|f| f == "hideTimeoutNodes")
+        )));
     }
 }

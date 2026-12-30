@@ -173,6 +173,7 @@ func Open(dataDir string) (*Store, error) {
 		d := persistedData{
 			Settings: model.AppSettings{
 				AutoCheckUpdate: true,
+				SmartMode:       topology.DefaultSmartConfig(),
 				AgentControl:    model.DefaultAgentControl(),
 			},
 		}
@@ -997,6 +998,10 @@ func (s *Store) DeleteGroup(id int64) error {
 	}
 	s.data.Rules = nextRules
 
+	if s.data.Settings.SmartMode.ActiveGroupID == id {
+		s.data.Settings.SmartMode.Active = false
+		s.data.Settings.SmartMode.ActiveGroupID = 0
+	}
 	if s.data.Settings.LastProfileByGroup != nil {
 		delete(s.data.Settings.LastProfileByGroup, id)
 	}
@@ -1212,6 +1217,12 @@ func (s *Store) ReplaceGroupProfilesWithDetours(groupID int64, profiles []model.
 		s.data.Settings.SelectedGroupId = groupID
 	}
 	s.syncSelectedGroupToProfileLocked()
+	// A subscription refresh cannot opt the user out of Smart. Unlike an
+	// explicit deletion, reject a replacement that empties the active pool.
+	if smart := prev.Settings.SmartMode; smart.Active && smart.ActiveGroupID == groupID && !s.data.Settings.SmartMode.Active {
+		s.data = prev
+		return nil, nil, errors.New("smart: no eligible proxy in refreshed group; existing configuration preserved")
+	}
 	if err := s.commitLocked(prev); err != nil {
 		return nil, nil, err
 	}
@@ -1831,9 +1842,10 @@ func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 			finals[g.ID] = g
 		}
 	}
+	selectedID := s.data.Settings.SelectedProfileId
 	kept := s.data.Profiles[:0]
 	for _, p := range s.data.Profiles {
-		if (groupID <= 0 || p.GroupID == groupID) && p.LatencyMs == 0 {
+		if (groupID <= 0 || p.GroupID == groupID) && p.LatencyMs == 0 && p.ID != selectedID {
 			if g := finals[p.GroupID]; g != nil && g.FinalOutbound == "node:"+strconv.FormatInt(p.ID, 10) {
 				g.FinalOutbound = "block"
 			}
@@ -2248,6 +2260,23 @@ func PickDefaultProfile(profiles []model.ProxyProfile, preferredID int64) (model
 }
 
 func (s *Store) syncSelectedGroupToProfileLocked() {
+	if smart := &s.data.Settings.SmartMode; smart.Active {
+		eligible, err := smart.CandidateFilter()
+		var fallback int64
+		for _, p := range s.data.Profiles {
+			if p.GroupID != smart.ActiveGroupID || err != nil || !eligible(p.Name, string(p.Protocol)) {
+				continue
+			}
+			if fallback == 0 || p.ID == s.data.Settings.SelectedProfileId {
+				fallback = p.ID
+			}
+		}
+		if fallback > 0 {
+			s.data.Settings.SelectedProfileId = fallback
+		} else {
+			smart.Active, smart.ActiveGroupID = false, 0
+		}
+	}
 	if s.data.Settings.SelectedProfileId > 0 {
 		for _, p := range s.data.Profiles {
 			if p.ID == s.data.Settings.SelectedProfileId {
@@ -2298,7 +2327,9 @@ func (s *Store) ActivateGroup(groupID int64) (chosen model.ProxyProfile, outboun
 		return model.ProxyProfile{}, false, false, nil
 	}
 	prev := clonePersistedData(s.data)
-	outboundChanged = s.data.Settings.SelectedProfileId != chosen.ID || s.data.Settings.SelectedGroupId != groupID
+	outboundChanged = s.data.Settings.SmartMode.Active || s.data.Settings.SelectedProfileId != chosen.ID || s.data.Settings.SelectedGroupId != groupID
+	s.data.Settings.SmartMode.Active = false
+	s.data.Settings.SmartMode.ActiveGroupID = 0
 	s.data.Settings.SelectedProfileId = chosen.ID
 	s.data.Settings.SelectedGroupId = groupID
 	if s.data.Settings.LastProfileByGroup == nil {
@@ -2813,6 +2844,7 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	d := persistedData{
 		Settings: model.AppSettings{
 			AutoCheckUpdate: true,
+			SmartMode:       topology.DefaultSmartConfig(),
 		},
 	}
 	if err := json.Unmarshal([]byte(raw), &d); err != nil {
@@ -3216,6 +3248,8 @@ func (s *Store) SelectProfileAndPolicySelection(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	s.data.Settings.SmartMode.Active = false
+	s.data.Settings.SmartMode.ActiveGroupID = 0
 	s.data.Settings.SelectedProfileId = profileID
 	s.data.Settings.SelectedGroupId = groupID
 	if s.data.Settings.LastProfileByGroup == nil {
@@ -3652,6 +3686,7 @@ func applyDefaultPolicyGroups(data *persistedData, language string) {
 	}
 	data.PolicyGroups = combined
 	data.Settings.PolicyGroupsEnabled = true
+	data.Settings.SmartMode.Active, data.Settings.SmartMode.ActiveGroupID = false, 0
 	// Bind the built-in AI routing rule (global OriginGroupId == 0 only) directly to the AI policy group.
 	aiTag := ""
 	for _, g := range next {

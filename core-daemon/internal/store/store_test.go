@@ -141,12 +141,16 @@ func TestOpenDefaultsAutoCheckUpdateTrueForLegacyStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if s.Settings().SmartMode != model.DefaultAppSettings().SmartMode {
+		t.Fatal("legacy state must receive the same Smart defaults as a fresh installation")
+	}
 	if !s.Settings().AutoCheckUpdate {
 		t.Fatal("legacy state without autoCheckUpdate should default AutoCheckUpdate to true")
 	}
 
 	if _, err := s.UpdateSettings(func(st *model.AppSettings) {
 		st.AutoCheckUpdate = false
+		st.SmartMode.FastFailover = false
 		st.DismissedUpdateVersion = "0.2.8"
 	}); err != nil {
 		t.Fatal(err)
@@ -154,6 +158,9 @@ func TestOpenDefaultsAutoCheckUpdateTrueForLegacyStore(t *testing.T) {
 	reopened, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if reopened.Settings().SmartMode.FastFailover {
+		t.Fatal("explicit fastFailover=false was overwritten on reopen")
 	}
 	if reopened.Settings().AutoCheckUpdate {
 		t.Fatal("explicit autoCheckUpdate=false was overwritten on reopen")

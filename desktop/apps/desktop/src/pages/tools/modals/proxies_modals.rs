@@ -3003,3 +3003,203 @@ pub(super) fn view_group_editor_modal(
         layer,
     );
 }
+
+pub(super) fn view_smart_settings(
+    state: &HacAppState,
+    draft: &hacbox_core_client::SmartModeSettings,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let mut body = vec![
+        text(s.smart_note)
+            .font(theme.ty.caption)
+            .color(theme.tokens.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    let mut cfg = draft.clone();
+    let mut invalid = None;
+    for (key, label, checked) in [
+        ("smart-enable", s.smart_mode_title, draft.enabled),
+        ("smart-sticky", s.smart_sticky, draft.sticky_session),
+        ("smart-fast", s.smart_fast, draft.fast_failover),
+        ("smart-exclude", s.smart_exclude, draft.exclude_info_nodes),
+    ] {
+        if !draft.enabled && key != "smart-enable" {
+            continue;
+        }
+        body.push(prism_switch_row(
+            theme,
+            key,
+            None,
+            label,
+            None,
+            checked,
+            false,
+            move |st: &mut HacAppState| {
+                if let ActiveModal::SmartSettings(d) = &mut st.modal {
+                    match key {
+                        "smart-enable" => d.enabled = !d.enabled,
+                        "smart-sticky" => d.sticky_session = !d.sticky_session,
+                        "smart-fast" => d.fast_failover = !d.fast_failover,
+                        _ => d.exclude_info_nodes = !d.exclude_info_nodes,
+                    }
+                }
+            },
+        ));
+    }
+    if draft.enabled {
+        let choices = [
+            ("balanced", s.smart_balanced),
+            ("low_latency", s.smart_latency),
+            ("stability", s.smart_stability),
+            ("throughput", s.smart_throughput),
+            ("custom", s.smart_custom),
+        ]
+        .map(|(id, label)| PrismSelectOption::new(id, label));
+        body.push(prism_select(
+            theme,
+            "smart-strategy",
+            s.smart_strategy,
+            &choices,
+            &draft.strategy,
+            state.is_popover_open("smart-strategy"),
+            false,
+            Placement::BottomStart,
+            |st: &mut HacAppState| st.toggle_popover("smart-strategy"),
+            |st: &mut HacAppState, value: &str| {
+                if let ActiveModal::SmartSettings(d) = &mut st.modal {
+                    d.strategy = value.to_owned()
+                }
+            },
+            |st: &mut HacAppState| st.close_popover(),
+            layer,
+        ));
+        let labels = [
+            s.smart_latency_weight,
+            s.smart_stability_weight,
+            s.smart_throughput_weight,
+            s.smart_ttl,
+            s.smart_tolerance,
+            s.smart_interval,
+            s.smart_include_regex,
+            s.smart_exclude_regex,
+            s.smart_priority,
+        ];
+        for (i, label) in labels.into_iter().enumerate() {
+            if (i < 3 && draft.strategy != "custom") || (i == 3 && !draft.sticky_session) {
+                continue;
+            }
+            let edit = &state.modal_edits.smart[i];
+            let raw = edit.text.trim();
+            match i {
+                6 => cfg.include_regex = raw.to_owned(),
+                7 => cfg.exclude_regex = raw.to_owned(),
+                8 => cfg.priority_rules = raw.to_owned(),
+                _ => {
+                    let minimum = match i {
+                        3 => 1,
+                        5 => 15,
+                        _ => 0,
+                    };
+                    if let Ok(n) = raw.parse::<i32>()
+                        && n >= minimum
+                    {
+                        match i {
+                            0 => cfg.latency_weight = n,
+                            1 => cfg.stability_weight = n,
+                            2 => cfg.throughput_weight = n,
+                            3 => cfg.sticky_ttl_sec = n,
+                            4 => cfg.tolerance_ms = n,
+                            _ => cfg.probe_interval_sec = n,
+                        }
+                    } else {
+                        invalid = Some(format!("{label} ≥ {minimum}"));
+                    }
+                }
+            }
+            let key = format!("smart-field-{i}");
+            let mut spec = TextFieldSpec::new(&key, label);
+            if i == 8 {
+                spec = spec
+                    .placeholder("HK-IPLC:2;HK:1.2;JP:0.8")
+                    .hint(s.smart_priority_hint)
+                    .mono();
+            }
+            body.push(labeled_text_input(
+                theme,
+                &spec,
+                edit,
+                move |st: &mut HacAppState| &mut st.modal_edits.smart[i],
+            ));
+        }
+    }
+    if cfg.enabled
+        && cfg.strategy == "custom"
+        && cfg.latency_weight == 0
+        && cfg.stability_weight == 0
+        && cfg.throughput_weight == 0
+    {
+        invalid = Some(format!(
+            "{} + {} + {} > 0",
+            s.smart_latency_weight, s.smart_stability_weight, s.smart_throughput_weight
+        ));
+    }
+    if let Some(warn) = &invalid {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Danger,
+            None,
+            warn,
+            None,
+        ));
+    }
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "smart-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "smart-save",
+            s.save,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            invalid.is_some(),
+            move |st: &mut HacAppState| {
+                let mut settings = st.settings.clone();
+                let was_active = settings.smart_mode.active;
+                let group = settings.smart_mode.active_group_id;
+                settings.smart_mode = cfg.clone();
+                settings.smart_mode.active = cfg.enabled && was_active;
+                settings.smart_mode.active_group_id =
+                    if settings.smart_mode.active { group } else { 0 };
+                st.dispatch(AppCommand::SaveSettings {
+                    settings: Box::new(settings),
+                    fields: vec!["smartMode".into()],
+                    reload_if_running: was_active,
+                });
+                st.close_modal();
+            },
+        ),
+    ];
+    prism_modal_sheet(
+        theme,
+        "smart-modal",
+        s.smart_mode_title,
+        None,
+        510.,
+        Some(680.),
+        body,
+        footer,
+        layer,
+    );
+}

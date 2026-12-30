@@ -989,6 +989,7 @@ pub enum ActiveModal {
     #[default]
     None,
     QrImport(QrImportDraft),
+    SmartSettings(hacbox_core_client::SmartModeSettings),
     NodeEditor(NodeEditorDraft),
     ChainEditor(ChainEditorDraft),
     ImportDialog(ImportDraft),
@@ -1316,6 +1317,7 @@ impl Default for ToolUiState {
 /// Persistent `TextEdit` scratchpads bound to `ActiveModal` forms so focus & IME state survive frames.
 #[derive(Default)]
 pub struct ModalEdits {
+    pub smart: Vec<TextEdit>,
     // NodeEditor
     pub node_name: TextEdit,
     pub node_server: TextEdit,
@@ -1552,6 +1554,8 @@ pub struct HacAppState {
     pub proxy_grid_columns: usize,
     /// Each policy origin has its own accordion. An empty set means explicitly collapsed.
     pub expanded_policy_groups: BTreeMap<i64, HashSet<String>>,
+    /// True while inline policy group reorder controls are active in Policy Group Mode.
+    pub policy_reorder_mode: bool,
     /// Expanded subscription cards on Profiles page (default collapsed to align with local groups).
     pub expanded_profile_groups: HashSet<i64>,
     pub(crate) policy_projection: crate::pages::core_pages::PolicyProjectionCache,
@@ -1633,6 +1637,8 @@ pub struct HacAppState {
     pub proxy_search: String,
     pub proxy_search_edit: TextEdit,
     pub proxy_group_filter: i64,
+    pub locate_pending: bool,
+    pub locate_flash: Option<(String, std::time::Instant)>,
     pub proxy_sort_local: Option<String>,
     pub testing_profile_ids: HashSet<i64>,
     pub testing_groups: HashSet<String>,
@@ -1800,6 +1806,7 @@ impl HacAppState {
             active_popover: None,
             proxy_grid_columns: 0,
             expanded_policy_groups: BTreeMap::new(),
+            policy_reorder_mode: false,
             expanded_profile_groups: HashSet::new(),
             policy_projection: Default::default(),
             toasts: ToastQueue::default(),
@@ -1871,6 +1878,8 @@ impl HacAppState {
             proxy_search: String::new(),
             proxy_search_edit: TextEdit::default(),
             proxy_group_filter: 0,
+            locate_pending: false,
+            locate_flash: None,
             proxy_sort_local: None,
             testing_profile_ids: HashSet::new(),
             testing_groups: HashSet::new(),
@@ -2161,6 +2170,7 @@ impl HacAppState {
         if self.page == next {
             return;
         }
+        self.policy_reorder_mode = false;
         if self.page == NavPage::Connections {
             self.dispatch(AppCommand::ConnectionsVisibilityChanged(false));
             self.connections.clear();
@@ -2367,6 +2377,18 @@ impl HacAppState {
         .then_some(id)
     }
 
+    /// Count of distinct visible persisted policy groups in the currently active policy scope.
+    pub fn visible_scoped_policy_group_count(&self) -> usize {
+        let active = self.active_outbound_group_id();
+        let origin = self.policy_origin_for_group(active).unwrap_or_default();
+        let mut seen = HashSet::new();
+        self.policy_groups
+            .iter()
+            .filter(|pg| pg.origin_group_id.unwrap_or_default() == origin && !pg.hidden)
+            .filter(|pg| seen.insert(pg.tag.as_str()))
+            .count()
+    }
+
     /// Resolves the currently viewed Proxies group tab (auto-falling back to active outbound group
     /// or `groups[0]` when `proxy_group_filter` is `0` or stale — no synthetic "All" tab).
     pub fn effective_proxy_group_id(&self) -> i64 {
@@ -2440,6 +2462,12 @@ impl HacAppState {
         }
         if let Some(pg) = snap.policy_groups {
             self.policy_groups = pg;
+        }
+        if self.policy_reorder_mode
+            && (!self.settings.policy_groups_enabled.unwrap_or(false)
+                || self.visible_scoped_policy_group_count() < 2)
+        {
+            self.policy_reorder_mode = false;
         }
         if snap.status.state == CoreState::Stopped {
             self.set_runtime_groups(Vec::new());
@@ -2949,6 +2977,7 @@ impl HacAppState {
                 self.modal_edits.mode_guide_tab = 0;
             }
             ActiveModal::None
+            | ActiveModal::SmartSettings(_)
             | ActiveModal::QrImport(_)
             | ActiveModal::QuickRoute(_)
             | ActiveModal::ConfigPreview(_)
@@ -2976,6 +3005,72 @@ impl HacAppState {
             camera_error: None,
             camera_session: 0,
         });
+    }
+
+    pub(crate) fn expire_locate_flash(&mut self, now: std::time::Instant, tx: &mut Tx) -> bool {
+        let Some((_, until)) = self.locate_flash.as_ref() else {
+            return false;
+        };
+        if *until <= now {
+            self.locate_flash = None;
+            return true;
+        }
+        tx.wake_after(until.saturating_duration_since(now));
+        false
+    }
+
+    pub fn smart_active(&self) -> bool {
+        let cfg = &self.settings.smart_mode;
+        cfg.enabled
+            && cfg.active
+            && cfg.active_group_id == self.active_outbound_group_id()
+            && !self.settings.policy_groups_enabled.unwrap_or(false)
+            && !self
+                .settings
+                .outbound_mode
+                .trim()
+                .eq_ignore_ascii_case("DIRECT")
+    }
+
+    pub fn smart_target(&self) -> Option<(&ProxyProfile, i64)> {
+        if !self.smart_active() || !self.is_running() {
+            return None;
+        }
+        let group = self
+            .runtime_groups
+            .iter()
+            .find(|g| g.tag == "proxy" && g.group_type == "smart")?;
+        let id = group.resolved.strip_prefix("node_")?.parse::<i64>().ok()?;
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| (p, group.delay_ms))
+    }
+
+    pub fn smart_title(&self) -> String {
+        self.smart_target()
+            .map(|(p, _)| format!("Smart {}", p.name))
+            .unwrap_or_else(|| "Smart".into())
+    }
+
+    pub fn open_smart_settings(&mut self) {
+        self.close_popover();
+        let cfg = self.settings.smart_mode.clone();
+        self.modal_edits.smart = [
+            cfg.latency_weight.to_string(),
+            cfg.stability_weight.to_string(),
+            cfg.throughput_weight.to_string(),
+            cfg.sticky_ttl_sec.to_string(),
+            cfg.tolerance_ms.to_string(),
+            cfg.probe_interval_sec.to_string(),
+            cfg.include_regex.clone(),
+            cfg.exclude_regex.clone(),
+            cfg.priority_rules.clone(),
+        ]
+        .into_iter()
+        .map(TextEdit::new)
+        .collect();
+        self.modal = ActiveModal::SmartSettings(cfg);
     }
 
     pub fn open_node_editor(&mut self, draft: NodeEditorDraft) {

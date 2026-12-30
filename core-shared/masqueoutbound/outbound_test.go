@@ -1009,12 +1009,12 @@ func testPendingHeaders(t *testing.T, started <-chan struct{}, port int, pub, tr
 	out, _ := clientBox.Outbound().Outbound("pending")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.10", 8080))
+		result <- err
+	}()
 	for i := 0; i < 2; i++ {
-		result := make(chan error, 1)
-		go func() {
-			_, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.10", 8080))
-			result <- err
-		}()
 		select {
 		case <-started:
 		case err := <-result:
@@ -1024,17 +1024,16 @@ func testPendingHeaders(t *testing.T, started <-chan struct{}, port int, pub, tr
 		}
 		if i == 0 {
 			out.(interface{ InterfaceUpdated(context.Context) }).InterfaceUpdated(ctx)
-		} else {
-			_ = out.(io.Closer).Close()
 		}
-		select {
-		case err := <-result:
-			if err == nil {
-				t.Fatal("stale connection published")
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("header read was not interrupted")
+	}
+	_ = out.(io.Closer).Close()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("stale connection published")
 		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("close did not interrupt handshake")
 	}
 }
 
@@ -1063,7 +1062,8 @@ func (c *dropFirstQUIC) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 }
 
-func TestColdStartRetryAndDestinationDNS(t *testing.T) {
+func newColdStartOutbound(t *testing.T) (N.Dialer, *dropFirstQUIC) {
+	t.Helper()
 	key, _, _ := generateECDSAPair(t)
 	_, pub, cert := generateECDSAPair(t)
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -1087,6 +1087,11 @@ func TestColdStartRetryAndDestinationDNS(t *testing.T) {
 		}},
 	})
 	out, _ := client.Outbound().Outbound("cold")
+	return out, drop
+}
+
+func TestColdStartRetryAndDestinationDNS(t *testing.T) {
+	out, drop := newColdStartOutbound(t)
 	ctx, cancel := context.WithTimeout(context.Background(), C.DNSTimeout)
 	defer cancel()
 	dst := M.ParseSocksaddrHostPort("echo.example", 5353)
@@ -1124,5 +1129,45 @@ func TestColdStartRetryAndDestinationDNS(t *testing.T) {
 	data := make([]byte, 64)
 	if n, err := conn.Read(data); err != nil || string(data[:n]) != "first" {
 		t.Fatalf("echo after retry: %v", err)
+	}
+}
+
+func TestConcurrentInterfaceResetDuringColdStart(t *testing.T) {
+	out, drop := newColdStartOutbound(t)
+	ctx, cancel := context.WithTimeout(context.Background(), C.DNSTimeout)
+	defer cancel()
+	dst := M.ParseSocksaddrHostPort("echo.example", 5353)
+
+	const n = 12
+	done := make(chan error, n)
+	for range n {
+		go func() {
+			c, err := out.DialContext(ctx, N.NetworkUDP, dst)
+			if c != nil {
+				c.Close()
+			}
+			done <- err
+		}()
+	}
+	select {
+	case <-drop.seen:
+	case <-ctx.Done():
+		t.Fatal("initial handshake not reached")
+	}
+	short, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	if _, err := out.DialContext(short, N.NetworkUDP, dst); err == nil || short.Err() == nil {
+		t.Fatal("deadline ignored")
+	}
+	out.(interface{ InterfaceUpdated(context.Context) }).InterfaceUpdated(ctx)
+	for range n {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 }

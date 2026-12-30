@@ -1337,6 +1337,183 @@ pub(super) fn view_policy_group_modal(
         return;
     }
 
+    // Sub-view 3: Reorder Explicit Members (`draft.member_refs`)
+    if draft.sub_view == 3 {
+        let total = draft.member_refs.len();
+        let mut member_rows: Vec<El> = Vec::with_capacity(total);
+        for (idx, raw_ref) in draft.member_refs.iter().enumerate() {
+            let trimmed = raw_ref.trim();
+            let (display_name, badge_label, badge_accent) =
+                if trimmed.eq_ignore_ascii_case("direct") {
+                    (
+                        s.outbound_direct.to_string(),
+                        s.pg_member_direct.to_string(),
+                        Some(t.green),
+                    )
+                } else if trimmed.eq_ignore_ascii_case("block")
+                    || trimmed.eq_ignore_ascii_case("reject")
+                {
+                    (
+                        s.outbound_block.to_string(),
+                        s.pg_member_block.to_string(),
+                        Some(t.red),
+                    )
+                } else if let Some(pg_tag) = trimmed.strip_prefix("pg:") {
+                    (
+                        pg_tag.trim().to_string(),
+                        s.pg_member_group.to_string(),
+                        Some(t.primary),
+                    )
+                } else if let Some(pid_str) = trimmed
+                    .strip_prefix("node:")
+                    .or_else(|| trimmed.strip_prefix("node_"))
+                    && let Ok(pid) = pid_str.trim().parse::<i64>()
+                    && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
+                {
+                    (p.name.clone(), protocol_short_tag(&p.protocol), None)
+                } else {
+                    (trimmed.to_string(), String::new(), None)
+                };
+
+            let mut left = row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(10.0)
+                .child(
+                    el().size(22.0, 22.0)
+                        .radius(11.0)
+                        .fill(t.block)
+                        .center()
+                        .child(
+                            text(format!("{}", idx + 1))
+                                .font(theme.ty.mono_sm)
+                                .color(t.text_muted),
+                        ),
+                )
+                .child(
+                    flag_text_inline(theme, &display_name, theme.ty.row_title, t.text, 18.0, 12.0)
+                        .grow(1.0),
+                );
+            if !badge_label.is_empty() {
+                left = left.child(tiny_tag_pill(theme, badge_label, badge_accent));
+            }
+
+            let controls = row()
+                .center_y()
+                .gap(4.0)
+                .child(prism_top_icon_button(
+                    theme,
+                    format!("modal-pg-member-up-{idx}"),
+                    HacGlyph::ArrowUp,
+                    s.move_up,
+                    false,
+                    idx == 0,
+                    move |st: &mut HacAppState| {
+                        if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal
+                            && idx > 0
+                            && idx < d.member_refs.len()
+                        {
+                            d.member_refs.swap(idx, idx - 1);
+                            d.source_touched = true;
+                        }
+                    },
+                ))
+                .child(prism_top_icon_button(
+                    theme,
+                    format!("modal-pg-member-down-{idx}"),
+                    HacGlyph::ArrowDown,
+                    s.move_down,
+                    false,
+                    idx + 1 >= total,
+                    move |st: &mut HacAppState| {
+                        if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal
+                            && idx + 1 < d.member_refs.len()
+                        {
+                            d.member_refs.swap(idx, idx + 1);
+                            d.source_touched = true;
+                        }
+                    },
+                ))
+                .child(prism_top_icon_button(
+                    theme,
+                    format!("modal-pg-member-del-{idx}"),
+                    HacGlyph::Close,
+                    s.delete,
+                    false,
+                    false,
+                    move |st: &mut HacAppState| {
+                        if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal
+                            && idx < d.member_refs.len()
+                        {
+                            d.member_refs.remove(idx);
+                            d.source_touched = true;
+                        }
+                    },
+                ));
+
+            member_rows.push(
+                row()
+                    .key(format!("modal-pg-member-row-{idx}"))
+                    .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(left)
+                    .child(controls),
+            );
+        }
+
+        let body = vec![
+            subview_back_header(
+                theme,
+                "modal-pg-order-back",
+                back_label,
+                s.pg_member_order,
+                |st: &mut HacAppState| {
+                    if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        d.sub_view = 0;
+                    }
+                },
+            )
+            .key("modal-pg-order-header"),
+            if member_rows.is_empty() {
+                empty_state(theme, s.no_nodes_yet, "", None).key("modal-pg-order-empty")
+            } else {
+                prism_modal_form_group(theme, member_rows).key("modal-pg-order-list")
+            },
+        ];
+
+        prism_modal_sheet(
+            theme,
+            "modal-policy-group",
+            title,
+            None,
+            560.0,
+            Some(620.0),
+            body,
+            vec![prism_pill_button(
+                theme,
+                "modal-pg-order-done",
+                s.done,
+                Some(HacGlyph::Check),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Md,
+                false,
+                |st: &mut HacAppState| {
+                    if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        d.sub_view = 0;
+                    }
+                },
+            )],
+            layer,
+        );
+        return;
+    }
+
     // Main Form (sub_view == 0)
     let type_idx = match draft.group_type.trim().to_ascii_lowercase().as_str() {
         "urltest" => 1,
@@ -1380,10 +1557,12 @@ pub(super) fn view_policy_group_modal(
     let fmt_src = |base: &str, count: usize, show_zero: bool| -> String {
         if !show_zero && count == 0 {
             base.to_string()
-        } else if is_en {
-            format!("{base} · {count}")
         } else {
-            format!("{base} · {count} 个")
+            match s.locale {
+                ResolvedLocale::En => format!("{base} {count}"),
+                ResolvedLocale::ZhTw => format!("{base} {count} 個"),
+                ResolvedLocale::ZhCn => format!("{base} {count} 个"),
+            }
         }
     };
     let source_options = vec![
@@ -1587,6 +1766,22 @@ pub(super) fn view_policy_group_modal(
             }
         },
     ));
+    if draft.member_refs.len() >= 2 {
+        let member_order_val = s.member_count(draft.member_refs.len());
+        nav_rows.push(prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new("modal-pg-open-member-order", s.pg_member_order)
+                .glyph(HacGlyph::Sort)
+                .value_text(&member_order_val)
+                .show_chevron(true),
+            None,
+            |st: &mut HacAppState| {
+                if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                    d.sub_view = 3;
+                }
+            },
+        ));
+    }
     body.push(prism_modal_form_group(theme, nav_rows));
 
     // Include Outbounds toggle chips (direct, block, other Policy Groups)

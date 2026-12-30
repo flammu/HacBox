@@ -452,6 +452,27 @@ fn mounted(rt: &Runtime<HacAppState>) -> (usize, usize) {
 }
 
 #[test]
+fn locate_expands_observed_group_and_scrolls_to_its_selected_member() {
+    let (mut state, rx) = fixture(1500, 3);
+    state.policy_groups[2].selected = "node:1430".into();
+    state.egress_target_group_tag = "Pool3".into();
+    let mut rt = Runtime::new(state, view, (1200.0, 760.0), Env::new(false, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    let key = "pg-cand-Pool3-node_1430";
+    assert!(rt.find(key).is_none());
+    rt.update(|st, _| super::super::proxies::locate_current_node(st, true));
+    for _ in 0..18 {
+        rt.frame(0.05);
+    }
+    let (_, y) = rt.find(key).expect("selected candidate in virtual grid");
+    assert!((0.0..760.0).contains(&y), "candidate y={y}");
+    assert!(rx.try_recv().is_err());
+    assert_keyed(&rt);
+    mounted(&rt);
+}
+
+#[test]
 fn policy_grid_1500_nodes_by_20_groups_mounts_only_visible_rows() {
     for online in [false, true] {
         check_large_grid(online);
@@ -779,4 +800,323 @@ fn policy_draft_round_trips_mcp_members_and_does_not_rebind_generic_routes() {
     assert!(!edits[1].bind);
     draft.member_refs.clear();
     assert!(!draft.can_save());
+}
+
+#[test]
+fn hide_timeout_nodes_filters_only_non_active_non_testing_leaves_and_counts_hidden() {
+    let (mut state, rx) = fixture(5, 2);
+    state.settings.language = "zh-CN".into();
+    state.settings.hide_timeout_nodes = Some(true);
+    // Node 1: timed out, selected in Pool1 -> MUST stay visible in Pool1, hidden in Pool2
+    // Node 2: timed out, not selected, not testing -> HIDDEN in both (counted once in total!)
+    // Node 3: timed out, currently testing -> MUST stay visible
+    // Node 4: untested (-1) -> MUST stay visible
+    // Node 5: reachable (64ms) -> MUST stay visible
+    state.profiles[0].latency_ms = 0;
+    state.profiles[1].latency_ms = 0;
+    state.profiles[2].latency_ms = 0;
+    state.profiles[3].latency_ms = -1;
+    state.profiles[4].latency_ms = 64;
+    state.testing_profile_ids.insert(3);
+
+    state.policy_groups[0].selected = "node:1".into();
+    state.policy_groups[0].member_refs = vec!["direct".into(), "block".into(), "pg:Pool2".into()];
+    state.policy_groups[1].selected = "node:5".into();
+    state.policy_groups[1].member_refs = vec![];
+
+    let proj = resolve(&state);
+    assert_eq!(proj.sections.len(), 2);
+    let pool1_members: Vec<_> = (0..proj.sections[0].count(&state))
+        .map(|i| proj.sections[0].member(&state, i).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        pool1_members,
+        [
+            "direct", "block", "Pool2", "node_1", "node_3", "node_4", "node_5"
+        ]
+    );
+    assert_eq!(proj.sections[0].hidden_timeout_count, 1);
+
+    let pool2_members: Vec<_> = (0..proj.sections[1].count(&state))
+        .map(|i| proj.sections[1].member(&state, i).unwrap().to_string())
+        .collect();
+    assert_eq!(pool2_members, ["node_3", "node_4", "node_5"]);
+    assert_eq!(proj.sections[1].hidden_timeout_count, 2);
+    // Unique timed-out hidden profiles across both sections: {1, 2} -> 2 (not 1 + 2 = 3).
+    assert_eq!(proj.total_hidden_timeout, 2);
+
+    // Offline probe MUST still include hidden timed-out leaves so re-probing can recover them!
+    let probe_ids = proj.offline_probe_ids(&state, Scope::new(&state), "Pool2");
+    assert_eq!(probe_ids, [1, 2, 3, 4, 5]);
+
+    // Online runtime delays + pending probe supersede cached latencies cleanly.
+    state.set_runtime_groups(vec![
+        OutboundGroupSnapshot {
+            tag: "Pool1".into(),
+            group_type: "selector".into(),
+            selected: "node_1".into(),
+            resolved: "node_1".into(),
+            selectable: true,
+            all: vec![
+                "direct".into(),
+                "Pool2".into(),
+                "node_1".into(),
+                "node_2".into(),
+                "node_3".into(),
+                "node_5".into(),
+            ],
+            delays: Some(
+                [
+                    ("node_1".into(), 0),
+                    ("node_2".into(), 0),
+                    ("node_3".into(), 0),
+                    ("node_5".into(), 88),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        },
+        OutboundGroupSnapshot {
+            tag: "Pool2".into(),
+            group_type: "selector".into(),
+            selected: String::new(),
+            selectable: true,
+            all: vec!["node_2".into()],
+            delays: Some([("node_2".into(), 0)].into()),
+            ..Default::default()
+        },
+    ]);
+    state
+        .expanded_policy_groups
+        .insert(0, HashSet::from(["Pool1".into(), "Pool2".into()]));
+
+    let mut rt = Runtime::new(state, view, (1200.0, 760.0), Env::new(false, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    assert_keyed(&rt);
+
+    assert!(rt.find("pg-hidden-timeout-banner").is_some());
+    assert!(rt.find("pg-cand-Pool1-node_1").is_some());
+    assert!(rt.find("pg-cand-Pool1-node_2").is_none());
+    assert!(rt.find("pg-cand-Pool1-node_3").is_some());
+    assert!(rt.find("pg-cand-Pool1-direct").is_some());
+    assert!(rt.find("pg-cand-Pool1-Pool2").is_some());
+    // Pool2 has all members hidden -> shows hidden hint + unhide button, zero middle dots!
+    assert!(rt.find("pg-empty-Pool2").is_some());
+    assert!(rt.find("pg-empty-unhide-Pool2").is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "已隐藏 1 个超时节点"));
+    assert!(!texts.iter().any(|t| t.contains('·')));
+
+    rt.capture_subtree_pixels("policy-test-root")
+        .expect("CpuFirst::Only with hidden timeout banner");
+
+    // Clicking unhide banner restores all timed-out candidates and persists hideTimeoutNodes=false.
+    click(&mut rt, "pg-unhide-timeout");
+    assert_eq!(rt.state.settings.hide_timeout_nodes, Some(false));
+    assert!(rt.find("pg-hidden-timeout-banner").is_none());
+    assert!(rt.find("pg-cand-Pool1-node_2").is_some());
+    assert!(rt.find("pg-cand-Pool2-node_2").is_some());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppCommand::SaveSettings {
+            ref fields,
+            reload_if_running: false,
+            ..
+        }) if fields.iter().any(|f| f == "hideTimeoutNodes")
+    ));
+}
+
+#[test]
+fn policy_reorder_mode_and_group_menu_dispatch_scoped_reorder_preserving_hidden() {
+    let (mut state, rx) = fixture(2, 3);
+    state.settings.language = "zh-CN".into();
+    state.settings.policy_groups_enabled = Some(true);
+    state.policy_groups[0].order_index = 0; // id=1, Pool1 (visible)
+    state.policy_groups[1].order_index = 1;
+    state.policy_groups[1].hidden = true; // id=2, Pool2 (hidden)
+    state.policy_groups[2].order_index = 2; // id=3, Pool3 (visible)
+    // Group in a different origin scope must NEVER be included in scoped reorder payload.
+    state.policy_groups.push(PolicyGroup {
+        id: 99,
+        tag: "ForeignPool".into(),
+        origin_group_id: Some(777),
+        order_index: 0,
+        ..Default::default()
+    });
+    state.policy_reorder_mode = true;
+
+    let mut rt = Runtime::new(state, view, (1200.0, 760.0), Env::new(false, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    assert_keyed(&rt);
+
+    assert!(rt.find("pg-reorder-banner").is_some());
+    assert!(rt.find("pg-primary-badge-Pool1").is_some());
+    assert!(rt.find("pg-primary-badge-Pool3").is_none());
+    assert!(rt.find("pg-reorder-up-1").is_some());
+    assert!(rt.find("pg-reorder-down-1").is_some());
+    rt.capture_subtree_pixels("policy-test-root")
+        .expect("CpuFirst::Only in policy reorder mode");
+
+    // Inline Down on Pool1 swaps visible slots 0 and 1 while preserving hidden id=2 in place.
+    click(&mut rt, "pg-reorder-down-1");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppCommand::ReorderPolicyGroups(ref ids)) if ids == &[3, 2, 1]
+    ));
+    assert!(rt.find("pg-primary-badge-Pool3").is_some());
+    assert!(rt.find("pg-primary-badge-Pool1").is_none());
+
+    // Group menu Up on Pool1 moves it back to index 0.
+    click(&mut rt, "pg-more-Pool1");
+    assert!(rt.find("pg-menu-up-1").is_some());
+    assert!(rt.find("pg-menu-down-1").is_none());
+    click(&mut rt, "pg-menu-up-1");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppCommand::ReorderPolicyGroups(ref ids)) if ids == &[1, 2, 3]
+    ));
+    assert!(rt.find("pg-primary-badge-Pool1").is_some());
+
+    // Done button exits reorder mode cleanly.
+    click(&mut rt, "pg-reorder-done");
+    assert!(!rt.state.policy_reorder_mode);
+    assert!(rt.find("pg-reorder-banner").is_none());
+    assert!(rt.find("pg-reorder-down-1").is_none());
+
+    // Page switch and snapshot with <2 visible scoped groups both reset policy_reorder_mode.
+    rt.update(|s, _| {
+        s.page = crate::app_state::NavPage::PolicyGroups;
+        s.policy_reorder_mode = true;
+        s.navigate(crate::app_state::NavPage::Dashboard);
+    });
+    assert!(!rt.state.policy_reorder_mode);
+
+    rt.update(|s, _| {
+        s.policy_reorder_mode = true;
+        let mut snap = hacbox_core_client::StateSnapshot::default();
+        snap.settings.policy_groups_enabled = Some(true);
+        snap.policy_groups = Some(vec![PolicyGroup {
+            id: 1,
+            tag: "OnlyOne".into(),
+            ..Default::default()
+        }]);
+        s.apply_snapshot(snap);
+    });
+    assert!(!rt.state.policy_reorder_mode);
+}
+
+#[test]
+fn policy_group_modal_member_order_subview_reorders_and_removes_member_refs() {
+    let (mut state, _rx) = fixture(2, 2);
+    state.settings.language = "zh-CN".into();
+    state.page = crate::app_state::NavPage::PolicyGroups;
+    state.policy_groups[0].member_refs = vec!["node:1".into()];
+
+    let draft = PolicyGroupDraft::from_policy_group(&state.policy_groups[0], &state.rules);
+    state.open_policy_group_editor(draft);
+
+    let mut rt = Runtime::new(
+        state,
+        crate::view_shell,
+        (1200.0, 760.0),
+        Env::new(false, 1.0),
+    );
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    // Fewer than 2 members -> Member Order row stays hidden.
+    assert!(rt.find("modal-pg-open-member-order").is_none());
+
+    // Add 2 more members -> Member Order row appears and opens sub_view == 3.
+    rt.update(|s, _| {
+        if let crate::app_state::ActiveModal::PolicyGroupEditor(ref mut d) = s.modal {
+            d.member_refs = vec!["node:1".into(), "pg:Pool2".into(), "direct".into()];
+        }
+    });
+    rt.frame(0.05);
+    assert!(rt.find("modal-pg-open-member-order").is_some());
+    click(&mut rt, "modal-pg-open-member-order");
+    if let crate::app_state::ActiveModal::PolicyGroupEditor(ref d) = rt.state.modal {
+        assert_eq!(d.sub_view, 3);
+    } else {
+        panic!("expected PolicyGroupEditor modal");
+    }
+    rt.capture_subtree_pixels("kit-root")
+        .expect("PolicyGroupEditor sub_view == 3 must pass CpuFirst::Only");
+
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "Node-1"));
+    assert!(texts.iter().any(|t| t == "Pool2"));
+    assert!(texts.iter().any(|t| t == "直连"));
+
+    // Move index 0 down -> ["pg:Pool2", "node:1", "direct"]
+    click(&mut rt, "modal-pg-member-down-0");
+    // Move index 2 up -> ["pg:Pool2", "direct", "node:1"]
+    click(&mut rt, "modal-pg-member-up-2");
+    if let crate::app_state::ActiveModal::PolicyGroupEditor(ref d) = rt.state.modal {
+        assert_eq!(d.member_refs, ["pg:Pool2", "direct", "node:1"]);
+    }
+
+    // Remove index 0 -> ["direct", "node:1"]
+    click(&mut rt, "modal-pg-member-del-0");
+    if let crate::app_state::ActiveModal::PolicyGroupEditor(ref d) = rt.state.modal {
+        assert_eq!(d.member_refs, ["direct", "node:1"]);
+    }
+
+    click(&mut rt, "modal-pg-order-done");
+    if let crate::app_state::ActiveModal::PolicyGroupEditor(ref d) = rt.state.modal {
+        assert_eq!(d.sub_view, 0);
+        assert_eq!(d.member_refs, ["direct", "node:1"]);
+    }
+}
+
+#[test]
+fn policy_candidate_cards_align_top_and_bottom_rows_across_mixed_row() {
+    let (mut state, _rx) = fixture(1, 1);
+    state.settings.language = "zh-CN".into();
+    state.policy_groups[0].include_all_nodes = false;
+    state.policy_groups[0].member_refs = vec!["direct".into(), "node:1".into()];
+    state.profiles[0].latency_ms = 42;
+
+    let mut rt = Runtime::new(state, view, (920.0, 640.0), Env::new(false, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    assert_keyed(&rt);
+
+    let rect_of = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    };
+
+    let direct_card = rect_of("pg-cand-Pool1-direct");
+    let node_card = rect_of("pg-cand-Pool1-node_1");
+    assert!((direct_card[1] - node_card[1]).abs() < 0.5);
+    assert!((direct_card[3] - node_card[3]).abs() < 0.5);
+
+    let direct_top = rect_of("pg-top-Pool1-direct");
+    let node_top = rect_of("pg-top-Pool1-node_1");
+    assert!(
+        direct_top[3] >= 24.0 - 0.5 && node_top[3] >= 24.0 - 0.5,
+        "expected row_top min_h(24.0): direct={direct_top:?} node={node_top:?}"
+    );
+    assert!(
+        (direct_top[1] - node_top[1]).abs() < 0.5 && (direct_top[3] - node_top[3]).abs() < 0.5,
+        "mixed-row top baseline drift: direct={direct_top:?} node={node_top:?}"
+    );
+
+    let direct_bottom = rect_of("pg-bottom-Pool1-direct");
+    let node_bottom = rect_of("pg-bottom-Pool1-node_1");
+    assert!(
+        direct_bottom[3] >= 20.0 - 0.5 && node_bottom[3] >= 20.0 - 0.5,
+        "expected row_bottom min_h(20.0): direct={direct_bottom:?} node={node_bottom:?}"
+    );
+    assert!(
+        (direct_bottom[1] - node_bottom[1]).abs() < 0.5
+            && (direct_bottom[3] - node_bottom[3]).abs() < 0.5,
+        "mixed-row bottom baseline drift: direct={direct_bottom:?} node={node_bottom:?}"
+    );
 }

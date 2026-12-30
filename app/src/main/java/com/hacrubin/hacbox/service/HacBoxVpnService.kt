@@ -67,6 +67,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -102,6 +103,9 @@ internal fun rollbackRuntimeSelection(
         current.copy(outboundMode = previous.outboundMode)
     } else current
     if (current.lastAppliedSyncTxId != previous.lastAppliedSyncTxId) return next
+    if (current.smartMode == attempted.smartMode && previous.smartMode != attempted.smartMode) {
+        next = next.copy(smartMode = previous.smartMode)
+    }
     if (current.overrideJson == attempted.overrideJson && previous.overrideJson != attempted.overrideJson) {
         val valid = runCatching { forEachOverrideNode(previous.overrideJson) { check(it in nodeGroups) } }
         if (valid.isSuccess) next = next.copy(overrideJson = previous.overrideJson)
@@ -130,6 +134,130 @@ internal suspend inline fun Mutex.publishCoreSnapshot(
     withLock { publish() }
     val after = generation()
     if (after > 0 && after != before) onNewGeneration()
+}
+
+internal data class EffectiveRuntimeFingerprint(
+    val canonicalConfigSha256Hex: String,
+    val serviceMode: ServiceMode,
+    val tunMtu: Int,
+    val tunInet4: String,
+    val tunInet6: String,
+    val tunIpv6Enabled: Boolean,
+    val tunIpv6DnsOnly: Boolean,
+    val allowBypassVpn: Boolean,
+    val bypassLan: Boolean,
+    val bypassLanCidrs: String,
+    val bypassLanTailscale: Boolean,
+    val appendHttpProxy: Boolean,
+    val appendHttpProxyPort: Int,
+    val perAppEnabled: Boolean,
+    val perAppBypassMode: Boolean,
+    val effectivePerAppPackages: Set<String>,
+    val directIpv6: Boolean,
+    val clashActive: Boolean,
+    val clashHost: String,
+    val clashPort: Int,
+    val clashSecret: String,
+    val clashPanelOrigin: String,
+    val clashProfileNames: Map<String, String>,
+    val nativeActive: Boolean,
+    val nativePort: Int,
+    val nativeSecret: String,
+    val nativeDashboard: Boolean,
+    val desiredSelections: Map<String, String>,
+    val activeProfileId: Long,
+    val policyGroupsEnabled: Boolean,
+    val ruleSetSnapshotHashes: Map<String, String>,
+)
+
+internal fun computeEffectiveRuntimeFingerprint(
+    singBoxJson: String,
+    ruleSetSnapshotDir: java.io.File?,
+    ruleSetPaths: Map<String, String>,
+    effectiveSettings: AppSettings,
+    tunIpv6Enabled: Boolean,
+    directIpv6: Boolean,
+    validAllowedPackages: List<String>,
+    controller: ExternalControllerSettings,
+    assetsReady: Boolean,
+    profileNames: Map<String, String>,
+    desiredSelections: Map<String, String>,
+    activeProfileId: Long,
+): EffectiveRuntimeFingerprint {
+    val normalizedJson = if (ruleSetSnapshotDir != null) {
+        val rawDir = ruleSetSnapshotDir.absolutePath
+        val jsonEscapedDir = JsonPrimitive(rawDir).toString().removeSurrounding("\"")
+        singBoxJson
+            .replace(jsonEscapedDir, "__RULESET_RUNTIME_DIR__")
+            .replace(rawDir, "__RULESET_RUNTIME_DIR__")
+    } else {
+        singBoxJson
+    }
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val configHash = digest.digest(normalizedJson.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    val ruleSetHashes = sortedMapOf<String, String>()
+    for ((tag, path) in ruleSetPaths) {
+        val file = java.io.File(path)
+        val fileHash = runCatching {
+            digest.reset()
+            file.inputStream().use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            "${file.extension.lowercase()}:${digest.digest().joinToString("") { "%02x".format(it) }}"
+        }.getOrElse { "err:${file.name}:${file.length()}" }
+        ruleSetHashes[tag] = fileHash
+    }
+    val isVpn = effectiveSettings.serviceMode == ServiceMode.VPN
+    val tunV4 = if (isVpn) com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet4(effectiveSettings.tunInet4Address).let { "${it.hostAddress}/${it.prefixLen}:${it.dnsServer}" } else ""
+    val tunV6 = if (isVpn && tunIpv6Enabled) com.hacrubin.hacbox.data.model.TunNetworkUtils.resolveTunInet6(effectiveSettings.tunInet6Address).let { "${it.hostAddress}/${it.prefixLen}:${it.dnsServer}" } else ""
+    val effectivePerApp = when {
+        !isVpn || !effectiveSettings.perAppEnabled -> emptySet()
+        effectiveSettings.perAppBypassMode -> effectiveSettings.perAppPackages
+        else -> validAllowedPackages.toSet()
+    }
+    return EffectiveRuntimeFingerprint(
+        canonicalConfigSha256Hex = configHash,
+        serviceMode = effectiveSettings.serviceMode,
+        tunMtu = if (isVpn) effectiveSettings.tunMtu.coerceIn(1280, 9000) else 0,
+        tunInet4 = tunV4,
+        tunInet6 = tunV6,
+        tunIpv6Enabled = isVpn && tunIpv6Enabled,
+        tunIpv6DnsOnly = isVpn && tunIpv6Enabled && effectiveSettings.ipv6Mode == Ipv6Mode.ONLY,
+        allowBypassVpn = isVpn && effectiveSettings.allowBypassVpn,
+        bypassLan = isVpn && effectiveSettings.bypassLan,
+        bypassLanCidrs = if (isVpn && effectiveSettings.bypassLan) effectiveSettings.bypassLanCidrs.trim() else "",
+        bypassLanTailscale = isVpn && effectiveSettings.bypassLan && effectiveSettings.tailscale.enabled,
+        appendHttpProxy = isVpn && effectiveSettings.appendHttpProxy,
+        appendHttpProxyPort = if (isVpn && effectiveSettings.appendHttpProxy) effectiveSettings.mixedPort else 0,
+        perAppEnabled = isVpn && effectiveSettings.perAppEnabled,
+        perAppBypassMode = isVpn && effectiveSettings.perAppEnabled && effectiveSettings.perAppBypassMode,
+        effectivePerAppPackages = effectivePerApp,
+        directIpv6 = directIpv6,
+        clashActive = controller.enabled,
+        clashHost = if (controller.enabled) controller.effectiveHost else "",
+        clashPort = if (controller.enabled) controller.port else 0,
+        clashSecret = if (controller.enabled) controller.secret else "",
+        clashPanelOrigin = if (controller.enabled) {
+            ExternalControllerSettings.canonicalPanelOrigin(controller.panelUrl).orEmpty()
+        } else {
+            ""
+        },
+        clashProfileNames = if (controller.enabled) profileNames else emptyMap(),
+        nativeActive = controller.native.enabled,
+        nativePort = if (controller.native.enabled) controller.native.port else 0,
+        nativeSecret = if (controller.native.enabled) controller.native.secret else "",
+        nativeDashboard = controller.native.enabled && controller.native.dashboard && assetsReady,
+        desiredSelections = desiredSelections,
+        activeProfileId = activeProfileId,
+        policyGroupsEnabled = effectiveSettings.policyGroupsEnabled,
+        ruleSetSnapshotHashes = ruleSetHashes,
+    )
 }
 
 class HacBoxVpnService : VpnService(), AndroidPlatform {
@@ -327,6 +455,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private var cachedStopPendingIntent: PendingIntent? = null
     private data class LastGoodRuntime(
         val singBoxJsonGzip: ByteArray,
+        val runtimeFingerprint: EffectiveRuntimeFingerprint? = null,
         val profileNames: Map<String, String>,
         val activeController: ExternalControllerSettings,
         val assetsReady: Boolean,
@@ -359,7 +488,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     @Volatile
     private var activeCoreIpv6Mode: Ipv6Mode = Ipv6Mode.ENABLE
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
-    private var activeNotificationTitle: String = "HacBox"
+    @Volatile private var activeNotificationTitle: String = "HacBox"
     private var cachedProxyLabel: String = "Proxy"
     private var cachedDirectLabel: String = "Direct"
     private var cachedDisconnectLabel: String = "Disconnect"
@@ -408,7 +537,12 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 }
             }
             ACTION_RELOAD -> {
-                promoteToForeground("Starting sing-box…")
+                val reloadTitle = if (CoreBridge.isRunning() && lastGoodRuntime != null) {
+                    activeNotificationTitle
+                } else {
+                    "Starting sing-box…"
+                }
+                promoteToForeground(reloadTitle)
                 serviceScope.launch {
                     try {
                         startOrReloadCore(isReloadOnly = true)
@@ -742,6 +876,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val observedSettingsRev = controller.currentSettingsRevision()
         val observedTailscaleAuthEpoch = controller.currentTailscaleAuthEpoch()
         val observedTailscaleExitEpoch = controller.currentTailscaleExitEpoch()
+        val trafficEpoch = repo.currentTrafficRemapEpoch()
         val template = controller.pendingPolicyTemplate.forRevision(observedSettingsRev)
         val storedSettings = repo.settings.current()
         val settings = if (template == null) storedSettings else storedSettings.copy(policyGroupsEnabled = true)
@@ -820,8 +955,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
         val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode, if (policyMode) settings.overrideJson else "")
         val hasCustomRuleTargets = targets.any { it.isTopologyTarget() }
+        val smart = settings.smartMode.takeIf { !isDirectMode && !policyMode && it.enabled && it.active }
         val needsTopologyCompiler = !isDirectMode && (
-            usePolicyGroups ||
+            smart != null || usePolicyGroups ||
                 config.protocol == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN ||
                 config.detourRef.isNotBlank() ||
                 hasCustomRuleTargets
@@ -874,6 +1010,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         policyGroups = policyGroups,
                         allPolicyGroups = allPolicyGroups,
                         policyGroupsEnabled = usePolicyGroups,
+                        smart = smart,
                         ruleOutbounds = targets,
                         serverDomainStrategy = effectiveSettings.serverDomainStrategy.singBoxValue,
                         defaultUrlTestUrl = effectiveSettings.urlTestUrl,
@@ -961,6 +1098,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                                 activeProfileId = activeProfileId,
                                 activeGroupId = resolvedActiveGroupId,
                                 profiles = repo.topologyProfiles(),
+                                smart = smart,
                                 policyGroups = repo.effectivePolicyGroupsForSub(resolvedActiveGroupId).first,
                                 allPolicyGroups = repo.allEffectivePolicyGroups(),
                                 serverDomainStrategy = tempSettings.serverDomainStrategy.singBoxValue,
@@ -1039,6 +1177,84 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             return
         }
 
+        val safeController = effectiveSettings.externalController.withoutConflictingPort(effectiveSettings.mixedPort)
+        val requestedDash = safeController.native.enabled && safeController.native.dashboard
+        val assetsReady = if (requestedDash) SingBoxDashboardAssets.ensureInstalled(this) else false
+        val initialController = if (requestedDash && !assetsReady) {
+            CoreBridge.appendLog(3, "sing-box dashboard assets missing or incomplete; disabling built-in dashboard for this session")
+            safeController.copy(native = safeController.native.copy(dashboard = false))
+        } else {
+            safeController
+        }
+
+        val candidateFingerprint = computeEffectiveRuntimeFingerprint(
+            singBoxJson = singBoxJson,
+            ruleSetSnapshotDir = candidateRuleFiles,
+            ruleSetPaths = ruleSetPaths,
+            effectiveSettings = effectiveSettings,
+            tunIpv6Enabled = tunIpv6Enabled,
+            directIpv6 = initialDirectIpv6,
+            validAllowedPackages = validAllowedPackages,
+            controller = initialController,
+            assetsReady = assetsReady,
+            profileNames = profileNames,
+            desiredSelections = desiredSelections,
+            activeProfileId = activeProfileId,
+        )
+
+        val prevGood = lastGoodRuntime
+        val tunIntact = effectiveSettings.serviceMode != ServiceMode.VPN || tunPfd != null
+        if (isReloadOnly && template == null && CoreBridge.isRunning() && tunIntact &&
+            prevGood != null && prevGood.runtimeFingerprint == candidateFingerprint
+        ) {
+            // Effective runtime config, TUN parameters, active controller, and rule-set bytes are
+            // identical to the running instance: skip stop/TUN-teardown/restart so live sessions stay up.
+            cachedProxyLabel = strings.outboundProxyLabel
+            cachedDirectLabel = strings.outboundDirectLabel
+            cachedDisconnectLabel = strings.dashboardActionDisconnect
+            activeCoreIpv6Mode = effectiveSettings.ipv6Mode
+            CoreBridge.setEagerConnectionOwnerLookup(hasPackageRules)
+            val updatedController = prevGood.activeController.copy(panelUrl = initialController.panelUrl)
+            val appliedClashOrigin = if (updatedController.enabled) {
+                ExternalControllerSettings.canonicalPanelOrigin(updatedController.panelUrl).orEmpty()
+            } else {
+                ""
+            }
+            val nativeDashLive = updatedController.native.enabled && updatedController.native.dashboard && prevGood.assetsReady
+            lastGoodRuntime = prevGood.copy(
+                activeController = updatedController,
+                probeIdentities = probeIdentities,
+                sessionTitle = sessionTitle,
+                settings = effectiveSettings,
+                settingsRevision = observedSettingsRev,
+                tailscaleAuthEpoch = observedTailscaleAuthEpoch,
+                tailscaleExitEpoch = observedTailscaleExitEpoch,
+            )
+            val activeCtrlStatus = ActiveControllerStatus(
+                clashActive = updatedController.enabled,
+                clashHost = if (updatedController.enabled) updatedController.effectiveHost else "",
+                clashPort = if (updatedController.enabled) updatedController.port else 0,
+                clashPanelOrigin = appliedClashOrigin,
+                nativeActive = updatedController.native.enabled,
+                nativePort = if (updatedController.native.enabled) updatedController.native.port else 0,
+                nativeDashboardReady = nativeDashLive,
+                settingsRevision = observedSettingsRev,
+                warning = controller.activeControllerStatus.value.warning,
+            )
+            controller.onReloadNoOp(
+                profileId = activeProfileId,
+                probeIdentities = probeIdentities,
+                profileName = sessionTitle,
+                policyMode = effectiveSettings.policyGroupsEnabled,
+                controllerStatus = activeCtrlStatus,
+                appliedNativeSecret = if (updatedController.native.enabled) updatedController.native.secret else "",
+            )
+            activeNotificationTitle = runCatching { controller.activeOutboundTitle.first() }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: neutralizeRegionFlagsForDisplay(sessionTitle)
+            HacBoxTileService.requestTileRefresh(this)
+            return
+        }
+
         // Candidate config is verified valid: now transition out of any previous live run.
         controller.onServiceStarting()
         unregisterNetworkCallback()
@@ -1054,7 +1270,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         cachedProxyLabel = strings.outboundProxyLabel
         cachedDirectLabel = strings.outboundDirectLabel
-        cachedDisconnectLabel = strings.statusStopping.trimEnd('…', '.')
+        cachedDisconnectLabel = strings.dashboardActionDisconnect
         activeNotificationTitle = neutralizeRegionFlagsForDisplay(sessionTitle)
         lastUnderlyingIpv6 = underlyingIpv6Available
         activeCoreIpv6Mode = effectiveSettings.ipv6Mode
@@ -1092,16 +1308,6 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 "iface=${initialSnapshot?.interfaceName?.ifEmpty { "?" } ?: "none"}, " +
                 "physDns=${initialSnapshot?.dnsServers?.size ?: 0})",
         )
-
-        val safeController = effectiveSettings.externalController.withoutConflictingPort(effectiveSettings.mixedPort)
-        val requestedDash = safeController.native.enabled && safeController.native.dashboard
-        val assetsReady = if (requestedDash) SingBoxDashboardAssets.ensureInstalled(this) else false
-        val initialController = if (requestedDash && !assetsReady) {
-            CoreBridge.appendLog(3, "sing-box dashboard assets missing or incomplete; disabling built-in dashboard for this session")
-            safeController.copy(native = safeController.native.copy(dashboard = false))
-        } else {
-            safeController
-        }
 
         var activeController = initialController
         var controllerWarning: String? = null
@@ -1163,8 +1369,27 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         RuleSetManager.releaseRuntimeFiles(activeRuleFiles)
         activeRuleFiles = candidateRuleFiles
         candidateRuleFiles = null
+        val effectiveFingerprint = if (activeController == initialController) {
+            candidateFingerprint
+        } else {
+            computeEffectiveRuntimeFingerprint(
+                singBoxJson = singBoxJson,
+                ruleSetSnapshotDir = activeRuleFiles,
+                ruleSetPaths = ruleSetPaths,
+                effectiveSettings = effectiveSettings,
+                tunIpv6Enabled = tunIpv6Enabled,
+                directIpv6 = initialDirectIpv6,
+                validAllowedPackages = validAllowedPackages,
+                controller = activeController,
+                assetsReady = assetsReady,
+                profileNames = profileNames,
+                desiredSelections = desiredSelections,
+                activeProfileId = activeProfileId,
+            )
+        }
         lastGoodRuntime = LastGoodRuntime(
             singBoxJsonGzip = compressUtf8Gzip(singBoxJson),
+            runtimeFingerprint = effectiveFingerprint,
             profileNames = profileNames,
             activeController = activeController,
             assetsReady = assetsReady,
@@ -1193,19 +1418,22 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             warning = controllerWarning,
         )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
-        repo.beginTrafficSession(activeProfileId, compiledProfileIds)
+        repo.beginTrafficSession(trafficEpoch, activeProfileId, compiledProfileIds)
         val initialRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
         controller.onServiceStarted(
             profileId = activeProfileId,
             probeIdentities = probeIdentities,
             profileName = sessionTitle,
+            policyMode = effectiveSettings.policyGroupsEnabled,
             controllerStatus = activeCtrlStatus,
             initialRuntimeGroups = initialRuntimeGroups,
             appliedNativeSecret = if (activeController.native.enabled) activeController.native.secret else "",
         )
         controllerWarning?.let { controller.onServiceError(it) }
+        activeNotificationTitle = runCatching { controller.activeOutboundTitle.first() }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: neutralizeRegionFlagsForDisplay(sessionTitle)
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
-        startMonitoringLoop(activeProfileId)
+        startMonitoringLoop(if (smart != null) 0L else activeProfileId)
         HacBoxTileService.requestTileRefresh(this)
     }
 
@@ -1329,6 +1557,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             }
             lastGoodRuntime = cur.copy(
                 singBoxJsonGzip = compressUtf8Gzip(sanitized),
+                runtimeFingerprint = null,
                 settings = cur.settings.copy(
                     tailscale = cur.settings.tailscale.copy(authKey = "", exitNode = ""),
                 ),
@@ -1353,6 +1582,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             }
             lastGoodRuntime = cur.copy(
                 singBoxJsonGzip = compressUtf8Gzip(sanitized),
+                runtimeFingerprint = null,
                 settings = cur.settings.copy(
                     tailscale = cur.settings.tailscale.copy(exitNode = trimmed),
                 ),
@@ -1450,13 +1680,16 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             profileId = lastGood.activeProfileId,
             probeIdentities = lastGood.probeIdentities,
             profileName = lastGood.sessionTitle,
+            policyMode = lastGood.settings.policyGroupsEnabled,
             controllerStatus = restoredStatus,
             initialRuntimeGroups = restoredRuntimeGroups,
             appliedNativeSecret = if (lastGood.activeController.native.enabled) lastGood.activeController.native.secret else "",
         )
         controller.onServiceError(failureMessage)
+        activeNotificationTitle = runCatching { controller.activeOutboundTitle.first() }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: neutralizeRegionFlagsForDisplay(lastGood.sessionTitle)
         updateTrafficNotification(0L, 0L, 0L, 0L, 0L, 0L)
-        startMonitoringLoop(lastGood.activeProfileId)
+        startMonitoringLoop(if (restoredRuntimeGroups.any { it.type == "smart" }) 0L else lastGood.activeProfileId)
         HacBoxTileService.requestTileRefresh(this)
         return true
     }
@@ -1564,6 +1797,14 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private fun startMonitoringLoop(profileId: Long) {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
+            launch {
+                app.coreController.activeOutboundTitle.collect { title ->
+                    if (title.isNotBlank() && activeNotificationTitle != title) {
+                        activeNotificationTitle = title
+                        HacBoxTileService.requestTileRefresh(this@HacBoxVpnService)
+                    }
+                }
+            }
             var lastProxyUp = 0L
             var lastProxyDown = 0L
             var lastDirectUp = 0L
@@ -1649,6 +1890,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     }
                 }
             }
+            var lastNotifTitle = activeNotificationTitle
             var lastNotifProxyLine: String? = null
             var lastNotifDirectLine: String? = null
             var lastNotifTotalSub: String? = null
@@ -1750,7 +1992,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                             val pLine = "$cachedProxyLabel  ↑ ${FormatUtils.formatSpeed(0L)}  ↓ ${FormatUtils.formatSpeed(0L)}"
                             val dLine = "$cachedDirectLabel  ↑ ${FormatUtils.formatSpeed(0L)}  ↓ ${FormatUtils.formatSpeed(0L)}"
                             val tSub = "↑ ${FormatUtils.formatBytes(wakeStats.uplinkTotal)}  ↓ ${FormatUtils.formatBytes(wakeNotifTotalDown)}"
-                            if (pLine != lastNotifProxyLine || dLine != lastNotifDirectLine || tSub != lastNotifTotalSub) {
+                            if (lastNotifTitle != activeNotificationTitle || pLine != lastNotifProxyLine || dLine != lastNotifDirectLine || tSub != lastNotifTotalSub) {
+                                lastNotifTitle = activeNotificationTitle
                                 lastNotifProxyLine = pLine
                                 lastNotifDirectLine = dLine
                                 lastNotifTotalSub = tSub
@@ -1783,6 +2026,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         lastReconcileMs = nowReconcileMs
                         scheduleUnderlyingNetworkReconcile("periodic-reconcile")
                     }
+                    app.coreController.pollActiveGroups()
                     val monitorStamp = app.coreController.monitorStamp()
                     val stats = CoreBridge.getStats()
                     // Guard against transient empty/default snapshots so last* counters never reset to 0 and spike.
@@ -1880,10 +2124,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     val proxyLine = "$cachedProxyLabel  ↑ ${FormatUtils.formatSpeed(proxyUpRate)}  ↓ ${FormatUtils.formatSpeed(proxyDownRate)}"
                     val directLine = "$cachedDirectLabel  ↑ ${FormatUtils.formatSpeed(directUpRate)}  ↓ ${FormatUtils.formatSpeed(notifDirectDown)}"
                     val totalSub = "↑ ${FormatUtils.formatBytes(stats.uplinkTotal)}  ↓ ${FormatUtils.formatBytes(notifTotalDown)}"
-                    if (proxyLine != lastNotifProxyLine ||
+                    if (lastNotifTitle != activeNotificationTitle || proxyLine != lastNotifProxyLine ||
                         directLine != lastNotifDirectLine ||
                         totalSub != lastNotifTotalSub
                     ) {
+                        lastNotifTitle = activeNotificationTitle
                         lastNotifProxyLine = proxyLine
                         lastNotifDirectLine = directLine
                         lastNotifTotalSub = totalSub
@@ -2252,7 +2497,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
     override fun bindPhysicalSocket(fd: Int, networkHandle: Long): Boolean = runCatching {
         if (tunPfd != null && !protect(fd)) return false
-        val network = Network.fromNetworkHandle(networkHandle)
+        val network = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Network.fromNetworkHandle(networkHandle)
+        } else {
+            activeUnderlyingNetwork?.takeIf { it.networkHandle == networkHandle } ?: return false
+        }
         ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
         true
     }.getOrDefault(false)

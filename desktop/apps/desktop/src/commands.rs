@@ -73,6 +73,10 @@ pub enum AppCommand {
     },
 
     // Nodes, groups & subscriptions
+    SelectSmart(i64),
+    SmartAction {
+        reset: bool,
+    },
     SelectNode(i64),
     ActivateGroup(i64),
     SaveNode(Box<ProxyProfile>),

@@ -2095,6 +2095,15 @@ func comparisonState(gid, id int64) SyncState {
 func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
 	eng := DefaultEngine()
 	local, remote := comparisonState(50, 100), comparisonState(1, 10)
+	local.Settings.SelectedGroupId, local.Settings.SelectedProfileId = 50, 100
+	local.Settings.SmartMode.Enabled, local.Settings.SmartMode.Active, local.Settings.SmartMode.ActiveGroupID = true, true, 50
+	local.Settings.SmartMode.PriorityRules = "local-choice:2"
+	deleted := local.Settings
+	reconcileSelectedSettings(&deleted, preservedNodeReconciliation{}, preservedGroupReconciliation{}, nil, nil)
+	if deleted.SmartMode.Active || deleted.SmartMode.ActiveGroupID != 0 || !deleted.SmartMode.Enabled || deleted.SmartMode.PriorityRules != local.Settings.SmartMode.PriorityRules {
+		t.Fatal("removing a synced subscription should only clear the local Smart selection")
+	}
+	remote.Settings.SmartMode.PriorityRules = "remote-choice:3"
 	remote.Settings.OutboundMode, remote.Settings.ProxyGridColumns, remote.Settings.ProxySortMode = "DIRECT", 4, "LATENCY_ASC"
 	remote.PolicyGroups[0].Selected = "direct"
 	remote.Settings.PerAppEntries = []model.PerAppEntry{{ID: "a", ExecPath: "/bin/tool", IconPath: "/cache/secret.png"}}
@@ -2108,6 +2117,9 @@ func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
 		t.Fatal(err)
 	}
 	serialized, _ := json.Marshal(payload)
+	if strings.Contains(string(serialized), "smartMode") || strings.Contains(string(serialized), "remote-choice") {
+		t.Fatal("exported local Smart settings")
+	}
 	if strings.Contains(string(serialized), "secret.png") || remote.Settings.PerAppEntries[0].IconPath == "" {
 		t.Fatal("icon cache path leaked or input was mutated")
 	}
@@ -2156,6 +2168,11 @@ func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
 			t.Fatal("changed device preferences")
 		}
 		p, g := next.Profiles[0], next.Groups[0]
+		wantSmart := local.Settings.SmartMode
+		wantSmart.ActiveGroupID = g.ID
+		if next.Settings.SmartMode != wantSmart || len(next.Profiles) != 1 {
+			t.Fatal("restore changed local Smart settings or real node count")
+		}
 		if p.LatencyMs != 35 || p.TxBytes != 123 || p.RxBytes != 456 || p.CreatedAt != 889 || g.LastUpdatedMs != 999 || g.TotalBytes != 9999 || g.ExpireMs != 12345 || g.UploadBytes != 123 || g.DownloadBytes != 456 {
 			t.Fatal("lost local measurements")
 		}
@@ -2337,5 +2354,18 @@ func TestSubscriptionSyncPreservesServerlessDetour(t *testing.T) {
 	c := restored.Profiles[0].Config
 	if c.Server != "" || c.ServerPort != 0 || c.DetourRef != "node:11" || module.LocalHash(restored, "android") != env.Hash {
 		t.Fatal("unstable serverless detour")
+	}
+}
+
+func TestSmartSyncEmptyGroupWithNewFallback(t *testing.T) {
+	settings := model.DefaultAppSettings()
+	settings.SelectedGroupId = 50
+	settings.SelectedProfileId = 100
+	settings.SmartMode.Enabled, settings.SmartMode.Active, settings.SmartMode.ActiveGroupID = true, true, 50
+	groupRec := preservedGroupReconciliation{confirmed: map[int64]int64{50: 1}}
+	reconcileSelectedSettings(&settings, preservedNodeReconciliation{}, groupRec,
+		[]model.ProxyGroup{{ID: 1}, {ID: 2}}, []model.ProxyProfile{{ID: 12, GroupID: 2, Protocol: model.ProtocolSOCKS5}})
+	if settings.SmartMode.Active || settings.SmartMode.ActiveGroupID != 0 || !settings.SmartMode.Enabled || settings.SelectedGroupId != 2 || settings.SelectedProfileId != 12 {
+		t.Fatal("Smart retained an empty group")
 	}
 }

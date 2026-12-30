@@ -13,7 +13,7 @@ use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
     empty_state, flag_text_inline, format_latency_ms, hac_icon, latency_colors, prism_pill_button,
     prism_popover_menu, prism_ring_spinner_paced, prism_sticky_page_for, protocol_short_tag,
-    status_dot,
+    status_dot, tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, GridSection, GridSectionItem, Spring, col, el, memo, row, text};
 
@@ -191,7 +191,12 @@ fn build_candidate_card(
         .outbound_mode
         .trim()
         .eq_ignore_ascii_case("DIRECT");
-    let bg = if active && !is_direct_mode {
+    let locating = active
+        && super::proxies::flashing(state)
+            == Some(format!("pg-cand-{group_tag}-{member_tag}").as_str());
+    let bg = if locating {
+        rune_kit::over(t.primary.alpha(0.27), t.card)
+    } else if active && !is_direct_mode {
         rune_kit::over(t.primary.alpha(0.11), t.card)
     } else {
         t.card
@@ -290,6 +295,7 @@ fn build_candidate_card(
     let mut row_top = row()
         .key(format!("pg-top-{group_tag}-{member_tag}"))
         .w_full()
+        .min_h(24.0)
         .center_y()
         .justify_between()
         .gap(6.0)
@@ -361,6 +367,7 @@ fn build_candidate_card(
     let row_bottom = row()
         .key(format!("pg-bottom-{group_tag}-{member_tag}"))
         .w_full()
+        .min_h(20.0)
         .center_y()
         .justify_between()
         .gap(8.0)
@@ -389,6 +396,13 @@ fn build_candidate_card(
         } else {
             t.hover
         });
+
+    if locating {
+        let key = format!("pg-cand-{group_tag}-{member_tag}");
+        card = card.on_mount(move |_st: &mut HacAppState, tx| {
+            tx.scroll_center_in("policy-groups-scroll", key.clone());
+        });
+    }
 
     if selectable {
         let g_tag = group_tag.to_string();
@@ -461,12 +475,74 @@ pub(crate) fn request_group_test(state: &mut HacAppState, tag: &str) {
     });
 }
 
+fn visible_persisted_ids(state: &HacAppState, scope: Scope) -> Vec<i64> {
+    let mut configured: Vec<&PolicyGroup> = state
+        .policy_groups
+        .iter()
+        .filter(|g| scope.contains(g))
+        .collect();
+    configured.sort_by_key(|g| (g.order_index, g.id));
+    let mut seen = HashSet::new();
+    configured
+        .into_iter()
+        .filter(|g| !g.hidden && seen.insert(g.tag.as_str()))
+        .map(|g| g.id)
+        .collect()
+}
+
+fn dispatch_move_policy_group(st: &mut HacAppState, scope: Scope, id: i64, delta: isize) {
+    let mut scoped: Vec<(i64, String, bool, i64)> = st
+        .policy_groups
+        .iter()
+        .filter(|g| scope.contains(g))
+        .map(|g| (g.id, g.tag.clone(), g.hidden, g.order_index))
+        .collect();
+    scoped.sort_by_key(|&(gid, _, _, order_index)| (order_index, gid));
+
+    let mut seen_tags = HashSet::new();
+    let visible_positions: Vec<usize> = scoped
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, tag, hidden, _))| !*hidden && seen_tags.insert(tag.as_str()))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let Some(vis_idx) = visible_positions
+        .iter()
+        .position(|&pos| scoped[pos].0 == id)
+    else {
+        return;
+    };
+    let Some(target_vis_idx) = vis_idx.checked_add_signed(delta) else {
+        return;
+    };
+    if target_vis_idx >= visible_positions.len() {
+        return;
+    }
+
+    scoped.swap(
+        visible_positions[vis_idx],
+        visible_positions[target_vis_idx],
+    );
+    let ordered_ids: Vec<i64> = scoped.into_iter().map(|(gid, _, _, _)| gid).collect();
+    for (idx, &gid) in ordered_ids.iter().enumerate() {
+        if let Some(pg) = st.policy_groups.iter_mut().find(|g| g.id == gid) {
+            pg.order_index = idx as i64;
+        }
+    }
+    st.dispatch(AppCommand::ReorderPolicyGroups(ordered_ids));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_header(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
     group: &GroupRow<'_>,
     projection: &Projection,
+    scope: Scope,
+    visible_ids: &[i64],
+    reorder_active: bool,
     expanded: bool,
     is_gpu: bool,
 ) -> El {
@@ -499,6 +575,10 @@ fn build_header(
     };
 
     let group_label = display_group_name(tag, strip_emojis);
+    let reorder_pos = group
+        .cfg
+        .and_then(|pg| visible_ids.iter().position(|&id| id == pg.id));
+    let is_primary = reorder_active && reorder_pos == Some(0);
     let mut header_left = row()
         .grow(1.0)
         .shrink()
@@ -517,6 +597,13 @@ fn build_header(
             )
             .key(format!("pg-name-{tag}")),
         );
+
+    if is_primary {
+        header_left = header_left.child(
+            tiny_tag_pill(theme, s.primary_group_badge, Some(t.primary))
+                .key(format!("pg-primary-badge-{tag}")),
+        );
+    }
 
     if !chain_text.is_empty() {
         header_left = header_left.child(
@@ -672,6 +759,33 @@ fn build_header(
         .child(header_left)
         .child(chevron);
 
+    let mut right_actions = row().center_y().gap(6.0);
+    if reorder_active && let (Some(pg), Some(pos)) = (group.cfg, reorder_pos) {
+        let pg_id = pg.id;
+        let can_up = pos > 0;
+        let can_down = pos + 1 < visible_ids.len();
+        right_actions = right_actions
+            .child(super::micro_icon_button(
+                theme,
+                format!("pg-reorder-up-{pg_id}"),
+                HacGlyph::ArrowUp,
+                s.move_up,
+                false,
+                !can_up,
+                move |st: &mut HacAppState| dispatch_move_policy_group(st, scope, pg_id, -1),
+            ))
+            .child(super::micro_icon_button(
+                theme,
+                format!("pg-reorder-down-{pg_id}"),
+                HacGlyph::ArrowDown,
+                s.move_down,
+                false,
+                !can_down,
+                move |st: &mut HacAppState| dispatch_move_policy_group(st, scope, pg_id, 1),
+            ));
+    }
+    right_actions = right_actions.child(test_pill).child(more_btn);
+
     let header_row = row()
         .key(format!("pg-heading-{tag}"))
         .w_full()
@@ -685,7 +799,7 @@ fn build_header(
         .hover_fill(t.hover)
         .press_fill(t.pressed)
         .child(header_trigger)
-        .child(row().center_y().gap(6.0).child(test_pill).child(more_btn));
+        .child(right_actions);
 
     let mut card = col()
         .key(format!("pg-card-{tag}"))
@@ -698,18 +812,50 @@ fn build_header(
         .child(header_row);
 
     if expanded && group.section.count(state) == 0 {
-        card = card.child(
-            row()
-                .key(format!("pg-empty-{tag}"))
-                .h(EMPTY_H)
-                .px(20.0)
-                .child(
-                    text(s.policy_group_empty)
-                        .font(theme.ty.caption)
-                        .color(t.text_muted)
-                        .single_line(),
-                ),
-        );
+        let hidden_n = group.section.hidden_timeout_count;
+        let empty_label = if hidden_n > 0 {
+            s.hidden_timed_out_count(hidden_n)
+        } else {
+            s.policy_group_empty.to_string()
+        };
+        let mut empty_row = row()
+            .key(format!("pg-empty-{tag}"))
+            .h(EMPTY_H)
+            .px(20.0)
+            .center_y()
+            .justify_between()
+            .gap(10.0)
+            .child(
+                text(empty_label)
+                    .font(theme.ty.caption)
+                    .color(t.text_muted)
+                    .single_line(),
+            );
+        if hidden_n > 0 {
+            empty_row = empty_row.child(
+                row()
+                    .key(format!("pg-empty-unhide-{tag}"))
+                    .role("button")
+                    .label(s.show_all_nodes)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .h(24.0)
+                    .px(10.0)
+                    .center()
+                    .radius(t.radii.pill)
+                    .fill(t.block)
+                    .hover_fill(t.hover)
+                    .press_fill(t.pressed)
+                    .on_press(super::proxies::disable_hide_timeout_nodes)
+                    .child(
+                        text(s.show_all_nodes)
+                            .font(theme.ty.caption_medium)
+                            .color(t.primary)
+                            .single_line(),
+                    ),
+            );
+        }
+        card = card.child(empty_row);
     }
     card
 }
@@ -757,6 +903,37 @@ fn mount_open_policy_menus(
                 )
                 .glyph(HacGlyph::Edit),
             );
+            let visible_ids = visible_persisted_ids(state, scope);
+            if let Some(pos) = visible_ids.iter().position(|&id| id == pg_id) {
+                let mut added_move = false;
+                if pos > 0 {
+                    items.push(
+                        PrismMenuItem::new(
+                            format!("pg-menu-up-{pg_id}"),
+                            s.move_up,
+                            move |st: &mut HacAppState| {
+                                dispatch_move_policy_group(st, scope, pg_id, -1);
+                            },
+                        )
+                        .glyph(HacGlyph::ArrowUp)
+                        .divider_before(true),
+                    );
+                    added_move = true;
+                }
+                if pos + 1 < visible_ids.len() {
+                    items.push(
+                        PrismMenuItem::new(
+                            format!("pg-menu-down-{pg_id}"),
+                            s.move_down,
+                            move |st: &mut HacAppState| {
+                                dispatch_move_policy_group(st, scope, pg_id, 1);
+                            },
+                        )
+                        .glyph(HacGlyph::ArrowDown)
+                        .divider_before(!added_move),
+                    );
+                }
+            }
             items.push(
                 PrismMenuItem::new(
                     format!("pg-menu-del-{pg_id}"),
@@ -902,6 +1079,12 @@ fn display_version(state: &HacAppState, scope: Scope) -> u64 {
         .unwrap_or(true)
         .hash(&mut h);
     state
+        .settings
+        .hide_timeout_nodes
+        .unwrap_or(false)
+        .hash(&mut h);
+    state.policy_reorder_mode.hash(&mut h);
+    state
         .active_popover
         .as_deref()
         .filter(|k| k.starts_with("pg-"))
@@ -939,11 +1122,15 @@ fn section_row_key(projection: &Projection, state: &HacAppState, item: GridSecti
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_row(
     projection: &Projection,
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
+    scope: Scope,
+    visible_ids: &[i64],
+    reorder_active: bool,
     item: GridSectionItem,
     cell_w: f32,
     is_gpu: bool,
@@ -957,6 +1144,9 @@ fn build_row(
                 s,
                 &GroupRow::new(section, state),
                 projection,
+                scope,
+                visible_ids,
+                reorder_active,
                 is_expanded(state, projection, idx),
                 is_gpu,
             )
@@ -994,6 +1184,60 @@ fn build_row(
     }
 }
 
+pub(super) fn expand_observed_group(st: &mut HacAppState) -> bool {
+    let scope = Scope::new(st);
+    let projection = st.policy_projection.resolve(st, scope, scope.version(st));
+    let Some(section) = projection
+        .sections
+        .iter()
+        .find(|section| section.tag == st.egress_target_group_tag)
+        .or_else(|| projection.sections.first())
+    else {
+        return false;
+    };
+    let expanded = st
+        .expanded_policy_groups
+        .entry(projection.origin)
+        .or_insert_with(|| HashSet::from([projection.sections[0].tag.clone()]));
+    expanded.insert(section.tag.clone());
+    true
+}
+
+fn selected_candidate_row(
+    st: &HacAppState,
+    projection: &Projection,
+    cols: usize,
+) -> Option<(String, f32)> {
+    let target = projection
+        .sections
+        .iter()
+        .position(|section| section.tag == st.egress_target_group_tag)
+        .unwrap_or(0);
+    let mut y = 0.;
+    for (i, section) in projection.sections.iter().enumerate() {
+        let expanded = is_expanded(st, projection, i);
+        let count = if expanded { section.count(st) } else { 0 };
+        if i == target {
+            let row = GroupRow::new(section, st);
+            for j in 0..count {
+                let member = section.member(st, j)?;
+                if row.active(member) {
+                    return Some((
+                        format!("pg-cand-{}-{member}", section.tag),
+                        y + HEADER_H + GAP + (j / cols) as f32 * (CELL_H + GAP),
+                    ));
+                }
+            }
+            return Some((format!("pg-card-{}", section.tag), y));
+        }
+        y += HEADER_H + GAP + count.div_ceil(cols) as f32 * (CELL_H + GAP);
+        if expanded && count == 0 {
+            y += EMPTY_H;
+        }
+    }
+    None
+}
+
 pub fn view_policy_groups(
     state: &HacAppState,
     theme: &HacTheme,
@@ -1012,6 +1256,7 @@ pub fn view_policy_groups(
     let version = (
         keys_version,
         display_version(state, scope),
+        super::proxies::flashing(state),
         cell_w.to_bits(),
         is_gpu,
         theme.appearance,
@@ -1059,9 +1304,12 @@ pub fn view_policy_groups(
                 };
                 GridSection::new(count).header_height(height)
             });
+        let visible_ids = Rc::new(visible_persisted_ids(state, scope));
+        let reorder_active = state.policy_reorder_mode && visible_ids.len() >= 2;
         let keys = Rc::clone(&projection);
         let rows = Rc::clone(&projection);
-        let theme = theme.clone();
+        let row_visible_ids = Rc::clone(&visible_ids);
+        let theme_row = theme.clone();
         let grid = col()
             .key("policy-groups-grid")
             .w_full()
@@ -1071,18 +1319,121 @@ pub fn view_policy_groups(
                 sections,
                 (cell_w, CELL_H),
                 move |st: &HacAppState, item| section_row_key(&keys, st, item).into(),
-                move |st: &HacAppState, item| build_row(&rows, st, &theme, s, item, cell_w, is_gpu),
+                move |st: &HacAppState, item| {
+                    build_row(
+                        &rows,
+                        st,
+                        &theme_row,
+                        s,
+                        scope,
+                        &row_visible_ids,
+                        reorder_active,
+                        item,
+                        cell_w,
+                        is_gpu,
+                    )
+                },
             )
             .virtual_rows_version(keys_version);
-        prism_sticky_page_for(None, None, "policy-groups-scroll", grid, is_gpu)
+
+        let mut sticky_bars: Vec<El> = Vec::new();
+        if reorder_active {
+            let t = &theme.tokens;
+            sticky_bars.push(
+                row()
+                    .key("pg-reorder-banner")
+                    .w_full()
+                    .px(14.0)
+                    .py(6.0)
+                    .radius(t.radii.block)
+                    .continuous_corners()
+                    .fill(t.block)
+                    .border(1.0, t.card_border)
+                    .center_y()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(8.0)
+                            .child(hac_icon(HacGlyph::Sort, 14.0, t.primary, false))
+                            .child(
+                                text(s.reorder_policy_groups)
+                                    .font(theme.ty.caption_medium)
+                                    .color(t.text)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("pg-reorder-done")
+                            .role("button")
+                            .label(s.done_reordering)
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .h(26.0)
+                            .px(12.0)
+                            .center()
+                            .radius(t.radii.pill)
+                            .fill(t.primary)
+                            .hover_brightness(0.92)
+                            .on_press(|st: &mut HacAppState| {
+                                st.policy_reorder_mode = false;
+                            })
+                            .child(
+                                text(s.done_reordering)
+                                    .font(theme.ty.caption_medium)
+                                    .color(t.on_primary)
+                                    .single_line(),
+                            ),
+                    ),
+            );
+        }
+        if projection.total_hidden_timeout > 0 {
+            sticky_bars.push(super::proxies::hidden_timeout_banner(
+                theme,
+                s,
+                "pg-hidden-timeout-banner",
+                "pg-unhide-timeout",
+                projection.total_hidden_timeout,
+            ));
+        }
+        let sticky_toolbar = if sticky_bars.is_empty() {
+            None
+        } else if sticky_bars.len() == 1 {
+            sticky_bars.pop()
+        } else {
+            Some(
+                col()
+                    .key("pg-sticky-bars")
+                    .w_full()
+                    .gap(6.0)
+                    .children(sticky_bars),
+            )
+        };
+        prism_sticky_page_for(None, sticky_toolbar, "policy-groups-scroll", grid, is_gpu)
     });
 
-    col()
+    let page = col()
         .key("page-policy-groups")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(body)
+        .child(body);
+    if !state.locate_pending {
+        return page;
+    }
+    let projection = state
+        .policy_projection
+        .resolve(state, scope, projection_version);
+    super::proxies::locate_row(
+        page.key("page-policy-locate"),
+        "policy-groups-scroll",
+        selected_candidate_row(state, &projection, cols),
+    )
 }
 
 #[cfg(test)]

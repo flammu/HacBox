@@ -110,7 +110,9 @@ func (s *Server) mutateGraph(view *store.Store, method string, p agentParams, ou
 		}
 		removed := map[int64]bool{}
 		for _, n := range view.Profiles() {
-			if method == "agent/nodes/delete" && n.ID == id || method != "agent/nodes/delete" && n.GroupID == g.ID && (method == "agent/groups/delete" || n.LatencyMs == 0) {
+			if method == "agent/nodes/delete" && n.ID == id ||
+				method == "agent/groups/delete" && n.GroupID == g.ID ||
+				method == "agent/nodes/removeFailed" && n.GroupID == g.ID && n.LatencyMs == 0 && n.ID != st.SelectedProfileId {
 				removed[n.ID] = true
 			}
 		}
@@ -130,7 +132,8 @@ func (s *Server) mutateGraph(view *store.Store, method string, p agentParams, ou
 			}
 			return view.DeleteProfile(id)
 		}
-		_, err := view.DeleteTimedOutProfiles(g.ID)
+		n, err := view.DeleteTimedOutProfiles(g.ID)
+		out["removed"] = n
 		return err
 	case "agent/nodes/chainSave", "agent/nodes/detourSet":
 		n, ok := view.GetProfile(id)

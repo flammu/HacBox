@@ -52,7 +52,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -584,6 +583,13 @@ fun AppProxyScreen(
     var showSystem by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var settingsDirty by remember { mutableStateOf(false) }
+    val latestSettings by androidx.compose.runtime.rememberUpdatedState(settings)
+    fun effectivePerAppKey(s: AppSettings): Triple<Boolean, Boolean, Set<String>> {
+        if (!s.perAppEnabled) return Triple(false, false, emptySet())
+        val activeSet = if (s.perAppBypassMode) s.perAppBypassPackages else s.perAppProxyPackages
+        return Triple(true, s.perAppBypassMode, activeSet)
+    }
+    var lastFlushedPerApp by remember { mutableStateOf(effectivePerAppKey(settings)) }
 
     // Per-visit permission state (deliberately NOT persisted once per app lifetime so re-opening
     // this screen without permission prompts again on ROMs enforcing GET_INSTALLED_APPS)
@@ -643,11 +649,18 @@ fun AppProxyScreen(
     val initialSelectedPackages = remember(settings.perAppBypassMode) { settings.perAppPackages }
 
     // Reload VPN tunnel both on screen exit (Back) AND when backgrounded (Home / Recents switch to WeChat/Douyin)
-    // so per-app bypass/allowlist edits take effect immediately without requiring Back navigation.
+    // ONLY when VPN mode is active and effective per-app settings actually differ from the last applied snapshot.
     fun flushReloadIfDirty() {
         if (settingsDirty) {
             settingsDirty = false
-            onReloadCoreIfRunning()
+            val cur = latestSettings
+            val nextEffective = effectivePerAppKey(cur)
+            if (cur.serviceMode == com.hacrubin.hacbox.data.model.ServiceMode.VPN && nextEffective != lastFlushedPerApp) {
+                lastFlushedPerApp = nextEffective
+                onReloadCoreIfRunning()
+            } else {
+                lastFlushedPerApp = nextEffective
+            }
         }
     }
 
@@ -1035,13 +1048,12 @@ fun AppProxyScreen(
                             bottomEnd = if (isLast) 22.dp else 0.dp,
                         )
 
-                        val appIcon by produceState<ImageBitmap?>(
-                            initialValue = InstalledAppsCache.icons.get(app.packageName),
-                            key1 = app.packageName,
-                            key2 = app.lastUpdateTime,
-                        ) {
-                            val cached = InstalledAppsCache.icons.get(app.packageName)
-                            value = cached ?: InstalledAppsCache.loadIcon(context, app.packageName)
+                        var appIcon by remember(app.packageName) {
+                            mutableStateOf(InstalledAppsCache.icons.get(app.packageName))
+                        }
+                        LaunchedEffect(app.packageName, app.lastUpdateTime) {
+                            appIcon = InstalledAppsCache.icons.get(app.packageName)
+                                ?: InstalledAppsCache.loadIcon(context, app.packageName)
                         }
 
                         Surface(

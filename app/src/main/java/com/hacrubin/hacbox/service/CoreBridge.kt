@@ -563,6 +563,29 @@ object CoreBridge {
         Libcore.selectOutbound(groupTag, targetTag)
     }
 
+    @kotlinx.serialization.Serializable
+    private data class SmartCandidate(val id: Long, val name: String, val protocol: String)
+
+    fun smartCandidates(
+        mode: com.hacrubin.hacbox.data.model.SmartModeSettings,
+        profiles: List<ProxyProfileEntity>,
+    ): List<ProxyProfileEntity> {
+        ensureInitialized()
+        val nodes = profiles.map { SmartCandidate(it.id, it.name, it.protocol) }
+        val ids = Libcore.smartCandidateIDsJSON(json.encodeToString(mode), json.encodeToString(nodes))
+        val eligible = json.decodeFromString<Set<Long>>(ids)
+        return profiles.filter { it.id in eligible }
+    }
+
+    fun removeSmartCandidates(generation: Long, tags: List<String>): Boolean {
+        if (!libcoreInitialized || generation <= 0L || tags.isEmpty()) return false
+        return runCatching {
+            Libcore.removeSmartCandidatesForGenJson(generation, json.encodeToString(tags))
+        }.getOrDefault(false)
+    }
+
+    fun smartAction(reset: Boolean) = runCatching { Libcore.smartAction(reset) }
+
     fun getOutboundGroups(): List<OutboundGroupSnapshot> {
         if (!libcoreInitialized) return emptyList()
         return runCatching {
@@ -620,6 +643,20 @@ object CoreBridge {
         if (!libcoreInitialized || expectedCoreGen <= 0L) return false
         return runCatching { Libcore.setOutboundDelayForGen(expectedCoreGen, outboundTag, delayMs) }
             .getOrDefault(false)
+    }
+
+    fun clearOutboundDelays(outboundTags: Collection<String>) {
+        if (!libcoreInitialized || outboundTags.isEmpty()) return
+        runCatching {
+            Libcore.clearOutboundDelaysJson(json.encodeToString(outboundTags.toList()))
+        }
+    }
+
+    fun clearOutboundDelaysForGen(expectedCoreGen: Long, outboundTags: Collection<String>): Boolean {
+        if (!libcoreInitialized || expectedCoreGen <= 0L || outboundTags.isEmpty()) return false
+        return runCatching {
+            Libcore.clearOutboundDelaysForGenJson(expectedCoreGen, json.encodeToString(outboundTags.toList()))
+        }.getOrDefault(false)
     }
 
     internal fun exportGroupYaml(request: GroupYamlRequest): GroupFileExport {

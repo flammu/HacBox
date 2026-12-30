@@ -479,10 +479,12 @@ fun PrismSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     glyph: HacGlyph? = null,
 ) {
     PrismSettingRow(
         title = title,
+        subtitle = subtitle,
         glyph = glyph,
         showChevron = false,
         onClick = { onCheckedChange(!checked) },
@@ -1631,7 +1633,7 @@ fun PrismPopoverMenu(
     val screenWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() }
     val gapPx = with(density) { 8.dp.roundToPx() }
     val screenMarginPx = with(density) { 24.dp.roundToPx() }
-    val reservedSubWidthPx = with(density) { 188.dp.roundToPx() }
+    val reservedSubWidthPx = with(density) { 204.dp.roundToPx() }
     val reservedSubHeightPx = with(density) { (maxSubmenuCount * 46 + 16).dp.roundToPx() }
 
     val popupContent: @Composable () -> Unit = {
@@ -1770,9 +1772,11 @@ fun PrismPopoverMenu(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier.weight(1f, fill = false),
                                     ) {
-                                        if (action.glyph != null) {
+                                        val showLeftGlyph = action.glyph != null &&
+                                            !(action.selected && !hasSubActions && action.glyph == HacGlyph.Check)
+                                        if (showLeftGlyph) {
                                             HacIcon(
-                                                glyph = action.glyph,
+                                                glyph = action.glyph!!,
                                                 size = 18.dp,
                                                 tint = fg.copy(alpha = if (action.destructive || action.selected || isSubExpanded) 1f else 0.82f),
                                             )
@@ -1883,7 +1887,7 @@ fun PrismPopoverMenu(
                         Column(
                             modifier = Modifier
                                 .width(IntrinsicSize.Max)
-                                .widthIn(min = 128.dp, max = 188.dp)
+                                .widthIn(min = 128.dp, max = 204.dp)
                                 .padding(horizontal = 6.dp, vertical = 6.dp),
                         ) {
                             activeSubActions.forEachIndexed { subIdx, sub ->

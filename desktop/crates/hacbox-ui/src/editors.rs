@@ -838,7 +838,10 @@ pub fn prism_modal_form_group(theme: &HacTheme, rows: Vec<El>) -> El {
     let mut interleaved = Vec::with_capacity(rows.len().saturating_mul(2));
     for (idx, row_el) in rows.into_iter().enumerate() {
         if idx > 0 {
-            interleaved.push(crate::widgets::hairline_divider_inset(theme, 16.0, 16.0));
+            interleaved.push(
+                crate::widgets::hairline_divider_inset(theme, 16.0, 16.0)
+                    .key(format!("form-div-{idx}")),
+            );
         }
         interleaved.push(row_el);
     }
@@ -1229,7 +1232,7 @@ pub fn prism_popover_menu<S: 'static>(
         return;
     }
 
-    const POPOVER_MAX_SCROLL_H: f32 = 264.0;
+    const POPOVER_MAX_SCROLL_H: f32 = 360.0;
     let t = &theme.tokens;
     let surface = rune_kit::over(t.popover, t.card);
     let esc_close = on_close.clone();
@@ -1242,7 +1245,7 @@ pub fn prism_popover_menu<S: 'static>(
         + item_count.saturating_sub(1) as f32 * 2.0;
     let needs_scroll = estimated_content_h > POPOVER_MAX_SCROLL_H;
 
-    let mut items_col = col().w_full().gap(2.0);
+    let mut items_col = col().items_stretch().gap(2.0);
 
     for item in items {
         if item.divider_before {
@@ -1268,7 +1271,10 @@ pub fn prism_popover_menu<S: 'static>(
             t.text_muted
         };
 
-        let mut left = row().grow(1.0).shrink().min_w(0.0).center_y().gap(9.0);
+        // Keep `left` on its intrinsic width (no `.grow(1.0)`, whose zero flex-basis would
+        // collapse the menu down to `min_w(168.0)` and prematurely truncate longer labels)
+        // while still shrinking cleanly once the card clamps at `max_w(268.0)`.
+        let mut left = row().shrink().min_w(0.0).center_y().gap(9.0);
         if let Some(g) = item.glyph {
             left = left.child(hac_icon(g, 15.0, icon_fg, item.selected));
         }
@@ -1289,7 +1295,6 @@ pub fn prism_popover_menu<S: 'static>(
             .key(item.key)
             .role("menuitem")
             .label(item.label)
-            .w_full()
             .px(11.0)
             .py(8.0)
             .gap(10.0)
@@ -1325,7 +1330,7 @@ pub fn prism_popover_menu<S: 'static>(
         let scroll_scope = format!("{anchor_key}-menu-scroll");
         let mut scroller = col()
             .key(scroll_scope.clone())
-            .w_full()
+            .items_stretch()
             .h(POPOVER_MAX_SCROLL_H)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
@@ -1347,6 +1352,7 @@ pub fn prism_popover_menu<S: 'static>(
     let card = col()
         .key(format!("{anchor_key}-menu"))
         .role("menu")
+        .items_stretch()
         .min_w(168.0)
         .max_w(268.0)
         .max_h(POPOVER_MAX_SCROLL_H + 12.0)

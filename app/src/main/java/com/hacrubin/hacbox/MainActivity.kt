@@ -434,9 +434,11 @@ private fun HacBoxRoot(
     val refreshingGroups by app.repository.refreshingGroupIdsFlow.collectAsStateWithLifecycle()
     var editingProfileTarget by remember { mutableStateOf<Pair<Long, ProxyProfileEntity?>?>(null) }
     var editingPolicyGroupTarget by remember { mutableStateOf<com.hacrubin.hacbox.data.model.PolicyGroupDto?>(null) }
+    var reorderPolicyOriginId by rememberSaveable { mutableLongStateOf(0L) }
     var editingRuleTarget by remember { mutableStateOf<com.hacrubin.hacbox.data.db.RoutingRuleEntity?>(null) }
     var editingNewProtocol by remember { mutableStateOf(com.hacrubin.hacbox.data.model.ProxyProtocol.VLESS) }
     var qrScanTargetGroupId by remember { mutableLongStateOf(-1L) }
+    var locateNodeRequestSeq by remember { mutableIntStateOf(0) }
     var focusedPolicyGroupTag by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(openScanQrRequest) {
@@ -453,12 +455,15 @@ private fun HacBoxRoot(
     val groupFileActions = rememberGroupFileActions(
         app.repository, settings.policyGroupsEnabled, strings, snackbarHostState,
     ) { groupId ->
-        val affectsLiveGroups = activeScopedPolicyGroups.any { policy ->
+        if (settings.outboundMode == OutboundMode.DIRECT) return@rememberGroupFileActions
+        val affectsLiveGroups = settings.policyGroupsEnabled && activeScopedPolicyGroups.any { policy ->
             val sources = policy.sourceGroupIds
             (sources.isEmpty() && policy.includeAllNodes) ||
                 groupId in sources || (-1L in sources && resolvedDashActiveGroupId == groupId)
         }
-        if (affectsLiveGroups) app.coreController.reloadIfRunning(context)
+        if (affectsLiveGroups || settings.smartMode.forGroup(groupId, settings.policyGroupsEnabled) != null) {
+            app.coreController.reloadIfRunning(context)
+        }
     }
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -533,6 +538,8 @@ private fun HacBoxRoot(
             try {
                 if (action()) {
                     app.coreController.reloadIfRunning(context)
+                } else {
+                    app.coreController.refreshRuntimeGroups()
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -626,6 +633,12 @@ private fun HacBoxRoot(
             }
 
             val count = app.repository.importFromText(text, groupId)
+            if (count > 0 &&
+                settings.outboundMode != OutboundMode.DIRECT &&
+                settings.smartMode.forGroup(groupId, settings.policyGroupsEnabled) != null
+            ) {
+                app.coreController.reloadIfRunning(context)
+            }
             val msg = when {
                 count > 0 -> strings.importedNodes(count)
                 fromQr -> strings.qrNoValidNodes
@@ -817,10 +830,23 @@ private fun HacBoxRoot(
                                 val isActiveTab = isSelectedTab && isHomeTop
                                 val tabHazeKey = tab.name
                                 when (tab) {
-                                    TopTab.DASHBOARD -> DashboardScreen(
+                                    TopTab.DASHBOARD -> {
+                                        val smartActiveDash = !isDirectMode &&
+                                            settings.smartMode.forGroup(activeGroupId, settings.policyGroupsEnabled) != null
+                                        val smartSnapDash = if (smartActiveDash) {
+                                            app.coreController.runtimeGroups.collectAsStateWithLifecycle().value
+                                                .firstOrNull { it.type == "smart" && it.tag == "proxy" }
+                                        } else null
+                                        val smartLeafDash = smartSnapDash?.resolved?.removePrefix("node_")?.toLongOrNull()
+                                            ?.let { id -> allProfiles.firstOrNull { it.id == id } }
+                                        DashboardScreen(
                                         coreController = app.coreController,
                                         settings = settings,
-                                        selectedProfile = selectedProfile,
+                                        selectedProfile = if (smartActiveDash) {
+                                            smartLeafDash?.copy(latencyMs = smartSnapDash?.delayMs ?: -1)
+                                                ?: selectedProfile?.copy(name = "", protocol = "", server = "", serverPort = 0, latencyMs = -1)
+                                        } else selectedProfile,
+                                        isSmartModeActive = smartActiveDash,
                                         policyModels = if (settings.policyGroupsEnabled) {
                                             rememberPolicyGroupModels(
                                                 persistedGroups = activeScopedPolicyGroups,
@@ -854,7 +880,23 @@ private fun HacBoxRoot(
                                         isHazeActive = isSelectedTab,
                                         onToggleCore = ::toggleCore,
                                         onSelectOutboundMode = { mode -> app.coreController.setOutboundMode(context, mode) },
-                                        onTestSelectedProfile = { app.coreController.testSingleProfile(it) },
+                                        onTestSelectedProfile = {
+                                            if (settings.smartMode.forGroup(activeGroupId, settings.policyGroupsEnabled) != null) {
+                                                if (coreStateRoot == CoreState.RUNNING) {
+                                                    app.coreController.resetSmartStats(false) { res ->
+                                                        scope.launch {
+                                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                                            snackbarHostState.showSnackbar(
+                                                                res.fold(
+                                                                    onSuccess = { strings.smartProbeTriggered },
+                                                                    onFailure = { it.message ?: "Smart" },
+                                                                ),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            } else app.coreController.testSingleProfile(it)
+                                        },
                                         onCopyIp = { ip -> copyToClipboard("Egress IP", ip) },
                                         onCopyText = { label, text -> copyToClipboard(label, text) },
                                         onUpdateLocalProxy = { port, allowLan, appendHttpProxy ->
@@ -872,6 +914,7 @@ private fun HacBoxRoot(
                                         },
                                         onOpenProxies = {
                                             viewingGroupId = activeGroupId
+                                            if (!isDirectMode && !settings.policyGroupsEnabled) locateNodeRequestSeq++
                                             tabTransitionSeq++
                                             currentTab = TopTab.PROXIES
                                         },
@@ -884,6 +927,7 @@ private fun HacBoxRoot(
                                         },
                                         onDismissError = { app.coreController.clearError() },
                                     )
+                                    }
 
                                     TopTab.PROXIES -> ProxiesScreen(
                                         groups = groups,
@@ -892,10 +936,35 @@ private fun HacBoxRoot(
                                         activeSubGroupId = activeGroupId,
                                         profiles = allProfiles,
                                         selectedProfileId = settings.selectedProfileId,
+                                        smartMode = settings.smartMode,
+                                        onOpenSmartSettings = { navigateSingleTop("smart_settings") },
+                                        onSelectSmart = { app.coreController.selectSmartNode(context, it) },
+                                        onSmartAction = { reset ->
+                                            app.coreController.resetSmartStats(reset) { res ->
+                                                scope.launch {
+                                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                                    snackbarHostState.showSnackbar(
+                                                        res.fold(
+                                                            onSuccess = { if (reset) strings.smartLearningReset else strings.smartProbeTriggered },
+                                                            onFailure = { it.message ?: "Smart" },
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                        },
                                         testingProfileIdsFlow = app.coreController.testingProfileIds,
                                         gridColumns = settings.proxyGridColumns,
                                         sortMode = settings.proxySortMode,
+                                        hideTimeoutNodes = settings.hideTimeoutNodes,
+                                        onToggleHideTimeoutNodes = {
+                                            scope.launch {
+                                                app.settingsRepository.update {
+                                                    it.copy(hideTimeoutNodes = !it.hideTimeoutNodes)
+                                                }
+                                            }
+                                        },
                                         showFloatingTestFab = settings.proxyFloatingTestFab,
+                                        showFloatingLocateFab = settings.proxyFloatingLocateFab,
                                         isDirectMode = isDirectMode,
                                         hazeState = hazeState,
                                         hazeSourceKey = tabHazeKey,
@@ -908,6 +977,19 @@ private fun HacBoxRoot(
                                         ruleCountByGroupTag = ruleCountByGroupTag,
                                         runtimeGroupsFlow = app.coreController.runtimeGroups,
                                         testingGroupTagsFlow = app.coreController.testingGroupTags,
+                                        locateNodeRequestSeq = locateNodeRequestSeq,
+                                        onConsumeLocate = { locateNodeRequestSeq = 0 },
+                                        onLocateCurrent = {
+                                            viewingGroupId = activeGroupId
+                                            if (settings.policyGroupsEnabled) {
+                                                val target = app.coreController.egressTargetGroupTag.value
+                                                val hidden = activeScopedPolicyGroups.filter { it.hidden }.mapTo(hashSetOf()) { it.tag }
+                                                val tags = app.coreController.runtimeGroups.value.map { it.tag }.filterNot { it in hidden }.ifEmpty {
+                                                    activeScopedPolicyGroups.filterNot { it.hidden }.map { it.tag }
+                                                }
+                                                focusedPolicyGroupTag = tags.firstOrNull { it == target } ?: tags.firstOrNull()
+                                            } else locateNodeRequestSeq++
+                                        },
                                         focusedPolicyGroupTag = focusedPolicyGroupTag,
                                         onConsumeFocusedPolicyGroup = { focusedPolicyGroupTag = null },
                                         decodeConfig = app.repository::decodeConfig,
@@ -954,9 +1036,29 @@ private fun HacBoxRoot(
                                         },
                                         onDeletePolicyGroup = { dto ->
                                             scope.launch {
-                                                app.repository.deletePolicyGroup(dto.id)
-                                                app.coreController.reloadIfRunning(context)
+                                                val disabledPolicyMode = app.repository.deletePolicyGroup(dto.id)
+                                                val affectsLive = settings.outboundMode != OutboundMode.DIRECT &&
+                                                    (disabledPolicyMode || (settings.policyGroupsEnabled && dto.originGroupId == activeOriginGroupId))
+                                                if (affectsLive) {
+                                                    app.coreController.reloadIfRunning(context)
+                                                }
                                             }
+                                        },
+                                        onReorderPolicyGroups = { originId, orderedIds ->
+                                            scope.launch {
+                                                val res = app.repository.reorderPolicyGroups(originId, orderedIds)
+                                                if (res.changed && res.primaryChanged &&
+                                                    settings.policyGroupsEnabled &&
+                                                    settings.outboundMode != OutboundMode.DIRECT &&
+                                                    originId == activeOriginGroupId
+                                                ) {
+                                                    app.coreController.reloadIfRunning(context)
+                                                }
+                                            }
+                                        },
+                                        onOpenPolicyGroupReorder = { originId ->
+                                            reorderPolicyOriginId = originId
+                                            navigateSingleTop("policy_group_reorder")
                                         },
                                         onCreateNewChainProfile = { gid ->
                                             editingProfileTarget = gid to null
@@ -1024,14 +1126,18 @@ private fun HacBoxRoot(
                                         onDeduplicateNodes = { gid ->
                                             scope.launch {
                                                 val res = app.repository.deduplicateGroupProfiles(gid)
-                                                if (res.removed > 0 && res.needsReload) {
-                                                    app.coreController.reloadIfRunning(context)
+                                                if (res.removed > 0) {
+                                                    if (res.needsReload) {
+                                                        app.coreController.reloadIfRunning(context)
+                                                    } else {
+                                                        app.coreController.refreshRuntimeGroups()
+                                                    }
                                                 }
                                                 snackbarHostState.showSnackbar(strings.deduplicatedNodes(res.removed))
                                             }
                                         },
                                         onClearLatencies = { gid ->
-                                            scope.launch { app.repository.clearGroupLatencies(gid) }
+                                            scope.launch { app.coreController.clearGroupLatencies(gid) }
                                         },
                                         onRemoveFailed = { gid ->
                                             removeNodes {
@@ -1145,12 +1251,19 @@ private fun HacBoxRoot(
                                                     routingProfileId = routingProfileId,
                                                 )
                                                 if (updated != null) {
+                                                    val notDirect = settings.outboundMode != OutboundMode.DIRECT
+                                                    val isRuleMode = settings.outboundMode == OutboundMode.RULE
                                                     if (modeChanged && updated.importMode.equals("FULL_CONFIG", true) && updated.subscriptionUrl.isNotBlank()) {
                                                         val refRes = app.repository.refreshSubscriptionDetailed(updated)
-                                                        if (refRes.getOrNull()?.activeOutboundChanged == true || updated.id == activeGroupId) {
+                                                        if (notDirect && (refRes.getOrNull()?.activeOutboundChanged == true ||
+                                                                (updated.id == activeGroupId && (settings.policyGroupsEnabled || isRuleMode)))
+                                                        ) {
                                                             app.coreController.reloadIfRunning(context)
                                                         }
-                                                    } else if ((modeChanged || routingChanged) && updated.id == activeGroupId) {
+                                                    } else if (updated.id == activeGroupId && notDirect &&
+                                                        ((modeChanged && (settings.policyGroupsEnabled || isRuleMode)) ||
+                                                            (routingChanged && isRuleMode))
+                                                    ) {
                                                         app.coreController.reloadIfRunning(context)
                                                     }
                                                     snackbarHostState.showSnackbar(strings.groupSavedMsg)
@@ -1460,6 +1573,19 @@ private fun HacBoxRoot(
                     composable("routing") { entry ->
                         val activeSubGroup = groups.firstOrNull { it.id == resolvedDashActiveGroupId }
                         val boundProfileId = activeSubGroup?.routingProfileId?.trim().orEmpty()
+                        val effectiveActiveRoutingProfileId = resolveRoutingProfileId(
+                            routingProfiles,
+                            boundProfileId,
+                            settings.activeRoutingProfileId,
+                        )
+                        fun isRuleInActiveScope(ruleOriginId: Long, ruleProfileId: String): Boolean {
+                            if (settings.outboundMode != OutboundMode.RULE) return false
+                            return if (activeRuleOriginGroupId > 0L) {
+                                ruleOriginId == activeRuleOriginGroupId
+                            } else {
+                                ruleOriginId == 0L && ruleProfileId.ifBlank { "default" } == effectiveActiveRoutingProfileId
+                            }
+                        }
                         PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
                             RoutingScreen(
                                 rulesFlow = app.repository.rulesFlow,
@@ -1473,9 +1599,13 @@ private fun HacBoxRoot(
                                 isEnglish = com.hacrubin.hacbox.ui.screens.isEnglishLanguage(settings.language),
                                 onSelectRoutingProfile = { profileId ->
                                     scope.launch {
+                                        if (profileId == settings.activeRoutingProfileId) return@launch
+                                        val affectsLive = settings.outboundMode == OutboundMode.RULE &&
+                                            activeRuleOriginGroupId == 0L &&
+                                            boundProfileId.isBlank()
                                         val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
                                             app.coreController.coreState.value == CoreState.STARTING
-                                        if (isRunning) {
+                                        if (affectsLive && isRunning) {
                                             val check = app.repository.validateCandidateConfig(
                                                 context,
                                                 settings.copy(activeRoutingProfileId = profileId),
@@ -1487,48 +1617,67 @@ private fun HacBoxRoot(
                                                 return@launch
                                             }
                                         }
-                                        app.coreController.updateSettingsAndReload(context) {
-                                            it.copy(activeRoutingProfileId = profileId)
+                                        if (affectsLive) {
+                                            app.coreController.updateSettingsAndReload(context) {
+                                                it.copy(activeRoutingProfileId = profileId)
+                                            }
+                                        } else {
+                                            app.coreController.updateSettingsSync {
+                                                it.copy(activeRoutingProfileId = profileId)
+                                            }
                                         }
                                     }
                                 },
                                 onSaveRoutingProfile = { rp, seedDefaults ->
                                     scope.launch {
+                                        val prevRp = rp.id.takeIf { it.isNotBlank() }?.let { id ->
+                                            routingProfiles.firstOrNull { it.id == id }
+                                        }
                                         val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
                                             app.coreController.coreState.value == CoreState.STARTING
-                                        if (isRunning && rp.id.isNotBlank()) {
+                                        val editsActiveDefault = rp.id.isNotBlank() &&
+                                            settings.outboundMode == OutboundMode.RULE &&
+                                            activeRuleOriginGroupId == 0L &&
+                                            rp.id == effectiveActiveRoutingProfileId &&
+                                            !rp.defaultOutbound.equals(prevRp?.defaultOutbound, ignoreCase = true)
+                                        if (isRunning && editsActiveDefault) {
                                             val resolvedGrpId = selectedProfile?.groupId?.takeIf { it > 0L }
                                                 ?: settings.selectedGroupId.takeIf { it > 0L }
                                                 ?: groups.firstOrNull()?.id
                                                 ?: 0L
-                                            val activeGrp = if (resolvedGrpId > 0L) app.repository.getGroup(resolvedGrpId) else null
-                                            val effectiveProfileId = resolveRoutingProfileId(routingProfiles, activeGrp?.routingProfileId, settings.activeRoutingProfileId)
-                                            if (rp.id == effectiveProfileId && activeRuleOriginGroupId == 0L) {
-                                                val (curRules, _) = app.repository.effectiveRoutingForGroup(
-                                                    subGroupId = resolvedGrpId,
-                                                    policyMode = settings.policyGroupsEnabled,
-                                                    globalProfileId = settings.activeRoutingProfileId,
+                                            val (curRules, _) = app.repository.effectiveRoutingForGroup(
+                                                subGroupId = resolvedGrpId,
+                                                policyMode = settings.policyGroupsEnabled,
+                                                globalProfileId = settings.activeRoutingProfileId,
+                                            )
+                                            val nextOut = if (rp.defaultOutbound.equals("direct", ignoreCase = true)) "direct" else "proxy"
+                                            val check = app.repository.validateCandidateConfig(
+                                                context = context,
+                                                settings = settings,
+                                                overrideRouting = curRules to nextOut,
+                                            )
+                                            if (check.isFailure) {
+                                                snackbarHostState.showSnackbar(
+                                                    check.exceptionOrNull()?.message ?: "Routing profile validation failed",
                                                 )
-                                                val nextOut = if (rp.defaultOutbound.equals("direct", ignoreCase = true)) "direct" else "proxy"
-                                                val check = app.repository.validateCandidateConfig(
-                                                    context = context,
-                                                    settings = settings,
-                                                    overrideRouting = curRules to nextOut,
-                                                )
-                                                if (check.isFailure) {
-                                                    snackbarHostState.showSnackbar(
-                                                        check.exceptionOrNull()?.message ?: "Routing profile validation failed",
-                                                    )
-                                                    return@launch
-                                                }
+                                                return@launch
                                             }
                                         }
                                         val saved = app.repository.saveRoutingProfile(rp, seedDefaults)
                                         if (rp.id.isBlank()) {
-                                            app.coreController.updateSettingsAndReload(context) {
-                                                it.copy(activeRoutingProfileId = saved.id)
+                                            val activatesLive = settings.outboundMode == OutboundMode.RULE &&
+                                                activeRuleOriginGroupId == 0L &&
+                                                boundProfileId.isBlank()
+                                            if (activatesLive) {
+                                                app.coreController.updateSettingsAndReload(context) {
+                                                    it.copy(activeRoutingProfileId = saved.id)
+                                                }
+                                            } else {
+                                                app.coreController.updateSettingsSync {
+                                                    it.copy(activeRoutingProfileId = saved.id)
+                                                }
                                             }
-                                        } else {
+                                        } else if (editsActiveDefault) {
                                             app.coreController.reloadIfRunning(context)
                                         }
                                     }
@@ -1536,68 +1685,74 @@ private fun HacBoxRoot(
                                 onDuplicateRoutingProfile = { sourceId, newName ->
                                     scope.launch {
                                         val created = app.repository.duplicateRoutingProfile(sourceId, newName)
-                                        app.coreController.updateSettingsAndReload(context) {
-                                            it.copy(activeRoutingProfileId = created.id)
+                                        // Duplicating the currently effective profile produces byte-identical routing.
+                                        val affectsLive = settings.outboundMode == OutboundMode.RULE &&
+                                            activeRuleOriginGroupId == 0L &&
+                                            boundProfileId.isBlank() &&
+                                            sourceId != effectiveActiveRoutingProfileId
+                                        if (affectsLive) {
+                                            app.coreController.updateSettingsAndReload(context) {
+                                                it.copy(activeRoutingProfileId = created.id)
+                                            }
+                                        } else {
+                                            app.coreController.updateSettingsSync {
+                                                it.copy(activeRoutingProfileId = created.id)
+                                            }
                                         }
                                     }
                                 },
                                 onDeleteRoutingProfile = { profileId ->
                                     scope.launch {
+                                        val affectsLive = settings.outboundMode == OutboundMode.RULE &&
+                                            activeRuleOriginGroupId == 0L &&
+                                            profileId == effectiveActiveRoutingProfileId
                                         app.repository.deleteRoutingProfile(profileId)
-                                        app.coreController.reloadIfRunning(context)
+                                        if (affectsLive) {
+                                            app.coreController.reloadIfRunning(context)
+                                        }
                                     }
                                 },
                                 onToggleRule = { id, enabled ->
                                     scope.launch {
+                                        val all = app.repository.getAllRules()
+                                        val target = all.firstOrNull { it.id == id } ?: return@launch
+                                        if (target.enabled == enabled) return@launch
                                         val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
                                             app.coreController.coreState.value == CoreState.STARTING
-                                        if (isRunning) {
-                                            val all = app.repository.getAllRules()
-                                            val target = all.firstOrNull { it.id == id }
-                                            if (target != null) {
-                                                val resolvedGrpId = selectedProfile?.groupId?.takeIf { it > 0L }
-                                                    ?: settings.selectedGroupId.takeIf { it > 0L }
-                                                    ?: groups.firstOrNull()?.id
-                                                    ?: 0L
-                                                val activeGrp = if (resolvedGrpId > 0L) app.repository.getGroup(resolvedGrpId) else null
-                                                val effectiveProfileId = resolveRoutingProfileId(routingProfiles, activeGrp?.routingProfileId, settings.activeRoutingProfileId)
-                                                val isFullSubOwnedNow = settings.policyGroupsEnabled &&
-                                                    activeGrp != null && activeGrp.importMode.equals("FULL_CONFIG", ignoreCase = true) &&
-                                                    (activeGrp.finalOutbound.isNotBlank() || all.any { it.originGroupId == resolvedGrpId })
-                                                val affectsActive = if (target.originGroupId > 0L) {
-                                                    isFullSubOwnedNow && target.originGroupId == resolvedGrpId
-                                                } else {
-                                                    !isFullSubOwnedNow && target.profileId.ifBlank { "default" } == effectiveProfileId
-                                                }
-                                                if (affectsActive) {
-                                                    val (activeRules, defaultOut) = app.repository.effectiveRoutingForGroup(
-                                                        subGroupId = resolvedGrpId,
-                                                        policyMode = settings.policyGroupsEnabled,
-                                                        globalProfileId = settings.activeRoutingProfileId,
-                                                    )
-                                                    val candidateRules = if (enabled) {
-                                                        val toggled = target.copy(enabled = true)
-                                                        val merged = activeRules.filterNot { it.id == id } + toggled
-                                                        merged.sortedWith(compareBy({ it.orderIndex }, { it.id }))
-                                                    } else {
-                                                        activeRules.filterNot { it.id == id }
-                                                    }
-                                                    val check = app.repository.validateCandidateConfig(
-                                                        context = context,
-                                                        settings = settings,
-                                                        overrideRouting = candidateRules to defaultOut,
-                                                    )
-                                                    if (check.isFailure) {
-                                                        snackbarHostState.showSnackbar(
-                                                            check.exceptionOrNull()?.message ?: "Rule validation failed",
-                                                        )
-                                                        return@launch
-                                                    }
-                                                }
+                                        val affectsActive = isRuleInActiveScope(target.originGroupId, target.profileId)
+                                        if (isRunning && affectsActive) {
+                                            val resolvedGrpId = selectedProfile?.groupId?.takeIf { it > 0L }
+                                                ?: settings.selectedGroupId.takeIf { it > 0L }
+                                                ?: groups.firstOrNull()?.id
+                                                ?: 0L
+                                            val (activeRules, defaultOut) = app.repository.effectiveRoutingForGroup(
+                                                subGroupId = resolvedGrpId,
+                                                policyMode = settings.policyGroupsEnabled,
+                                                globalProfileId = settings.activeRoutingProfileId,
+                                            )
+                                            val candidateRules = if (enabled) {
+                                                val toggled = target.copy(enabled = true)
+                                                val merged = activeRules.filterNot { it.id == id } + toggled
+                                                merged.sortedWith(compareBy({ it.orderIndex }, { it.id }))
+                                            } else {
+                                                activeRules.filterNot { it.id == id }
+                                            }
+                                            val check = app.repository.validateCandidateConfig(
+                                                context = context,
+                                                settings = settings,
+                                                overrideRouting = candidateRules to defaultOut,
+                                            )
+                                            if (check.isFailure) {
+                                                snackbarHostState.showSnackbar(
+                                                    check.exceptionOrNull()?.message ?: "Rule validation failed",
+                                                )
+                                                return@launch
                                             }
                                         }
                                         app.repository.toggleRule(id, enabled)
-                                        app.coreController.reloadIfRunning(context)
+                                        if (affectsActive) {
+                                            app.coreController.reloadIfRunning(context)
+                                        }
                                     }
                                 },
                                 onAddRule = { targetProfileId ->
@@ -1620,13 +1775,24 @@ private fun HacBoxRoot(
                                 onDeleteRule = { rule ->
                                     scope.launch {
                                         app.repository.deleteRule(rule)
-                                        app.coreController.reloadIfRunning(context)
+                                        if (rule.enabled && isRuleInActiveScope(rule.originGroupId, rule.profileId)) {
+                                            app.coreController.reloadIfRunning(context)
+                                        }
                                     }
                                 },
                                 onReorderRules = { expected, orderedIds ->
                                     scope.launch {
                                         if (app.repository.reorderRoutingRules(expected, orderedIds)) {
-                                            app.coreController.reloadIfRunning(context)
+                                            val first = expected.firstOrNull()
+                                            val enabledBefore = expected.filter { it.enabled }.map { it.id }
+                                            val enabledSet = enabledBefore.toHashSet()
+                                            val enabledAfter = orderedIds.filter { it in enabledSet }
+                                            if (first != null &&
+                                                enabledBefore != enabledAfter &&
+                                                isRuleInActiveScope(first.originGroupId, first.profileId)
+                                            ) {
+                                                app.coreController.reloadIfRunning(context)
+                                            }
                                         } else {
                                             snackbarHostState.showSnackbar(strings.routingOrderChanged)
                                         }
@@ -1661,7 +1827,9 @@ private fun HacBoxRoot(
                                 onResetDefaultRules = { targetProfileId ->
                                     scope.launch {
                                         app.repository.resetDefaultRules(targetProfileId)
-                                        app.coreController.reloadIfRunning(context)
+                                        if (isRuleInActiveScope(0L, targetProfileId)) {
+                                            app.coreController.reloadIfRunning(context)
+                                        }
                                         snackbarHostState.showSnackbar(strings.defaultRulesRestored)
                                     }
                                 },
@@ -1846,13 +2014,24 @@ private fun HacBoxRoot(
                                 availableRuleSetTags = availableRuleSetTags,
                                 onRemoveFromPerAppBypass = { pkgs ->
                                     scope.launch {
+                                        val pkgSet = pkgs.toSet()
+                                        var removedAny = false
+                                        var shouldReload = false
                                         app.repository.settings.update { cur ->
+                                            val intersection = cur.perAppBypassPackages.intersect(pkgSet)
+                                            if (intersection.isEmpty()) return@update cur
+                                            removedAny = true
+                                            shouldReload = cur.serviceMode == ServiceMode.VPN &&
+                                                cur.perAppEnabled &&
+                                                cur.perAppBypassMode
                                             cur.withPerAppPackages(
                                                 bypassMode = true,
-                                                packages = cur.perAppBypassPackages - pkgs.toSet(),
+                                                packages = cur.perAppBypassPackages - pkgSet,
                                             )
                                         }
-                                        app.coreController.reloadIfRunning(context)
+                                        if (removedAny && shouldReload) {
+                                            app.coreController.reloadIfRunning(context)
+                                        }
                                     }
                                 },
                                 onSave = { saved ->
@@ -1870,51 +2049,55 @@ private fun HacBoxRoot(
                                             snackbarHostState.showSnackbar(e.message ?: "Rule validation failed")
                                             return@launch
                                         }
+                                        val resolvedGrpId = selectedProfile?.groupId?.takeIf { it > 0L }
+                                            ?: settings.selectedGroupId.takeIf { it > 0L }
+                                            ?: groups.firstOrNull()?.id
+                                            ?: 0L
+                                        val activeGrp = if (resolvedGrpId > 0L) app.repository.getGroup(resolvedGrpId) else null
+                                        val effectiveProfileId = resolveRoutingProfileId(routingProfiles, activeGrp?.routingProfileId, settings.activeRoutingProfileId)
+                                        val isFullSubOwnedNow = settings.policyGroupsEnabled &&
+                                            activeGrp != null && activeGrp.importMode.equals("FULL_CONFIG", ignoreCase = true) &&
+                                            (activeGrp.finalOutbound.isNotBlank() || app.repository.getAllRules().any { it.originGroupId == resolvedGrpId })
+                                        val inActiveScope = settings.outboundMode == OutboundMode.RULE && if (candidate.originGroupId > 0L) {
+                                            isFullSubOwnedNow && candidate.originGroupId == resolvedGrpId
+                                        } else {
+                                            !isFullSubOwnedNow && candidate.profileId.ifBlank { "default" } == effectiveProfileId
+                                        }
+                                        val affectsEffectiveRuntime = inActiveScope && if (initialRule.id == 0L) {
+                                            candidate.enabled
+                                        } else {
+                                            (initialRule.enabled || candidate.enabled) &&
+                                                initialRule.copy(name = "") != candidate.copy(name = "")
+                                        }
                                         val isRunning = app.coreController.coreState.value == CoreState.RUNNING ||
                                             app.coreController.coreState.value == CoreState.STARTING
-                                        if (isRunning) {
-                                            val resolvedGrpId = selectedProfile?.groupId?.takeIf { it > 0L }
-                                                ?: settings.selectedGroupId.takeIf { it > 0L }
-                                                ?: groups.firstOrNull()?.id
-                                                ?: 0L
-                                            val activeGrp = if (resolvedGrpId > 0L) app.repository.getGroup(resolvedGrpId) else null
-                                            val effectiveProfileId = resolveRoutingProfileId(routingProfiles, activeGrp?.routingProfileId, settings.activeRoutingProfileId)
-                                            val isFullSubOwnedNow = settings.policyGroupsEnabled &&
-                                                activeGrp != null && activeGrp.importMode.equals("FULL_CONFIG", ignoreCase = true) &&
-                                                (activeGrp.finalOutbound.isNotBlank() || app.repository.getAllRules().any { it.originGroupId == resolvedGrpId })
-                                            val affectsActive = if (candidate.originGroupId > 0L) {
-                                                isFullSubOwnedNow && candidate.originGroupId == resolvedGrpId
+                                        if (isRunning && affectsEffectiveRuntime) {
+                                            val (activeRules, defaultOut) = app.repository.effectiveRoutingForGroup(
+                                                subGroupId = resolvedGrpId,
+                                                policyMode = settings.policyGroupsEnabled,
+                                                globalProfileId = settings.activeRoutingProfileId,
+                                            )
+                                            val withoutPrev = if (candidate.id > 0L) activeRules.filterNot { it.id == candidate.id } else activeRules
+                                            val merged = if (candidate.enabled) {
+                                                (withoutPrev + candidate).sortedWith(compareBy({ it.orderIndex }, { it.id }))
                                             } else {
-                                                !isFullSubOwnedNow && candidate.profileId.ifBlank { "default" } == effectiveProfileId
+                                                withoutPrev
                                             }
-                                            if (affectsActive) {
-                                                val (activeRules, defaultOut) = app.repository.effectiveRoutingForGroup(
-                                                    subGroupId = resolvedGrpId,
-                                                    policyMode = settings.policyGroupsEnabled,
-                                                    globalProfileId = settings.activeRoutingProfileId,
+                                            val check = app.repository.validateCandidateConfig(
+                                                context = context,
+                                                settings = settings,
+                                                overrideRouting = merged to defaultOut,
+                                            )
+                                            if (check.isFailure) {
+                                                snackbarHostState.showSnackbar(
+                                                    check.exceptionOrNull()?.message ?: "Rule validation failed",
                                                 )
-                                                val withoutPrev = if (candidate.id > 0L) activeRules.filterNot { it.id == candidate.id } else activeRules
-                                                val merged = if (candidate.enabled) {
-                                                    (withoutPrev + candidate).sortedWith(compareBy({ it.orderIndex }, { it.id }))
-                                                } else {
-                                                    withoutPrev
-                                                }
-                                                val check = app.repository.validateCandidateConfig(
-                                                    context = context,
-                                                    settings = settings,
-                                                    overrideRouting = merged to defaultOut,
-                                                )
-                                                if (check.isFailure) {
-                                                    snackbarHostState.showSnackbar(
-                                                        check.exceptionOrNull()?.message ?: "Rule validation failed",
-                                                    )
-                                                    return@launch
-                                                }
+                                                return@launch
                                             }
                                         }
                                         app.repository.saveRule(candidate)
                                         navController.popBackStack()
-                                        if (!app.coreController.reloadAndAwaitIfRunning(context)) {
+                                        if (affectsEffectiveRuntime && !app.coreController.reloadAndAwaitIfRunning(context)) {
                                             snackbarHostState.showSnackbar(strings.ruleReloadFailed)
                                         }
                                     }
@@ -1951,6 +2134,88 @@ private fun HacBoxRoot(
                         }
                     }
 
+                    composable("smart_settings") { entry ->
+                        PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
+                            com.hacrubin.hacbox.ui.screens.SmartSettingsScreen(
+                                initial = settings.smartMode,
+                                isSmartActiveAndRunning = coreStateRoot == CoreState.RUNNING &&
+                                    settings.smartMode.forGroup(activeGroupId, settings.policyGroupsEnabled) != null,
+                                onSave = { next ->
+                                    app.coreController.updateSmartModeSettings(context, next)
+                                    navController.popBackStack()
+                                },
+                                onProbeNow = { done ->
+                                    app.coreController.resetSmartStats(false) { res ->
+                                        done()
+                                        scope.launch {
+                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                            snackbarHostState.showSnackbar(
+                                                res.fold(
+                                                    onSuccess = { strings.smartProbeTriggered },
+                                                    onFailure = { it.message ?: "Smart" },
+                                                ),
+                                            )
+                                        }
+                                    }
+                                },
+                                onResetLearning = { done ->
+                                    app.coreController.resetSmartStats(true) { res ->
+                                        done()
+                                        scope.launch {
+                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                            snackbarHostState.showSnackbar(
+                                                res.fold(
+                                                    onSuccess = { strings.smartLearningReset },
+                                                    onFailure = { it.message ?: "Smart" },
+                                                ),
+                                            )
+                                        }
+                                    }
+                                },
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
+                    }
+
+                    composable("policy_group_reorder") { entry ->
+                        val reorderCandidates = remember(policyGroups, reorderPolicyOriginId) {
+                            policyGroups
+                                .filter { it.originGroupId == reorderPolicyOriginId && !it.hidden && it.id > 0L }
+                                .sortedWith(compareBy({ it.orderIndex }, { it.id }))
+                        }
+                        val scopeLabel = remember(groups, reorderPolicyOriginId) {
+                            if (reorderPolicyOriginId > 0L) {
+                                groups.firstOrNull { it.id == reorderPolicyOriginId }?.name
+                            } else {
+                                null
+                            }
+                        }
+                        val isEnglish = com.hacrubin.hacbox.ui.screens.isEnglishLanguage(settings.language)
+                        PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
+                            com.hacrubin.hacbox.ui.screens.PolicyGroupReorderScreen(
+                                groups = reorderCandidates,
+                                scopeLabel = scopeLabel,
+                                stripEmojis = settings.stripGroupEmojis,
+                                isEnglish = isEnglish,
+                                onSave = { orderedIds ->
+                                    val targetOriginId = reorderPolicyOriginId
+                                    scope.launch {
+                                        val res = app.repository.reorderPolicyGroups(targetOriginId, orderedIds)
+                                        if (res.changed && res.primaryChanged &&
+                                            settings.policyGroupsEnabled &&
+                                            settings.outboundMode != OutboundMode.DIRECT &&
+                                            targetOriginId == activeOriginGroupId
+                                        ) {
+                                            app.coreController.reloadIfRunning(context)
+                                        }
+                                        navController.popBackStack()
+                                    }
+                                },
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
+                    }
+
                     composable("policy_group_editor") { entry ->
                         val initialDto = editingPolicyGroupTarget ?: com.hacrubin.hacbox.data.model.PolicyGroupDto(
                             type = "selector",
@@ -1976,7 +2241,24 @@ private fun HacBoxRoot(
                                             dto, ruleEdits, bindingOriginId, bindingProfileId,
                                         )
                                         if (res.isSuccess) {
-                                            app.coreController.reloadIfRunning(context)
+                                            val nonUiChanged = initialDto.id == 0L ||
+                                                initialDto.copy(hidden = dto.hidden) != dto
+                                            val groupAffectsLive = settings.policyGroupsEnabled &&
+                                                dto.originGroupId.coerceAtLeast(0L) == activeOriginGroupId &&
+                                                nonUiChanged
+                                            val activeSub = groups.firstOrNull { it.id == resolvedDashActiveGroupId }
+                                            val effectiveActiveProfileId = resolveRoutingProfileId(
+                                                routingProfiles,
+                                                activeSub?.routingProfileId,
+                                                settings.activeRoutingProfileId,
+                                            )
+                                            val rulesAffectLive = settings.outboundMode == OutboundMode.RULE &&
+                                                ruleEdits.isNotEmpty() &&
+                                                bindingOriginId == activeRuleOriginGroupId &&
+                                                (bindingOriginId > 0L || bindingProfileId == effectiveActiveProfileId)
+                                            if (settings.outboundMode != OutboundMode.DIRECT && (groupAffectsLive || rulesAffectLive)) {
+                                                app.coreController.reloadIfRunning(context)
+                                            }
                                             navController.popBackStack()
                                         } else {
                                             snackbarHostState.showSnackbar(res.exceptionOrNull()?.message ?: "Save failed")
@@ -2054,8 +2336,18 @@ private fun HacBoxRoot(
                                 },
                                 onSave = { id, name, cfg ->
                                     scope.launch {
-                                        app.repository.saveProfile(id, targetGroupId, name, cfg)
-                                        if (settings.policyGroupsEnabled || (id > 0L && id == settings.selectedProfileId)) {
+                                        val encodedCfg = app.repository.encodeConfig(cfg)
+                                        val configChanged = existing == null || existing.configJson != encodedCfg
+                                        val nameChanged = existing == null || existing.name != name
+                                        val savedId = app.repository.saveProfile(id, targetGroupId, name, cfg)
+                                        if ((configChanged || nameChanged) &&
+                                            app.repository.shouldReloadAfterProfileSave(
+                                                savedId = savedId,
+                                                targetGroupId = targetGroupId,
+                                                configChanged = configChanged,
+                                                nameChanged = nameChanged,
+                                            )
+                                        ) {
                                             app.coreController.reloadIfRunning(context)
                                         }
                                         navController.popBackStack()
@@ -2144,8 +2436,18 @@ private fun HacBoxRoot(
                                 onValidateJson = { app.coreController.checkSingBoxConfig(it) },
                                 onSave = { id, name, cfg ->
                                     scope.launch {
-                                        app.repository.saveProfile(id, targetGroupId, name, cfg)
-                                        if (settings.policyGroupsEnabled || (id > 0L && id == settings.selectedProfileId)) {
+                                        val encodedCfg = app.repository.encodeConfig(cfg)
+                                        val configChanged = existing == null || existing.configJson != encodedCfg
+                                        val nameChanged = existing == null || existing.name != name
+                                        val savedId = app.repository.saveProfile(id, targetGroupId, name, cfg)
+                                        if ((configChanged || nameChanged) &&
+                                            app.repository.shouldReloadAfterProfileSave(
+                                                savedId = savedId,
+                                                targetGroupId = targetGroupId,
+                                                configChanged = configChanged,
+                                                nameChanged = nameChanged,
+                                            )
+                                        ) {
                                             app.coreController.reloadIfRunning(context)
                                         }
                                         navController.popBackStack()

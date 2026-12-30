@@ -100,6 +100,13 @@ fn resolved_country_code(state: &HacAppState) -> String {
         }
     }
 
+    if use_proxy_exit && state.smart_active() {
+        return state
+            .smart_target()
+            .and_then(|(p, _)| infer_country_code_from_node_name(&p.name))
+            .unwrap_or("WORLD")
+            .to_string();
+    }
     if use_proxy_exit {
         if state.settings.policy_groups_enabled.unwrap_or(false)
             && let Some(group) = active_group
@@ -466,53 +473,111 @@ fn quality_meta(
     info: &EgressIpInfo,
     theme: &HacTheme,
     locale: ResolvedLocale,
-) -> Option<(String, Color)> {
+) -> Option<(String, Color, usize)> {
     let t = &theme.tokens;
     let q = info.quality.trim().to_ascii_lowercase();
     if q.is_empty() {
         return None;
     }
-    let (label, color) = match q.as_str() {
+    let (label, color, lit) = match q.as_str() {
         "clean" | "low" => (
             match locale {
-                ResolvedLocale::En => "Purity Clean",
-                ResolvedLocale::ZhTw => "純淨度 極佳",
-                ResolvedLocale::ZhCn => "纯净度 极佳",
+                ResolvedLocale::En => "Clean",
+                ResolvedLocale::ZhTw => "極佳",
+                ResolvedLocale::ZhCn => "极佳",
             },
             t.green,
+            4,
         ),
         "good" => (
             match locale {
-                ResolvedLocale::En => "Purity Good",
-                ResolvedLocale::ZhTw => "純淨度 良好",
-                ResolvedLocale::ZhCn => "纯净度 良好",
+                ResolvedLocale::En => "Good",
+                ResolvedLocale::ZhTw => "良好",
+                ResolvedLocale::ZhCn => "良好",
             },
-            t.primary,
+            t.blue,
+            3,
         ),
         "moderate" | "medium" | "fair" => (
             match locale {
-                ResolvedLocale::En => "Purity Fair",
-                ResolvedLocale::ZhTw => "純淨度 一般",
-                ResolvedLocale::ZhCn => "纯净度 一般",
+                ResolvedLocale::En => "Fair",
+                ResolvedLocale::ZhTw => "一般",
+                ResolvedLocale::ZhCn => "一般",
             },
             t.amber,
+            2,
         ),
         "risky" | "high" | "poor" => (
             match locale {
-                ResolvedLocale::En => "Purity Risky",
-                ResolvedLocale::ZhTw => "純淨度 較差",
-                ResolvedLocale::ZhCn => "纯净度 较差",
+                ResolvedLocale::En => "Risky",
+                ResolvedLocale::ZhTw => "高風險",
+                ResolvedLocale::ZhCn => "高风险",
             },
             t.red,
+            1,
         ),
-        _ => (info.quality.as_str(), t.text_muted),
+        _ => return None,
     };
-    Some((label.to_string(), color))
+    Some((label.to_string(), color, lit))
+}
+
+fn risk_points(info: &EgressIpInfo) -> Option<f64> {
+    info.abuser_score.filter(|v| (0.0..=100.0).contains(v))
+}
+
+fn is_ipapi_source(info: &EgressIpInfo) -> bool {
+    info.source.trim().eq_ignore_ascii_case("ipapi.is")
+}
+
+fn score_text(points: f64) -> String {
+    let points = if points == 0.0 { 0.0 } else { points };
+    if points > 0.0 && points < 0.01 {
+        return "<0.01".into();
+    }
+    if points > 99.99 && points < 100.0 {
+        return ">99.99".into();
+    }
+    format!("{points:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+fn quality_meter(
+    info: &EgressIpInfo,
+    theme: &HacTheme,
+    s: &UiStrings,
+    compact: bool,
+) -> Option<El> {
+    let (grade, tint, lit) = quality_meta(info, theme, s.locale)?;
+    let mut bars = row().center_y().gap(2.0);
+    for index in 0..4 {
+        bars = bars.child(row().w(8.0).h(5.0).radius(2.0).fill(if index < lit {
+            tint
+        } else {
+            theme.tokens.text.alpha(0.14)
+        }));
+    }
+    let mut meter = row().center_y().gap(6.0).label(grade.clone()).child(bars);
+    if let Some(risk) = risk_points(info).filter(|_| !is_ipapi_source(info)) {
+        let risk_text = score_text(risk);
+        let label = if compact {
+            format!("{} {risk_text}%", s.ip_risk)
+        } else if lit == 1 {
+            format!("{grade} {risk_text}%")
+        } else {
+            format!("{grade} {} {risk_text}%", s.ip_risk)
+        };
+        meter = meter.child(text(label).font(theme.ty.caption).color(tint));
+    } else if !compact {
+        meter = meter.child(text(grade).font(theme.ty.caption).color(tint));
+    }
+    Some(meter)
 }
 
 fn ip_type_label(info: &EgressIpInfo, locale: ResolvedLocale) -> Option<String> {
     let raw = info.ip_type.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("unknown") {
         return None;
     }
     let label = match raw.to_ascii_lowercase().as_str() {
@@ -531,6 +596,11 @@ fn ip_type_label(info: &EgressIpInfo, locale: ResolvedLocale) -> Option<String> 
             ResolvedLocale::ZhTw => "行動 IP",
             ResolvedLocale::ZhCn => "移动 IP",
         },
+        "education" => match locale {
+            ResolvedLocale::En => "Education",
+            ResolvedLocale::ZhTw => "教育網",
+            ResolvedLocale::ZhCn => "教育网",
+        },
         "business" | "corporate" => match locale {
             ResolvedLocale::En => "Business",
             ResolvedLocale::ZhTw => "商寬 IP",
@@ -543,7 +613,7 @@ fn ip_type_label(info: &EgressIpInfo, locale: ResolvedLocale) -> Option<String> 
 
 /// 1:1 Electron Classic Seamless Egress IP Zone (`DashboardPage.tsx` lines 650-740):
 /// - Row 1: `[36×24 flag]` + IP + `[代理出口]` (borderless soft-blue pill),
-///   sub-tags `[机房 IP]` (neutral `t.block`) + `[纯净度 良好]` (soft-blue pill),
+///   IP type and four-segment quality meter,
 ///   circular `t.block` refresh button on right.
 /// - Row 2: dedicated full-width `组织 <org>` row with far-right `ChevronDown` toggling drawer.
 fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
@@ -628,14 +698,14 @@ fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static 
         .key("dash-classic-egress-tags")
         .center_y()
         .flex_wrap()
-        .gap(6.0);
+        .gap(12.0);
     let mut has_sub_tags = false;
     if let Some(type_lbl) = ip_type_label(info, s.locale) {
-        sub_tags = sub_tags.child(tiny_tag_pill(theme, type_lbl, None));
+        sub_tags = sub_tags.child(text(type_lbl).font(theme.ty.caption).color(t.text_muted));
         has_sub_tags = true;
     }
-    if let Some((q_lbl, q_color)) = quality_meta(info, theme, s.locale) {
-        sub_tags = sub_tags.child(tiny_tag_pill(theme, q_lbl, Some(q_color)));
+    if let Some(meter) = quality_meter(info, theme, s, false) {
+        sub_tags = sub_tags.child(meter);
         has_sub_tags = true;
     }
 
@@ -703,9 +773,20 @@ fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static 
         .w_full()
         .gap(10.0)
         .child(top_row.key("dash-classic-egress-top"));
-    if !org_summary.is_empty() {
+    let source_trimmed = info.source.trim();
+    if !org_summary.is_empty() || !source_trimmed.is_empty() {
+        let (org_prefix, org_summary) = if org_summary.is_empty() {
+            let source = match s.locale {
+                ResolvedLocale::En => "Source",
+                ResolvedLocale::ZhTw => "探測源",
+                ResolvedLocale::ZhCn => "探测源",
+            };
+            (source, source_trimmed.to_string())
+        } else {
+            (org_prefix, org_summary)
+        };
         let expand_glyph = if state.dashboard_egress_expanded {
-            HacGlyph::ArrowUp
+            HacGlyph::ChevronUp
         } else {
             HacGlyph::ChevronDown
         };
@@ -753,7 +834,7 @@ fn build_classic_egress_zone(state: &HacAppState, theme: &HacTheme, s: &'static 
     zone
 }
 
-/// 1:1 Electron `InlineEgressControl`: flag + clickable masked/revealed IP + quality/route pill
+/// 1:1 Electron `InlineEgressControl`: flag + clickable masked/revealed IP + quality meter or route label
 /// + org/location line with chevron toggling `dashboard_egress_expanded` + trailing refresh button.
 fn build_inline_egress(
     state: &HacAppState,
@@ -795,8 +876,8 @@ fn build_inline_egress(
             }
         };
 
-        let badge = if let Some((q_label, q_color)) = quality_meta(info, theme, s.locale) {
-            tiny_tag_pill(theme, q_label, Some(q_color))
+        let badge = if let Some(meter) = quality_meter(info, theme, s, compact) {
+            meter
         } else {
             tiny_tag_pill(
                 theme,
@@ -825,7 +906,7 @@ fn build_inline_egress(
             .child(badge);
 
         let expand_glyph = if state.dashboard_egress_expanded {
-            HacGlyph::ArrowUp
+            HacGlyph::ChevronUp
         } else {
             HacGlyph::ChevronDown
         };
@@ -964,14 +1045,22 @@ fn build_egress_expanded_drawer(
     } else {
         info.asn.trim()
     };
-    let type_val = if info.ip_type.trim().is_empty() {
-        if info.is_direct {
-            s.egress_direct
-        } else {
-            s.egress_proxy
+    let type_val = ip_type_label(info, s.locale).unwrap_or_else(|| "--".into());
+    let grade = quality_meta(info, theme, s.locale).map(|v| v.0);
+    let rating = if is_ipapi_source(info)
+        && let Some(rate) = risk_points(info)
+    {
+        match grade {
+            Some(g) => format!("{g} ({} {}%)", s.ip_abuse_rate, score_text(rate)),
+            None => format!("{} {}%", s.ip_abuse_rate, score_text(rate)),
+        }
+    } else if let Some(risk) = risk_points(info) {
+        match grade {
+            Some(g) => format!("{g} ({} {}/100)", s.ip_risk, score_text(risk)),
+            None => format!("{} {}/100", s.ip_risk, score_text(risk)),
         }
     } else {
-        info.ip_type.trim()
+        grade.unwrap_or_else(|| "--".into())
     };
     let source_val = if info.source.trim().is_empty() {
         "--"
@@ -1004,6 +1093,29 @@ fn build_egress_expanded_drawer(
     };
 
     let ip_for_copy = info.ip.clone();
+    let copy_disabled = info.ip.trim().is_empty();
+    let mut copy_btn = el()
+        .key("dash-egress-copy")
+        .role("button")
+        .label(s.copy_ip)
+        .help(s.copy_ip)
+        .size(20.0, 20.0)
+        .radius(10.0)
+        .fill(Color::TRANSPARENT)
+        .center()
+        .child(hac_icon(HacGlyph::Copy, 13.0, t.text_muted, false));
+    if copy_disabled {
+        copy_btn = copy_btn.disabled(true).opacity(0.35);
+    } else {
+        copy_btn = copy_btn
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(t.hover)
+            .press_fill(t.pressed)
+            .on_press(move |st: &mut HacAppState, tx: &mut Tx| {
+                st.copy_text_with_toast(tx, ip_for_copy.clone());
+            });
+    }
     let full_ip_cell = col()
         .grow(1.0)
         .shrink()
@@ -1025,17 +1137,7 @@ fn build_egress_expanded_drawer(
                         .color(t.text)
                         .truncate(),
                 )
-                .child(micro_icon_button(
-                    theme,
-                    "dash-egress-copy",
-                    HacGlyph::Copy,
-                    s.copy_ip,
-                    false,
-                    info.ip.trim().is_empty(),
-                    move |st: &mut HacAppState, tx: &mut Tx| {
-                        st.copy_text_with_toast(tx, ip_for_copy.clone());
-                    },
-                )),
+                .child(copy_btn),
         );
 
     Some(
@@ -1061,9 +1163,13 @@ fn build_egress_expanded_drawer(
                 row()
                     .w_full()
                     .flex_wrap()
-                    .center_y()
                     .gap(14.0)
-                    .child(drawer_field(l_type, type_val.to_string(), false))
+                    .child(drawer_field(l_type, type_val, false).min_w(76.0))
+                    .child(
+                        drawer_field(s.ip_rating, rating, false)
+                            .min_w(148.0)
+                            .key("dash-egress-rating"),
+                    )
                     .child(full_ip_cell)
                     .child(drawer_field(l_source, source_val.to_string(), true)),
             ),
@@ -1851,8 +1957,19 @@ struct DashboardActiveTarget<'a> {
     profile_id: Option<i64>,
     policy_group_tag: Option<String>,
     is_policy_group: bool,
+    is_smart: bool,
     has_target: bool,
     _marker: std::marker::PhantomData<&'a ()>,
+}
+
+fn smart_strategy_label(strategy: &str, s: &'static UiStrings) -> &'static str {
+    match strategy {
+        "low_latency" => s.smart_latency,
+        "throughput" => s.smart_throughput,
+        "stability" => s.smart_stability,
+        "custom" => s.smart_custom,
+        _ => s.smart_balanced,
+    }
 }
 
 fn dashboard_policy_group_choices(state: &HacAppState) -> Vec<String> {
@@ -1887,8 +2004,10 @@ fn on_dashboard_target_press(st: &mut HacAppState, anchor_key: &'static str) {
         st.toggle_popover(anchor_key);
     } else if st.settings.policy_groups_enabled.unwrap_or(false) {
         st.navigate(NavPage::PolicyGroups);
+        super::proxies::locate_current_node(st, true);
     } else {
         st.navigate(NavPage::Proxies);
+        super::proxies::locate_current_node(st, false);
     }
 }
 
@@ -1990,6 +2109,7 @@ fn resolve_dashboard_active_target<'a>(
             profile_id: None,
             policy_group_tag: None,
             is_policy_group: false,
+            is_smart: false,
             has_target: true,
             _marker: std::marker::PhantomData,
         };
@@ -2080,6 +2200,7 @@ fn resolve_dashboard_active_target<'a>(
                 profile_id: leaf_id,
                 policy_group_tag: Some(rg.tag.clone()),
                 is_policy_group: true,
+                is_smart: false,
                 has_target: true,
                 _marker: std::marker::PhantomData,
             };
@@ -2119,12 +2240,40 @@ fn resolve_dashboard_active_target<'a>(
                 profile_id: leaf_id,
                 policy_group_tag: Some(pg.tag.clone()),
                 is_policy_group: true,
+                is_smart: false,
                 has_target: true,
                 _marker: std::marker::PhantomData,
             };
         }
     }
 
+    if state.smart_active() {
+        let target = state.smart_target();
+        let strategy = smart_strategy_label(&state.settings.smart_mode.strategy, s);
+        let sub_label = target
+            .map(|(p, _)| p.name.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(strategy)
+            .to_string();
+        let proto_short = target
+            .map(|(p, _)| protocol_short_tag(&p.protocol))
+            .unwrap_or_else(|| "Smart".to_string());
+        return DashboardActiveTarget {
+            headline: s.smart_mode_title.to_string(),
+            secondary: sub_label.clone(),
+            protocol_label: proto_short,
+            protocol_badge: target.map(|(p, _)| p.protocol.clone()),
+            host_sub: Some(sub_label),
+            latency_ms: target.map_or(-1, |(_, ms)| ms),
+            testing: false,
+            profile_id: target.map(|(p, _)| p.id),
+            policy_group_tag: None,
+            is_policy_group: false,
+            is_smart: true,
+            has_target: true,
+            _marker: std::marker::PhantomData,
+        };
+    }
     if let Some(p) = state.active_profile() {
         let host_text = if p.protocol.trim().eq_ignore_ascii_case("CHAIN") {
             let hops = p.config.chain_hops.as_ref().map(|h| h.len()).unwrap_or(0);
@@ -2153,6 +2302,7 @@ fn resolve_dashboard_active_target<'a>(
             profile_id: Some(p.id),
             policy_group_tag: None,
             is_policy_group: false,
+            is_smart: false,
             has_target: true,
             _marker: std::marker::PhantomData,
         }
@@ -2168,6 +2318,7 @@ fn resolve_dashboard_active_target<'a>(
             profile_id: None,
             policy_group_tag: None,
             is_policy_group: false,
+            is_smart: false,
             has_target: false,
             _marker: std::marker::PhantomData,
         }
@@ -2190,7 +2341,7 @@ fn mount_dashboard_policy_group_menu(
     }
     let strip_emojis = state.settings.strip_group_emojis.unwrap_or(true);
     let active_tag = resolve_dashboard_active_target(state, s).policy_group_tag;
-    let items: Vec<PrismMenuItem<HacAppState>> = choices
+    let mut items: Vec<PrismMenuItem<HacAppState>> = choices
         .into_iter()
         .map(|tag| {
             let selected = active_tag.as_deref() == Some(tag.as_str());
@@ -2207,6 +2358,18 @@ fn mount_dashboard_policy_group_menu(
             .selected(selected)
         })
         .collect();
+    items.insert(
+        0,
+        PrismMenuItem::new(
+            "dash-pg-locate",
+            s.locate_current_node,
+            |st: &mut HacAppState| {
+                st.navigate(NavPage::PolicyGroups);
+                super::proxies::locate_current_node(st, true);
+            },
+        )
+        .glyph(HacGlyph::Locate),
+    );
     prism_popover_menu(
         theme,
         anchor_key,
@@ -2311,8 +2474,12 @@ fn build_dashboard_latency_button(
         .radius(8.0)
         .hover_fill(t.hover)
         .on_press(move |st: &mut HacAppState| {
-            st.testing_profile_ids.insert(pid);
-            st.dispatch(AppCommand::TestNode(pid));
+            if st.smart_active() {
+                st.dispatch(AppCommand::SmartAction { reset: false });
+            } else {
+                st.testing_profile_ids.insert(pid);
+                st.dispatch(AppCommand::TestNode(pid));
+            }
         })
         .child(content)
 }
@@ -2420,7 +2587,7 @@ fn build_active_node_selector_card(
         sub_row = sub_row.child(protocol_tag(theme, proto));
     }
     if let Some(ref host_text) = target.host_sub {
-        sub_row = sub_row.child(if target.is_policy_group {
+        sub_row = sub_row.child(if target.is_policy_group || target.is_smart {
             flag_text_inline(theme, host_text, theme.ty.caption, t.text_muted, 15.0, 10.0)
         } else {
             text(host_text.clone())
@@ -2476,7 +2643,9 @@ fn build_active_node_selector_card(
                         .fill(t.primary.alpha(0.11))
                         .center()
                         .child(hac_icon(
-                            if target.is_policy_group {
+                            if target.is_smart {
+                                HacGlyph::Bolt
+                            } else if target.is_policy_group {
                                 HacGlyph::Route
                             } else {
                                 HacGlyph::Proxies
@@ -2555,6 +2724,19 @@ fn build_landmark_layout(
                 ),
         );
     if !is_direct_mode(state) {
+        if target.is_smart && !target.secondary.trim().is_empty() {
+            status_sub = status_sub.child(
+                flag_text_inline(
+                    theme,
+                    &target.secondary,
+                    theme.ty.caption,
+                    t.text_muted,
+                    15.0,
+                    10.0,
+                )
+                .key("dash-landmark-smart-sub"),
+            );
+        }
         let ping_key = if let Some(ref gtag) = target.policy_group_tag {
             format!("dash-active-pg-ping-{gtag}")
         } else {
@@ -3255,15 +3437,23 @@ fn build_focus_minimal_layout(
     ));
 
     if !is_direct_mode(state) {
-        if target.is_policy_group {
-            focus_node_left = focus_node_left.child(flag_text_inline(
-                theme,
-                &target.secondary,
-                theme.ty.caption,
-                t.text_muted,
-                15.0,
-                10.0,
-            ));
+        if target.is_policy_group || target.is_smart {
+            if target.is_smart
+                && let Some(ref proto) = target.protocol_badge
+            {
+                focus_node_left = focus_node_left.child(protocol_color_badge(theme, proto));
+            }
+            let shown_secondary = strip_matching_leading_flag(&target.secondary, &cc);
+            if !shown_secondary.is_empty() {
+                focus_node_left = focus_node_left.child(flag_text_inline(
+                    theme,
+                    shown_secondary,
+                    theme.ty.caption,
+                    t.text_muted,
+                    15.0,
+                    10.0,
+                ));
+            }
         } else if let Some(ref proto) = target.protocol_badge {
             focus_node_left = focus_node_left.child(protocol_color_badge(theme, proto));
         }
@@ -3426,6 +3616,19 @@ fn build_compact_layout(
                 )),
         );
     if !is_direct_mode(state) {
+        if target.is_smart && !target.secondary.trim().is_empty() {
+            top_left = top_left.child(
+                flag_text_inline(
+                    theme,
+                    &target.secondary,
+                    theme.ty.caption,
+                    t.text_muted,
+                    15.0,
+                    10.0,
+                )
+                .key("dash-compact-smart-sub"),
+            );
+        }
         let ping_key = if let Some(ref gtag) = target.policy_group_tag {
             format!("dash-compact-pg-ping-{gtag}")
         } else {
@@ -3715,6 +3918,267 @@ mod tests {
     use hacbox_core_client::{CoreState, EgressIpInfo, ProxyProfile};
     use hacbox_ui::{PaletteId, ResolvedAppearance};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn ip_meter_never_synthesizes_a_score() {
+        let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        let mut info = EgressIpInfo::default();
+        assert_eq!(risk_points(&info), None);
+        for (key, word, zh_cn, zh_tw, lit) in [
+            ("CLEAN", "Clean", "极佳", "極佳", 4),
+            ("GOOD", "Good", "良好", "良好", 3),
+            ("MODERATE", "Fair", "一般", "一般", 2),
+            ("RISKY", "Risky", "高风险", "高風險", 1),
+        ] {
+            info.quality = key.into();
+            let (level, _, count) = quality_meta(&info, &theme, ResolvedLocale::En).unwrap();
+            assert_eq!((level.as_str(), count), (word, lit));
+            let (cn_level, _, _) = quality_meta(&info, &theme, ResolvedLocale::ZhCn).unwrap();
+            assert_eq!(cn_level.as_str(), zh_cn);
+            let (tw_level, _, _) = quality_meta(&info, &theme, ResolvedLocale::ZhTw).unwrap();
+            assert_eq!(tw_level.as_str(), zh_tw);
+            assert_eq!(risk_points(&info), None);
+        }
+        for risk in [0., 0.12, 8., 100.] {
+            info.abuser_score = Some(risk);
+            assert_eq!(risk_points(&info), Some(risk));
+        }
+    }
+
+    #[test]
+    fn inline_egress_keeps_the_grade_when_space_allows() {
+        fn view(st: &HacAppState, _: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let s = hacbox_ui::i18n::strings_for(ResolvedLocale::En);
+            build_inline_egress(st, &theme, s, false)
+        }
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            String::new(),
+            String::new(),
+        );
+        st.egress_ip = Some(EgressIpInfo {
+            ip: "192.0.2.1".into(),
+            quality: "GOOD".into(),
+            source: "ip-api.com".into(),
+            ..Default::default()
+        });
+        let mut rt = Runtime::new(st, view, (520., 160.), Env::new(false, 1.));
+        rt.frame(0.);
+        let labels: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(labels.iter().any(|v| v == "Good"));
+        assert!(!labels.iter().any(|v| v.contains('%')));
+    }
+
+    #[test]
+    fn classic_meter_and_drawer_show_only_the_winning_source_score() {
+        fn view(st: &HacAppState, _: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let s = hacbox_ui::i18n::strings_for(ResolvedLocale::En);
+            build_classic_egress_zone(st, &theme, s)
+        }
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            String::new(),
+            String::new(),
+        );
+        st.egress_ip = Some(EgressIpInfo {
+            ip: "192.0.2.1".into(),
+            ip_type: "DATACENTER".into(),
+            quality: "GOOD".into(),
+            source: "ip-api.com".into(),
+            is_direct: true,
+            ..Default::default()
+        });
+        // Classic's half-width card at 1280px leaves 549px for the drawer.
+        let mut rt = Runtime::new(st, view, (549., 420.), Env::new(false, 1.));
+        rt.frame(0.);
+        let (x, y) = rt
+            .find("dash-egress-expand")
+            .expect("expand without org or ASN");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        assert!(rt.state.dashboard_egress_expanded);
+        let texts = |rt: &Runtime<HacAppState>| {
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+        };
+        let unscored = texts(&rt);
+        let rating = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("dash-egress-rating"))
+            .unwrap();
+        assert!(
+            rating.rect[2] >= 148.,
+            "rating column clipped: {:?}",
+            rating.rect
+        );
+        assert!(unscored.iter().any(|t| t == "Good"));
+        assert!(!unscored.iter().any(|t| t.contains('%')));
+        for (quality, risk, meter, rating) in [
+            ("GOOD", 0., "Good Risk 0%", "Good (Risk 0/100)"),
+            ("GOOD", 8., "Good Risk 8%", "Good (Risk 8/100)"),
+            ("GOOD", 0.12, "Good Risk 0.12%", "Good (Risk 0.12/100)"),
+            ("RISKY", 78., "Risky 78%", "Risky (Risk 78/100)"),
+        ] {
+            rt.update(|st, _| {
+                let info = st.egress_ip.as_mut().unwrap();
+                info.source = "ipquery.io".into();
+                info.quality = quality.into();
+                info.abuser_score = Some(risk);
+            });
+            rt.frame(0.05);
+            let scored = texts(&rt);
+            assert!(
+                !scored.iter().any(|t| t.contains('·')),
+                "unexpected middle dot: {scored:?}"
+            );
+            for item in [meter, rating, "Datacenter", "ipquery.io"] {
+                assert!(
+                    scored.iter().any(|t| t == item),
+                    "missing {item}: {scored:?}"
+                );
+            }
+        }
+        rt.update(|st, _| {
+            let info = st.egress_ip.as_mut().unwrap();
+            info.source = "ipapi.is".into();
+            info.quality = "RISKY".into();
+            info.abuser_score = Some(8.);
+        });
+        rt.frame(0.05);
+        let labels = texts(&rt);
+        assert!(labels.iter().any(|v| v == "Risky"));
+        assert!(labels.iter().any(|v| v == "Risky (Abuse rate 8%)"));
+        assert!(!labels.iter().any(|v| v == "Risky 8%"));
+        assert!(!labels.iter().any(|v| v.contains("92%")));
+    }
+
+    #[test]
+    fn egress_quality_scheme_a_localized_and_compact_inline_labels() {
+        fn classic_zh_cn(st: &HacAppState, _: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let s = hacbox_ui::i18n::strings_for(ResolvedLocale::ZhCn);
+            build_classic_egress_zone(st, &theme, s)
+        }
+        fn classic_zh_tw(st: &HacAppState, _: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let s = hacbox_ui::i18n::strings_for(ResolvedLocale::ZhTw);
+            build_classic_egress_zone(st, &theme, s)
+        }
+        fn compact_inline(st: &HacAppState, _: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let s = st.strings();
+            build_inline_egress(st, &theme, s, true)
+        }
+
+        let make_state = |lang: &str, quality: &str, risk: Option<f64>, source: &str| {
+            let (tx, _rx) = mpsc::channel();
+            let mut st = HacAppState::new(
+                CommandBus::new(tx),
+                LaunchOptions::default(),
+                String::new(),
+                String::new(),
+            );
+            st.settings.language = lang.into();
+            st.dashboard_egress_expanded = true;
+            st.egress_ip = Some(EgressIpInfo {
+                ip: "192.0.2.10".into(),
+                ip_type: "DATACENTER".into(),
+                quality: quality.into(),
+                source: source.into(),
+                abuser_score: risk,
+                ..Default::default()
+            });
+            st
+        };
+
+        let texts = |rt: &Runtime<HacAppState>| -> Vec<String> {
+            rt.elements().into_iter().filter_map(|e| e.text).collect()
+        };
+
+        // ZH-CN: CLEAN / GOOD / FAIR / RISK + expanded drawer, zero middle dots.
+        for (quality, risk, want_meter, want_drawer) in [
+            ("CLEAN", 0., "极佳 风险 0%", "极佳 (风险 0/100)"),
+            ("GOOD", 0., "良好 风险 0%", "良好 (风险 0/100)"),
+            ("MODERATE", 45., "一般 风险 45%", "一般 (风险 45/100)"),
+            ("RISKY", 78., "高风险 78%", "高风险 (风险 78/100)"),
+        ] {
+            let mut rt = Runtime::new(
+                make_state("zh-CN", quality, Some(risk), "ipquery.io"),
+                classic_zh_cn,
+                (720., 420.),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let labels = texts(&rt);
+            assert!(
+                !labels.iter().any(|t| t.contains('·')),
+                "unexpected middle dot: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|t| t == want_meter),
+                "missing meter {want_meter:?} in {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|t| t == want_drawer),
+                "missing drawer {want_drawer:?} in {labels:?}"
+            );
+        }
+
+        // ZH-TW: GOOD / RISK
+        for (quality, risk, want_meter, want_drawer) in [
+            ("GOOD", 0., "良好 風險 0%", "良好 (風險 0/100)"),
+            ("RISKY", 78., "高風險 78%", "高風險 (風險 78/100)"),
+        ] {
+            let mut rt = Runtime::new(
+                make_state("zh-TW", quality, Some(risk), "ipquery.io"),
+                classic_zh_tw,
+                (720., 420.),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let labels = texts(&rt);
+            assert!(!labels.iter().any(|t| t.contains('·')));
+            assert!(labels.iter().any(|t| t == want_meter), "{labels:?}");
+            assert!(labels.iter().any(|t| t == want_drawer), "{labels:?}");
+        }
+
+        // Compact inline mode: explicit risk label instead of bare 100%, and no % on ipapi.is.
+        for (lang, risk, want) in [
+            ("zh-CN", 0., "风险 0%"),
+            ("zh-TW", 0., "風險 0%"),
+            ("en", 8., "Risk 8%"),
+        ] {
+            let mut rt = Runtime::new(
+                make_state(lang, "GOOD", Some(risk), "ipquery.io"),
+                compact_inline,
+                (480., 160.),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let labels = texts(&rt);
+            assert!(labels.iter().any(|t| t == want), "{labels:?}");
+            assert!(!labels.iter().any(|t| t == "100%"), "{labels:?}");
+            assert!(!labels.iter().any(|t| t.contains('·')), "{labels:?}");
+        }
+        let mut rt_ipapi = Runtime::new(
+            make_state("zh-CN", "GOOD", Some(0.), "ipapi.is"),
+            compact_inline,
+            (480., 160.),
+            Env::new(false, 1.),
+        );
+        rt_ipapi.frame(0.);
+        assert!(!texts(&rt_ipapi).iter().any(|t| t.contains('%')));
+    }
 
     #[test]
     fn dashboard_outbound_mode_glides_and_egress_retry_works_pure_cpu() {
@@ -4037,6 +4501,7 @@ mod tests {
         rt.frame(0.05);
         assert_eq!(rt.state.page, NavPage::Dashboard);
         assert!(rt.find("dash-pg-switch-AI 服务").is_some());
+        assert!(rt.find("dash-pg-locate").is_some());
 
         // Picking "AI 服务" switches active target group and updates protocol to "SS"
         let (sx, sy) = rt.find("dash-pg-switch-AI 服务").expect("AI option");
@@ -4090,5 +4555,261 @@ mod tests {
         rt.pointer_up(x2, y2);
         rt.frame(0.05);
         assert_eq!(rt.state.page, NavPage::PolicyGroups);
+    }
+
+    #[test]
+    fn score_text_normalizes_negative_zero_and_trims_ipapi_source() {
+        assert_eq!(score_text(-0.0), "0");
+        assert_eq!(score_text(0.0), "0");
+        assert_eq!(score_text(0.004), "<0.01");
+        assert_eq!(score_text(99.995), ">99.99");
+        assert_eq!(score_text(8.5), "8.5");
+
+        let info = EgressIpInfo {
+            source: " ipapi.is ".into(),
+            quality: "GOOD".into(),
+            abuser_score: Some(-0.0),
+            ..Default::default()
+        };
+        assert!(is_ipapi_source(&info));
+
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            String::new(),
+            String::new(),
+        );
+        st.settings.language = "zh-CN".into();
+        st.dashboard_egress_expanded = true;
+        st.egress_ip = Some(EgressIpInfo {
+            ip: "198.51.100.42".into(),
+            country_code: "US".into(),
+            org: "Example Cloud".into(),
+            ip_type: "DATACENTER".into(),
+            quality: "GOOD".into(),
+            source: " ipapi.is ".into(),
+            abuser_score: Some(-0.0),
+            ..Default::default()
+        });
+
+        fn classic_egress(st: &HacAppState, _: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let s = hacbox_ui::i18n::strings_for(ResolvedLocale::ZhCn);
+            build_classic_egress_zone(st, &theme, s)
+        }
+
+        let mut rt = Runtime::new(st, classic_egress, (840.0, 420.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let elems = rt.elements();
+        let labels: Vec<&str> = elems.iter().filter_map(|e| e.text.as_deref()).collect();
+        // Trimmed ipapi.is suppresses `%` on the meter and uses `滥用率 0%` (not `-0%`) in drawer.
+        assert!(labels.contains(&"良好"), "missing grade: {labels:?}");
+        assert!(
+            labels.contains(&"良好 (滥用率 0%)"),
+            "expected trimmed ipapi.is + normalized 0%: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l.contains("-0")),
+            "must never format -0.0 as -0: {labels:?}"
+        );
+
+        // Row 2 column headers (`类型`, `IP 评级`, `完整 IP`, `探测源`) must top-align cleanly.
+        let y_of = |label: &str| -> f32 {
+            elems
+                .iter()
+                .find(|e| e.text.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing drawer header {label:?}"))
+                .rect[1]
+        };
+        let y_type = y_of("类型");
+        let y_rating = y_of("IP 评级");
+        let y_full_ip = y_of("完整 IP");
+        let y_source = y_of("探测源");
+        assert!(
+            (y_type - y_full_ip).abs() <= 0.5
+                && (y_rating - y_full_ip).abs() <= 0.5
+                && (y_source - y_full_ip).abs() <= 0.5,
+            "egress drawer Row 2 headers must top-align: type={y_type}, rating={y_rating}, full_ip={y_full_ip}, source={y_source}"
+        );
+    }
+
+    #[test]
+    fn smart_dashboard_classic_sub_row_and_focus_duplicate_flag_stripping() {
+        use hacbox_core_client::{OutboundGroupSnapshot, ProxyGroup};
+
+        let make_smart_state = |style: DashboardStyle, running: bool| {
+            let (tx, _rx) = mpsc::channel();
+            let mut st = HacAppState::new(
+                CommandBus::new(tx),
+                LaunchOptions::default(),
+                "0.3.2".to_string(),
+                "/tmp/hacbox".to_string(),
+            );
+            st.platform = PlatformKind::Windows;
+            st.page = NavPage::Dashboard;
+            st.dashboard_style = style;
+            st.settings.language = "zh-CN".to_string();
+            st.settings.outbound_mode = "RULE".to_string();
+            st.settings.policy_groups_enabled = Some(false);
+            st.settings.selected_group_id = 1;
+            st.settings.smart_mode.enabled = true;
+            st.settings.smart_mode.active = true;
+            st.settings.smart_mode.active_group_id = 1;
+            st.settings.smart_mode.strategy = "balanced".to_string();
+            st.status.state = if running {
+                CoreState::Running
+            } else {
+                CoreState::Stopped
+            };
+            st.groups = vec![ProxyGroup {
+                id: 1,
+                name: "Alpha".to_string(),
+                ..Default::default()
+            }];
+            st.profiles = vec![ProxyProfile {
+                id: 101,
+                group_id: 1,
+                name: "🇭🇰 HK-VLESS-01".to_string(),
+                protocol: "VLESS".to_string(),
+                latency_ms: 88,
+                ..Default::default()
+            }];
+            if running {
+                st.set_runtime_groups(vec![OutboundGroupSnapshot {
+                    tag: "proxy".to_string(),
+                    group_type: "smart".to_string(),
+                    selected: "node_101".to_string(),
+                    resolved: "node_101".to_string(),
+                    delay_ms: 88,
+                    ..Default::default()
+                }]);
+            }
+            st
+        };
+
+        fn dash_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_dashboard(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("dash-smart-test-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        // Running Classic: headline is "Smart 节点", sub-row shows [VLESS] + HK-VLESS-01 (via flag_text_inline).
+        let st_classic = make_smart_state(DashboardStyle::Classic, true);
+        let target = resolve_dashboard_active_target(&st_classic, st_classic.strings());
+        assert!(target.is_smart);
+        assert_eq!(target.headline, "Smart 节点");
+        assert_eq!(target.protocol_badge.as_deref(), Some("VLESS"));
+        assert_eq!(target.host_sub.as_deref(), Some("🇭🇰 HK-VLESS-01"));
+        assert_eq!(target.protocol_label, "VLESS");
+
+        let mut rt_classic =
+            Runtime::new(st_classic, dash_view, (1200.0, 760.0), Env::new(false, 1.0));
+        rt_classic.frame(0.0);
+        let classic_texts: Vec<String> = rt_classic
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(classic_texts.iter().any(|t| t == "Smart 节点"));
+        assert!(classic_texts.iter().any(|t| t == "VLESS"));
+        assert!(classic_texts.iter().any(|t| t == "HK-VLESS-01"));
+        assert!(!classic_texts.iter().any(|t| t == "🇭🇰 HK-VLESS-01"));
+
+        // Stopped Classic: sub-row shows strategy fallback ("均衡"), never empty.
+        let st_stopped = make_smart_state(DashboardStyle::Classic, false);
+        let stopped_target = resolve_dashboard_active_target(&st_stopped, st_stopped.strings());
+        assert_eq!(stopped_target.headline, "Smart 节点");
+        assert_eq!(stopped_target.host_sub.as_deref(), Some("均衡"));
+
+        // Running Focus: matching leading HK flag is stripped so Focus renders a single HK flag + "Smart 节点" + "VLESS" + "HK-VLESS-01".
+        let st_focus = make_smart_state(DashboardStyle::Focus, true);
+        assert_eq!(resolved_country_code(&st_focus), "HK");
+        let mut rt_focus = Runtime::new(st_focus, dash_view, (1200.0, 760.0), Env::new(false, 1.0));
+        rt_focus.frame(0.0);
+        let focus_texts: Vec<String> = rt_focus
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(focus_texts.iter().any(|t| t == "Smart 节点"));
+        assert!(focus_texts.iter().any(|t| t == "VLESS"));
+        assert!(focus_texts.iter().any(|t| t == "HK-VLESS-01"));
+        assert!(!focus_texts.iter().any(|t| t.contains("🇭🇰")));
+    }
+
+    #[test]
+    fn resolved_country_code_returns_world_on_smart_miss_or_untagged_target() {
+        use hacbox_core_client::{OutboundGroupSnapshot, ProxyGroup};
+
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.2".to_string(),
+            "/tmp/hacbox".to_string(),
+        );
+        st.settings.outbound_mode = "RULE".to_string();
+        st.settings.policy_groups_enabled = Some(false);
+        st.settings.selected_group_id = 1;
+        st.settings.selected_profile_id = 101;
+        st.settings.smart_mode.enabled = true;
+        st.settings.smart_mode.active = true;
+        st.settings.smart_mode.active_group_id = 1;
+        st.status.state = CoreState::Running;
+        st.groups = vec![ProxyGroup {
+            id: 1,
+            name: "Alpha".to_string(),
+            ..Default::default()
+        }];
+        st.profiles = vec![
+            ProxyProfile {
+                id: 101,
+                group_id: 1,
+                name: "🇺🇸 US-Selected-Stale".to_string(),
+                protocol: "VLESS".to_string(),
+                ..Default::default()
+            },
+            ProxyProfile {
+                id: 102,
+                group_id: 1,
+                name: "Relay-NoCountry-01".to_string(),
+                protocol: "VLESS".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        // 1. Smart active with no smart_target yet: must return "WORLD", never "" or stale "US".
+        assert!(st.smart_target().is_none());
+        assert_eq!(resolved_country_code(&st), "WORLD");
+
+        // 2. Smart target resolves to a profile lacking any country token: must return "WORLD".
+        st.set_runtime_groups(vec![OutboundGroupSnapshot {
+            tag: "proxy".to_string(),
+            group_type: "smart".to_string(),
+            selected: "node_102".to_string(),
+            resolved: "node_102".to_string(),
+            ..Default::default()
+        }]);
+        assert!(st.smart_target().is_some());
+        assert_eq!(resolved_country_code(&st), "WORLD");
+
+        // 3. Matching live egress_ip overrides the fallback with its country code.
+        st.egress_ip = Some(EgressIpInfo {
+            country_code: "jp".to_string(),
+            is_direct: false,
+            ..Default::default()
+        });
+        assert_eq!(resolved_country_code(&st), "JP");
     }
 }

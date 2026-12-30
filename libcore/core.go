@@ -848,12 +848,53 @@ func SelectOutbound(groupTag string, targetTag string) error {
 	return coreruntime.SelectOutbound(instance, groupTag, targetTag)
 }
 
+// SmartCandidateIDsJSON applies the topology compiler's filters to local node
+// metadata. No connection parameters are needed for this selection step.
+func SmartCandidateIDsJSON(configJSON, nodesJSON string) (string, error) {
+	var cfg topology.SmartCompileConfig
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return "", err
+	}
+	eligible, err := cfg.CandidateFilter()
+	if err != nil {
+		return "", err
+	}
+	var nodes []struct {
+		ID             int64
+		Name, Protocol string
+	}
+	if err := json.Unmarshal([]byte(nodesJSON), &nodes); err != nil {
+		return "", err
+	}
+	ids := make([]int64, 0, len(nodes))
+	for _, node := range nodes {
+		if eligible(node.Name, node.Protocol) {
+			ids = append(ids, node.ID)
+		}
+	}
+	raw, err := json.Marshal(ids)
+	return string(raw), err
+}
+
+// RemoveSmartCandidatesForGenJson prunes only the instance observed before the database commit.
+func RemoveSmartCandidatesForGenJson(gen int64, tagsJson string) bool {
+	var tags []string
+	if json.Unmarshal([]byte(tagsJson), &tags) != nil || len(tags) == 0 {
+		return false
+	}
+	instance, _ := probeInstance(gen)
+	return coreruntime.RemoveSmartCandidates(instance, tags)
+}
+
+// SmartAction requests a local, non-blocking probe or clears in-memory learning.
+func SmartAction(reset bool) error {
+	instance, _ := probeInstance(GetCoreInstanceGen())
+	return coreruntime.SmartAction(instance, reset)
+}
+
 // GetOutboundGroupsJson returns live metadata and latency history for all outbound groups.
 func GetOutboundGroupsJson() string {
-	coreMu.Lock()
-	instance := mainBox
-	ctx := mainCtx
-	coreMu.Unlock()
+	instance, ctx := probeInstance(GetCoreInstanceGen())
 	snaps := coreruntime.SnapshotGroups(instance, ctx)
 	raw, _ := json.Marshal(snaps)
 	return string(raw)
@@ -965,6 +1006,40 @@ func SetOutboundDelayForGen(expectedGen int64, outboundTag string, delayMs int32
 		return false
 	}
 	coreruntime.SetOutboundDelay(mainCtx, mainBox, outboundTag, int(delayMs))
+	return true
+}
+
+// ClearOutboundDelaysJson removes a batch of outbound tags from the live sing-box
+// HistoryStorage and reevaluates automatic groups once. tagsJson must be a JSON string array.
+func ClearOutboundDelaysJson(tagsJson string) {
+	var tags []string
+	if strings.TrimSpace(tagsJson) == "" || json.Unmarshal([]byte(tagsJson), &tags) != nil || len(tags) == 0 {
+		return
+	}
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	if !coreRunning.Load() || mainBox == nil || mainCtx == nil {
+		return
+	}
+	coreruntime.ClearOutboundDelays(mainCtx, mainBox, tags)
+}
+
+// ClearOutboundDelaysForGenJson removes a batch of outbound tags from live HistoryStorage
+// ONLY when the currently running core instance matches expectedGen.
+func ClearOutboundDelaysForGenJson(expectedGen int64, tagsJson string) bool {
+	if expectedGen <= 0 {
+		return false
+	}
+	var tags []string
+	if strings.TrimSpace(tagsJson) == "" || json.Unmarshal([]byte(tagsJson), &tags) != nil || len(tags) == 0 {
+		return false
+	}
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	if !coreRunning.Load() || mainBox == nil || mainCtx == nil || coreInstanceGen.Load() != uint64(expectedGen) {
+		return false
+	}
+	coreruntime.ClearOutboundDelays(mainCtx, mainBox, tags)
 	return true
 }
 

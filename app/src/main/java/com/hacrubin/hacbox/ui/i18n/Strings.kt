@@ -142,6 +142,8 @@ interface HacBoxStrings {
     val exportYamlFile: String
     val importMenuTitle: String
     val exportMenuTitle: String
+    val newMenuTitle: String
+    val importExportMenuTitle: String
     val documentPickerUnavailable: String
     val groupFileTooLarge: String
     val groupFileInvalid: String
@@ -163,6 +165,16 @@ interface HacBoxStrings {
     val deduplicatedNodes: (Int) -> String
     val clearTestResults: String
     val deleteTimedOutNodes: String
+    val hideTimedOutNodes: String
+    val hiddenTimedOutCount: (Int) -> String
+    val showAllNodes: String
+    val showHiddenShort: String
+    val reorderPolicyGroups: String
+    val primaryGroupBadge: String
+    val reorderPolicyHint: String
+    val memberOrderTitle: String
+    val moveUp: String
+    val moveDown: String
     val testLatency: String
     val editProfile: String
     val copyShareLink: String
@@ -353,7 +365,14 @@ interface HacBoxStrings {
     val batteryOptimizationEnabled: String
     val batteryOptimizationDisabled: String
     val batterySettingsUnavailable: String
+    val disableBatteryOptDialogTitle: String
+    val disableBatteryOptDialogMessage: String
+    val openSettingsAction: String
     val proxyFloatingTestFabTitle: String
+    val proxyFloatingLocateFabTitle: String
+    val layoutColumnsMenuTitle: String
+    val layoutSingleColumn: String
+    val layoutTwoColumns: String
     val dynamicColorTitle: String
     val dynamicColorSub: String
     val pureBlackTitle: String
@@ -480,13 +499,48 @@ interface HacBoxStrings {
     val ipTypeBusiness: String
     val ipTypeEducation: String
     val ipTypeDatacenter: String
-    val ipQualityPrefix: String
     val ipQualityExcellent: String
     val ipQualityGood: String
     val ipQualityFair: String
     val ipQualityRisk: String
     val orgLabel: String
     val egressLocationLabel: String
+    val ipTypeLabelTitle: String
+    val ipRiskLabel: String
+    val ipAbuseRate: String
+    val ipGradeLabel: String
+    val locateCurrentNode: String
+    val smartModeTitle: String
+    val smartStrategy: String
+    val smartBalanced: String
+    val smartLatency: String
+    val smartStability: String
+    val smartThroughput: String
+    val smartCustom: String
+    val smartLatencyWeight: String
+    val smartStabilityWeight: String
+    val smartThroughputWeight: String
+    val smartSticky: String
+    val smartTtl: String
+    val smartTolerance: String
+    val smartFast: String
+    val smartInterval: String
+    val smartExclude: String
+    val smartIncludeRegex: String
+    val smartExcludeRegex: String
+    val smartPriority: String
+    val smartProbe: String
+    val smartReset: String
+    val smartAdjust: String
+    val smartNoNode: String
+    val smartNote: String
+    val smartConnectionSection: String
+    val smartFilterSection: String
+    val smartRuntimeSection: String
+    val smartPriorityShort: String
+    val smartProbing: String
+    val smartProbeTriggered: String
+    val smartLearningReset: String
     val egressSourceLabel: String
     val egressFullIpLabel: String
     // Cross-Platform Cloud Sync
@@ -546,6 +600,8 @@ interface HacBoxStrings {
     val trafficLiveThroughputTitle: String
     val trafficNodeHistoryTitle: String
     val trafficNodeHistoryEmpty: String
+    val trafficDeletedNode: String
+    val trafficDeletedNodeWithId: (Long) -> String
     val trafficResetHistoryBtn: String
     val trafficResetConfirmTitle: String
     val trafficResetConfirmHint: String
@@ -967,6 +1023,8 @@ object StringsZhCn : HacBoxStrings {
     override val exportYamlFile = "导出为 YAML"
     override val importMenuTitle = "导入"
     override val exportMenuTitle = "导出"
+    override val newMenuTitle = "新建"
+    override val importExportMenuTitle = "导入与导出"
     override val documentPickerUnavailable = "找不到文件选择器"
     override val groupFileTooLarge = "文件大小不能超过 16 MiB"
     override val groupFileInvalid = "请选择非空的 UTF-8 文本文件"
@@ -997,6 +1055,16 @@ object StringsZhCn : HacBoxStrings {
     }
     override val clearTestResults = "清除测速结果"
     override val deleteTimedOutNodes = "删除超时节点"
+    override val hideTimedOutNodes = "隐藏超时节点"
+    override val hiddenTimedOutCount: (Int) -> String = { n -> "已隐藏 $n 个超时节点" }
+    override val showAllNodes = "显示全部"
+    override val showHiddenShort = "显示"
+    override val reorderPolicyGroups = "排序策略组"
+    override val primaryGroupBadge = "主策略组"
+    override val reorderPolicyHint = "拖动右侧手柄调整顺序，排在第一位的策略组将作为主策略组"
+    override val memberOrderTitle = "成员排序"
+    override val moveUp = "上移"
+    override val moveDown = "下移"
     override val testLatency = "延迟测试"
     override val editProfile = "编辑"
     override val copyShareLink = "复制链接"
@@ -1185,7 +1253,14 @@ object StringsZhCn : HacBoxStrings {
     override val batteryOptimizationEnabled = "已开启"
     override val batteryOptimizationDisabled = "未开启"
     override val batterySettingsUnavailable = "无法打开系统设置，请在应用信息中手动调整电池限制。"
+    override val disableBatteryOptDialogTitle = "关闭忽略电池优化"
+    override val disableBatteryOptDialogMessage = "系统不允许应用自行取消电池优化白名单。请在即将打开的「电池优化 / 应用电池用量」列表中找到 HacBox，进入后改为「优化」或关闭「不受限制」（注意：ColorOS 应用信息中的「耗电管理」仅控制后台策略，无法关闭系统电池优化白名单）。"
+    override val openSettingsAction = "前往设置"
     override val proxyFloatingTestFabTitle = "代理页悬浮测速按钮"
+    override val proxyFloatingLocateFabTitle = "代理页悬浮定位按钮"
+    override val layoutColumnsMenuTitle = "节点列数"
+    override val layoutSingleColumn = "单列显示"
+    override val layoutTwoColumns = "双列显示"
     override val dynamicColorTitle = "Material You 动态取色"
     override val dynamicColorSub = "跟随系统壁纸生成色板（关闭则使用 FlClash 纯白风格）"
     override val pureBlackTitle = "纯黑深色模式"
@@ -1307,17 +1382,52 @@ object StringsZhCn : HacBoxStrings {
     override val directModeLockedHint = "当前为直连模式，请先切回规则或全局模式后再切换出站"
     override val egressDetecting = "正在检测出口 IP…"
     override val egressTapToRetry = "出口检测失败，点此重试"
-    override val ipTypeResidential = "住宅"
-    override val ipTypeBusiness = "商宽"
-    override val ipTypeEducation = "教育"
-    override val ipTypeDatacenter = "机房"
-    override val ipQualityPrefix = "质量 "
+    override val ipTypeResidential = "住宅 IP"
+    override val ipTypeBusiness = "商宽 IP"
+    override val ipTypeEducation = "教育 IP"
+    override val ipTypeDatacenter = "机房 IP"
     override val ipQualityExcellent = "极佳"
-    override val ipQualityGood = "优"
-    override val ipQualityFair = "良"
-    override val ipQualityRisk = "风险"
+    override val ipQualityGood = "良好"
+    override val ipQualityFair = "一般"
+    override val ipQualityRisk = "高风险"
     override val orgLabel = "组织"
     override val egressLocationLabel = "地区"
+    override val ipTypeLabelTitle = "IP 类型"
+    override val ipRiskLabel = "风险"
+    override val ipAbuseRate = "滥用率"
+    override val ipGradeLabel = "IP 评级"
+    override val locateCurrentNode = "定位当前节点"
+    override val smartModeTitle = "Smart 节点"
+    override val smartStrategy = "选路策略"
+    override val smartBalanced = "均衡"
+    override val smartLatency = "低延迟"
+    override val smartStability = "稳定优先"
+    override val smartThroughput = "吞吐优先"
+    override val smartCustom = "自定义"
+    override val smartLatencyWeight = "延迟权重"
+    override val smartStabilityWeight = "稳定权重"
+    override val smartThroughputWeight = "吞吐权重"
+    override val smartSticky = "站点粘性"
+    override val smartTtl = "粘性时长（秒）"
+    override val smartTolerance = "延迟容差（毫秒）"
+    override val smartFast = "快速故障转移"
+    override val smartInterval = "探测间隔（秒）"
+    override val smartExclude = "过滤订阅信息节点"
+    override val smartIncludeRegex = "包含正则"
+    override val smartExcludeRegex = "排除正则"
+    override val smartPriority = "优先级规则（关键词或正则:倍率，分号分隔；>1 提高优先级，首条匹配生效）"
+    override val smartProbe = "立即探测"
+    override val smartReset = "重置学习"
+    override val smartAdjust = "参数调节"
+    override val smartNoNode = "当前分组没有可用代理节点"
+    override val smartNote = "仅保存在本机。启用后点击订阅首位的 Smart 节点卡片开始选路。"
+    override val smartConnectionSection = "连接与切换"
+    override val smartFilterSection = "节点筛选"
+    override val smartRuntimeSection = "运行维护"
+    override val smartPriorityShort = "优先级规则"
+    override val smartProbing = "探测中…"
+    override val smartProbeTriggered = "已触发 Smart 探测"
+    override val smartLearningReset = "已重置 Smart 学习记录"
     override val egressSourceLabel = "来源"
     override val egressFullIpLabel = "完整 IP"
     override val cloudSyncTitle = "云同步"
@@ -1374,6 +1484,8 @@ object StringsZhCn : HacBoxStrings {
     override val trafficLiveThroughputTitle = "实时速率"
     override val trafficNodeHistoryTitle = "节点累计流量"
     override val trafficNodeHistoryEmpty = "暂无节点流量记录，连接后自动统计"
+    override val trafficDeletedNode = "已删除节点"
+    override val trafficDeletedNodeWithId: (Long) -> String = { id -> "已删除节点 #$id" }
     override val trafficResetHistoryBtn = "清空记录"
     override val trafficResetConfirmTitle = "清空节点流量记录"
     override val trafficResetConfirmHint = "仅重置各节点的累计流量统计，不影响当前会话与代理配置"
@@ -1730,6 +1842,8 @@ object StringsZhTw : HacBoxStrings {
     override val exportYamlFile = "匯出為 YAML"
     override val importMenuTitle = "匯入"
     override val exportMenuTitle = "匯出"
+    override val newMenuTitle = "新增"
+    override val importExportMenuTitle = "匯入與匯出"
     override val documentPickerUnavailable = "找不到檔案選擇器"
     override val groupFileTooLarge = "檔案大小不得超過 16 MiB"
     override val groupFileInvalid = "請選擇非空白的 UTF-8 文字檔"
@@ -1760,6 +1874,16 @@ object StringsZhTw : HacBoxStrings {
     }
     override val clearTestResults = "清除測速結果"
     override val deleteTimedOutNodes = "刪除逾時節點"
+    override val hideTimedOutNodes = "隱藏逾時節點"
+    override val hiddenTimedOutCount: (Int) -> String = { n -> "已隱藏 $n 個逾時節點" }
+    override val showAllNodes = "顯示全部"
+    override val showHiddenShort = "顯示"
+    override val reorderPolicyGroups = "排序策略組"
+    override val primaryGroupBadge = "主策略組"
+    override val reorderPolicyHint = "拖動右側手把調整順序，排在第一位的策略組將作為主策略組"
+    override val memberOrderTitle = "成員排序"
+    override val moveUp = "上移"
+    override val moveDown = "下移"
     override val testLatency = "延遲測試"
     override val editProfile = "編輯"
     override val copyShareLink = "複製連結"
@@ -1948,7 +2072,14 @@ object StringsZhTw : HacBoxStrings {
     override val batteryOptimizationEnabled = "已開啟"
     override val batteryOptimizationDisabled = "未開啟"
     override val batterySettingsUnavailable = "無法開啟系統設定，請在應用程式資訊中手動調整電池限制。"
+    override val disableBatteryOptDialogTitle = "關閉忽略電池最佳化"
+    override val disableBatteryOptDialogMessage = "系統不允許應用程式自行取消電池最佳化白名單。請在即將開啟的「電池最佳化 / 應用程式電池用量」清單中找到 HacBox，進入後改為「最佳化」或關閉「無限制」（注意：ColorOS 應用程式資訊中的「耗電管理」僅控制背景策略，無法關閉系統電池最佳化白名單）。"
+    override val openSettingsAction = "前往設定"
     override val proxyFloatingTestFabTitle = "代理頁懸浮測速按鈕"
+    override val proxyFloatingLocateFabTitle = "代理頁懸浮定位按鈕"
+    override val layoutColumnsMenuTitle = "節點欄數"
+    override val layoutSingleColumn = "單欄顯示"
+    override val layoutTwoColumns = "雙欄顯示"
     override val dynamicColorTitle = "Material You 動態取色"
     override val dynamicColorSub = "跟隨系統桌布產生色板（關閉則使用 FlClash 純白風格）"
     override val pureBlackTitle = "純黑深色模式"
@@ -2070,17 +2201,52 @@ object StringsZhTw : HacBoxStrings {
     override val directModeLockedHint = "目前為直連模式，請先切回規則或全域模式後再切換出站"
     override val egressDetecting = "正在偵測出口 IP…"
     override val egressTapToRetry = "出口偵測失敗，點此重試"
-    override val ipTypeResidential = "住宅"
-    override val ipTypeBusiness = "商寬"
-    override val ipTypeEducation = "教育"
-    override val ipTypeDatacenter = "機房"
-    override val ipQualityPrefix = "品質 "
+    override val ipTypeResidential = "住宅 IP"
+    override val ipTypeBusiness = "商寬 IP"
+    override val ipTypeEducation = "教育 IP"
+    override val ipTypeDatacenter = "機房 IP"
     override val ipQualityExcellent = "極佳"
-    override val ipQualityGood = "優"
-    override val ipQualityFair = "良"
-    override val ipQualityRisk = "風險"
+    override val ipQualityGood = "良好"
+    override val ipQualityFair = "一般"
+    override val ipQualityRisk = "高風險"
     override val orgLabel = "組織"
     override val egressLocationLabel = "地區"
+    override val ipTypeLabelTitle = "IP 類型"
+    override val ipRiskLabel = "風險"
+    override val ipAbuseRate = "濫用率"
+    override val ipGradeLabel = "IP 評級"
+    override val locateCurrentNode = "定位目前節點"
+    override val smartModeTitle = "Smart 節點"
+    override val smartStrategy = "選路策略"
+    override val smartBalanced = "平衡"
+    override val smartLatency = "低延遲"
+    override val smartStability = "穩定優先"
+    override val smartThroughput = "吞吐優先"
+    override val smartCustom = "自訂"
+    override val smartLatencyWeight = "延遲權重"
+    override val smartStabilityWeight = "穩定權重"
+    override val smartThroughputWeight = "吞吐權重"
+    override val smartSticky = "站點黏著"
+    override val smartTtl = "黏著時間（秒）"
+    override val smartTolerance = "延遲容差（毫秒）"
+    override val smartFast = "快速容錯移轉"
+    override val smartInterval = "探測間隔（秒）"
+    override val smartExclude = "過濾訂閱資訊節點"
+    override val smartIncludeRegex = "包含正規表示式"
+    override val smartExcludeRegex = "排除正規表示式"
+    override val smartPriority = "優先級規則（關鍵字或正規表示式:倍率，分號分隔；>1 提高優先級，首條符合生效）"
+    override val smartProbe = "立即探測"
+    override val smartReset = "重設學習"
+    override val smartAdjust = "參數調整"
+    override val smartNoNode = "目前群組沒有可用代理節點"
+    override val smartNote = "僅儲存在本機。啟用後點選訂閱首位的 Smart 節點卡片開始選路。"
+    override val smartConnectionSection = "連線與切換"
+    override val smartFilterSection = "節點篩選"
+    override val smartRuntimeSection = "執行維護"
+    override val smartPriorityShort = "優先級規則"
+    override val smartProbing = "探測中…"
+    override val smartProbeTriggered = "已觸發 Smart 探測"
+    override val smartLearningReset = "已重設 Smart 學習記錄"
     override val egressSourceLabel = "來源"
     override val egressFullIpLabel = "完整 IP"
     override val cloudSyncTitle = "雲端同步"
@@ -2137,6 +2303,8 @@ object StringsZhTw : HacBoxStrings {
     override val trafficLiveThroughputTitle = "即時速率"
     override val trafficNodeHistoryTitle = "節點累計流量"
     override val trafficNodeHistoryEmpty = "暫無節點流量紀錄，連線後自動統計"
+    override val trafficDeletedNode = "已刪除節點"
+    override val trafficDeletedNodeWithId: (Long) -> String = { id -> "已刪除節點 #$id" }
     override val trafficResetHistoryBtn = "清空紀錄"
     override val trafficResetConfirmTitle = "清空節點流量紀錄"
     override val trafficResetConfirmHint = "僅重設各節點的累計流量統計，不影響目前工作階段與代理設定"
@@ -2493,6 +2661,8 @@ object StringsEn : HacBoxStrings {
     override val exportYamlFile = "Export as YAML"
     override val importMenuTitle = "Import"
     override val exportMenuTitle = "Export"
+    override val newMenuTitle = "New"
+    override val importExportMenuTitle = "Import & Export"
     override val documentPickerUnavailable = "No file picker available"
     override val groupFileTooLarge = "File exceeds the 16 MiB limit"
     override val groupFileInvalid = "Choose a nonempty UTF-8 text file"
@@ -2523,6 +2693,16 @@ object StringsEn : HacBoxStrings {
     }
     override val clearTestResults = "Clear Test Results"
     override val deleteTimedOutNodes = "Delete Timed-out"
+    override val hideTimedOutNodes = "Hide Timed-out Nodes"
+    override val hiddenTimedOutCount: (Int) -> String = { n -> "$n timed-out hidden" }
+    override val showAllNodes = "Show All"
+    override val showHiddenShort = "Show"
+    override val reorderPolicyGroups = "Reorder Groups"
+    override val primaryGroupBadge = "Primary"
+    override val reorderPolicyHint = "Drag handles to reorder. The first group acts as the primary policy group."
+    override val memberOrderTitle = "Member Order"
+    override val moveUp = "Move Up"
+    override val moveDown = "Move Down"
     override val testLatency = "Test Latency"
     override val editProfile = "Edit"
     override val copyShareLink = "Copy Link"
@@ -2649,7 +2829,7 @@ object StringsEn : HacBoxStrings {
     override val networkAny = "Any"
     override val outboundDirectLabel = "DIRECT"
     override val outboundProxyLabel = "PROXY"
-    override val outboundBlockLabel = "BLOCK"
+    override val outboundBlockLabel = "Block"
     override val updateRuleSets = "Update Rule-Sets"
     override val updatingRuleSets = "Updating rule-sets…"
     override val ruleSetsUpdated: (Int) -> String = { "Updated $it rule-sets" }
@@ -2711,7 +2891,14 @@ object StringsEn : HacBoxStrings {
     override val batteryOptimizationEnabled = "Enabled"
     override val batteryOptimizationDisabled = "Disabled"
     override val batterySettingsUnavailable = "Could not open system settings. Adjust battery restrictions in App info."
+    override val disableBatteryOptDialogTitle = "Disable Battery Exemption"
+    override val disableBatteryOptDialogMessage = "Android does not allow apps to revoke battery optimization exemption directly. Find HacBox in the Battery optimization / App battery usage list, then switch it to Optimized or turn off Unrestricted (note: ColorOS App Info Power management does not revoke the system Doze whitelist)."
+    override val openSettingsAction = "Open Settings"
     override val proxyFloatingTestFabTitle = "Floating Speed Test Button"
+    override val proxyFloatingLocateFabTitle = "Floating Locate Button"
+    override val layoutColumnsMenuTitle = "Node Columns"
+    override val layoutSingleColumn = "Single Column"
+    override val layoutTwoColumns = "Two Columns"
     override val dynamicColorTitle = "Material You Dynamic Color"
     override val dynamicColorSub = "Use wallpaper palette (off for FlClash pure white)"
     override val pureBlackTitle = "Pure Black Dark Mode"
@@ -2837,13 +3024,48 @@ object StringsEn : HacBoxStrings {
     override val ipTypeBusiness = "Business"
     override val ipTypeEducation = "Education"
     override val ipTypeDatacenter = "Datacenter"
-    override val ipQualityPrefix = "Quality "
     override val ipQualityExcellent = "Clean"
     override val ipQualityGood = "Good"
     override val ipQualityFair = "Fair"
-    override val ipQualityRisk = "Risk"
+    override val ipQualityRisk = "Risky"
     override val orgLabel = "Org"
     override val egressLocationLabel = "Region"
+    override val ipTypeLabelTitle = "IP type"
+    override val ipRiskLabel = "Risk"
+    override val ipAbuseRate = "Abuse rate"
+    override val ipGradeLabel = "IP rating"
+    override val locateCurrentNode = "Locate current node"
+    override val smartModeTitle = "Smart Node"
+    override val smartStrategy = "Strategy"
+    override val smartBalanced = "Balanced"
+    override val smartLatency = "Low latency"
+    override val smartStability = "Stability"
+    override val smartThroughput = "Throughput"
+    override val smartCustom = "Custom"
+    override val smartLatencyWeight = "Latency weight"
+    override val smartStabilityWeight = "Stability weight"
+    override val smartThroughputWeight = "Throughput weight"
+    override val smartSticky = "Keep sites on the same node"
+    override val smartTtl = "Session lifetime (s)"
+    override val smartTolerance = "Tolerance (ms)"
+    override val smartFast = "Fast failover"
+    override val smartInterval = "Probe interval (s)"
+    override val smartExclude = "Skip subscription notices"
+    override val smartIncludeRegex = "Include regex"
+    override val smartExcludeRegex = "Exclude regex"
+    override val smartPriority = "Priority rules (pattern:factor, separated by ; — >1 boosts priority, first match wins)"
+    override val smartProbe = "Probe now"
+    override val smartReset = "Reset learning"
+    override val smartAdjust = "Smart settings"
+    override val smartNoNode = "No eligible proxy in this group"
+    override val smartNote = "Local to this device. Select the Smart Node card in a subscription to start routing."
+    override val smartConnectionSection = "Connection & Switching"
+    override val smartFilterSection = "Node Filtering"
+    override val smartRuntimeSection = "Runtime Actions"
+    override val smartPriorityShort = "Priority rules"
+    override val smartProbing = "Probing…"
+    override val smartProbeTriggered = "Smart probe triggered"
+    override val smartLearningReset = "Smart learning reset"
     override val egressSourceLabel = "Source"
     override val egressFullIpLabel = "Full IP"
     override val cloudSyncTitle = "Cloud Sync"
@@ -2900,6 +3122,8 @@ object StringsEn : HacBoxStrings {
     override val trafficLiveThroughputTitle = "Live Throughput"
     override val trafficNodeHistoryTitle = "Node Traffic History"
     override val trafficNodeHistoryEmpty = "No node traffic recorded yet"
+    override val trafficDeletedNode = "Deleted node"
+    override val trafficDeletedNodeWithId: (Long) -> String = { id -> "Deleted #$id" }
     override val trafficResetHistoryBtn = "Reset"
     override val trafficResetConfirmTitle = "Reset Node Traffic"
     override val trafficResetConfirmHint = "Clears cumulative counters for all nodes without affecting your active session."
@@ -3058,7 +3282,7 @@ object StringsEn : HacBoxStrings {
     override val tailscalePinging = "Pinging…"
     override val tailscalePingDirect: (Int) -> String = { "Direct $it ms" }
     override val tailscalePingRelayed: (String, Int) -> String = { via, ms ->
-        if (via.isNotBlank()) "Relayed via $via · $ms ms" else "Relayed · $ms ms"
+        if (via.isNotBlank()) "Relayed via $via $ms ms" else "Relayed $ms ms"
     }
     override val tailscaleDetourSection = "Control Plane Proxy"
     override val tailscaleDetourDirect = "Direct"

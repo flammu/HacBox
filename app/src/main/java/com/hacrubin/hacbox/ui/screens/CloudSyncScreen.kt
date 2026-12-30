@@ -603,7 +603,9 @@ fun CloudSyncScreen(
                     try {
                         ensureWebDavSaved()
                         val res = app.cloudSync.pull(selectedModules)
-                        onReloadCoreIfRunning()
+                        if (res.appliedModules.any { it != SyncModuleIds.APPEARANCE }) {
+                            onReloadCoreIfRunning()
+                        }
                         val refreshed = runCatching { app.cloudSync.inspectRemote() }.getOrNull()
                         if (refreshed != null) remoteMeta = refreshed
                         val warnings = buildList {

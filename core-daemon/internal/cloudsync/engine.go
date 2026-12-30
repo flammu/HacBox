@@ -2687,6 +2687,16 @@ func (e *Engine) ComposePushPayload(
 
 func remoteOrNil(p *SyncPayload) *SyncPayload { return p }
 
+// PullNodeReconciliation reports how local profile IDs reconciled against
+// remote profile IDs when ApplyPullPayloadDetailed applied ModuleSubscriptions.
+type PullNodeReconciliation struct {
+	Applied     bool
+	Confirmed   map[int64]int64
+	Remap       map[int64]int64
+	StaleIDs    map[int64]struct{}
+	ValidNewIDs map[int64]struct{}
+}
+
 // ApplyPullPayload selectively restores ONLY `selectedModules` from `remote` onto `local`,
 // skipping incompatible platform modules and leaving all unselected local domains untouched.
 func (e *Engine) ApplyPullPayload(
@@ -2695,16 +2705,29 @@ func (e *Engine) ApplyPullPayload(
 	selectedModules []string,
 	platform string,
 ) (SyncState, []string, error) {
+	next, applied, _, err := e.ApplyPullPayloadDetailed(local, remote, selectedModules, platform)
+	return next, applied, err
+}
+
+// ApplyPullPayloadDetailed behaves like ApplyPullPayload and also returns the
+// profile ID reconciliation details needed to remap and tombstone node traffic.
+func (e *Engine) ApplyPullPayloadDetailed(
+	local SyncState,
+	remote *SyncPayload,
+	selectedModules []string,
+	platform string,
+) (SyncState, []string, PullNodeReconciliation, error) {
+	var pullRec PullNodeReconciliation
 	if strings.TrimSpace(platform) == "" {
 		platform = runtime.GOOS
 	}
 	next := cloneSyncState(local)
 	if remote == nil {
-		return next, nil, fmt.Errorf("empty remote payload")
+		return next, nil, pullRec, fmt.Errorf("empty remote payload")
 	}
 	selected := NormalizeModuleSelection(selectedModules)
 	if len(selected) == 0 {
-		return local, nil, fmt.Errorf("unknown sync module selection")
+		return local, nil, pullRec, fmt.Errorf("unknown sync module selection")
 	}
 	modules := e.NormalizePayload(remote)
 	subEnv, subPresent := modules[ModuleSubscriptions]
@@ -2721,7 +2744,7 @@ func (e *Engine) ApplyPullPayload(
 			continue
 		}
 		if err := validateModuleStructureForPlatform(id, env, platform); err != nil {
-			return local, nil, err
+			return local, nil, pullRec, err
 		}
 	}
 
@@ -2749,7 +2772,7 @@ func (e *Engine) ApplyPullPayload(
 	var routes routingData
 	if env, ok := modules[ModuleRouting]; ok && env.Version == 1 && slices.Contains(selected, ModuleRouting) {
 		if err := json.Unmarshal(env.Data, &routes); err != nil {
-			return local, nil, err
+			return local, nil, pullRec, err
 		}
 	}
 	var applied []string
@@ -2787,7 +2810,7 @@ func (e *Engine) ApplyPullPayload(
 		}
 		didApply, err := mod.Apply(&next, env, platform)
 		if err != nil {
-			return local, nil, err
+			return local, nil, pullRec, err
 		}
 		if didApply {
 			if !includeSubscriptions && id == ModuleRouting {
@@ -2965,12 +2988,21 @@ func (e *Engine) ApplyPullPayload(
 			next.Settings.OverrideJson = nodeRec.reconcileOverrideJSON(next.Settings.OverrideJson)
 		}
 	}
+	if slices.Contains(applied, ModuleSubscriptions) {
+		pullRec = PullNodeReconciliation{
+			Applied:     true,
+			Confirmed:   nodeRec.confirmed,
+			Remap:       nodeRec.remap,
+			StaleIDs:    nodeRec.staleIDs,
+			ValidNewIDs: nodeRec.validNewIDs,
+		}
+	}
 	if slices.Contains(applied, ModulePolicyGroups) {
 		restoreLocalSelections(local.PolicyGroups, &next, groupRec, nodeRec)
 	}
 	next.Settings.SyncLastAtMs = model.NowMs()
 	next.Settings.SyncLastDevice = remote.DeviceName
-	return next, applied, nil
+	return next, applied, pullRec, nil
 }
 
 // Cloud telemetry is absent or belongs to another device, including in v1
@@ -3521,6 +3553,19 @@ func reconcileSelectedSettings(
 	newGroups []model.ProxyGroup,
 	newProfiles []model.ProxyProfile,
 ) {
+	if smart := &dst.SmartMode; smart.Active {
+		mapped, ok := groupRec.remapOriginGroupID(smart.ActiveGroupID)
+		smart.Active, smart.ActiveGroupID = false, 0
+		eligible, err := smart.CandidateFilter()
+		if ok && err == nil {
+			for _, p := range newProfiles {
+				if p.ID > 0 && p.GroupID == mapped && eligible(p.Name, string(p.Protocol)) {
+					smart.Active, smart.ActiveGroupID = true, mapped
+					break
+				}
+			}
+		}
+	}
 	profileGroup := make(map[int64]int64, len(newProfiles))
 	profilesByGroup := make(map[int64][]int64, len(newGroups))
 	for _, p := range newProfiles {
@@ -3569,6 +3614,9 @@ func reconcileSelectedSettings(
 		}
 	}
 
+	if dst.SmartMode.Active && dst.SmartMode.ActiveGroupID != dst.SelectedGroupId {
+		dst.SmartMode.Active, dst.SmartMode.ActiveGroupID = false, 0
+	}
 	if len(dst.LastProfileByGroup) > 0 {
 		nextLast := make(map[int64]int64, len(dst.LastProfileByGroup))
 		for oldGid, oldPid := range dst.LastProfileByGroup {

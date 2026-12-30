@@ -111,9 +111,10 @@ var (
 )
 
 type dialAttempt struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	err    error
+	resetByInterface bool
+	done             chan struct{}
+	cancel           context.CancelFunc
+	err              error
 }
 
 type Outbound struct {
@@ -266,6 +267,9 @@ func (h *Outbound) resetTunnel(closing bool) {
 	h.mu.Lock()
 	h.closed = h.closed || closing
 	t, attempt := h.tunnel, h.dialing
+	if attempt != nil {
+		attempt.resetByInterface = !closing
+	}
 	h.tunnel, h.dialing = nil, nil
 	h.mu.Unlock()
 	if !closing && (attempt != nil || t != nil) {
@@ -282,6 +286,7 @@ func (h *Outbound) resetTunnel(closing bool) {
 // Share the handshake, not the first caller's lifetime. Recheck the published
 // tunnel under the lock because the network may change as a waiter wakes up.
 func (h *Outbound) ensureTunnel(ctx context.Context) (*masqueTunnel, error) {
+	resets := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -300,7 +305,7 @@ func (h *Outbound) ensureTunnel(ctx context.Context) (*masqueTunnel, error) {
 		if attempt == nil {
 			budget := 2 * h3AttemptTimeout
 			if h.transport == "h2" {
-				budget = 20 * time.Second
+				budget = 8 * time.Second
 			}
 			dialCtx, cancel := context.WithTimeout(h.ctx, budget)
 			attempt = &dialAttempt{done: make(chan struct{}), cancel: cancel}
@@ -312,6 +317,11 @@ func (h *Outbound) ensureTunnel(ctx context.Context) (*masqueTunnel, error) {
 		h.mu.Unlock()
 		select {
 		case <-attempt.done:
+			// done publishes both fields. Recheck caller and lifecycle before rejoining.
+			if attempt.resetByInterface && errors.Is(attempt.err, context.Canceled) && resets < 2 {
+				resets++
+				continue
+			}
 			if attempt.err != nil {
 				return nil, attempt.err
 			}

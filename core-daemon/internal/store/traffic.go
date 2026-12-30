@@ -48,24 +48,82 @@ func (c trafficCounters) total() int64 {
 }
 
 type persistedTrafficData struct {
-	Version      int                                         `json:"version"`
-	DailyApps    map[string]map[string]*trafficCounters      `json:"dailyApps"`
-	DailyNodes   map[string]map[int64]model.NodeTrafficTotal `json:"dailyNodes,omitempty"`
-	DailyDomains map[string]map[string]*trafficCounters      `json:"dailyDomains,omitempty"`
-	Hourly       map[string][24]trafficCounters              `json:"hourly"`
+	Version         int                                         `json:"version"`
+	DailyApps       map[string]map[string]*trafficCounters      `json:"dailyApps"`
+	DailyNodes      map[string]map[int64]model.NodeTrafficTotal `json:"dailyNodes,omitempty"`
+	DailyDomains    map[string]map[string]*trafficCounters      `json:"dailyDomains,omitempty"`
+	Hourly          map[string][24]trafficCounters              `json:"hourly"`
+	NextTombstoneID int64                                       `json:"nextTombstoneId,omitempty"`
+}
+
+// NodeMeta captures a profile's display name and protocol for traffic snapshots.
+type NodeMeta struct {
+	Name     string
+	Protocol string
+}
+
+// NodeMetaFromProfile extracts normalized display metadata from a profile.
+func NodeMetaFromProfile(p model.ProxyProfile) NodeMeta {
+	proto := strings.TrimSpace(string(p.Protocol))
+	if proto == "" {
+		proto = strings.TrimSpace(string(p.Config.Protocol))
+	}
+	return NodeMeta{
+		Name:     strings.TrimSpace(p.Name),
+		Protocol: strings.ToUpper(proto),
+	}
+}
+
+// NodeMetaMap indexes positive profile IDs to their normalized display metadata.
+func NodeMetaMap(profiles []model.ProxyProfile) map[int64]NodeMeta {
+	if len(profiles) == 0 {
+		return nil
+	}
+	out := make(map[int64]NodeMeta, len(profiles))
+	for _, p := range profiles {
+		if p.ID <= 0 {
+			continue
+		}
+		out[p.ID] = NodeMetaFromProfile(p)
+	}
+	return out
+}
+
+func mergeNodeMeta(dst *model.NodeTrafficTotal, fallback model.NodeTrafficTotal) {
+	if dst.ProfileName == "" && fallback.ProfileName != "" {
+		dst.ProfileName = fallback.ProfileName
+	}
+	if dst.Protocol == "" && fallback.Protocol != "" {
+		dst.Protocol = fallback.Protocol
+	}
+}
+
+func applyLiveNodeMeta(dst *model.NodeTrafficTotal, meta NodeMeta, overwrite bool) bool {
+	changed := false
+	if meta.Name != "" && (overwrite || dst.ProfileName == "") && dst.ProfileName != meta.Name {
+		dst.ProfileName = meta.Name
+		changed = true
+	}
+	if meta.Protocol != "" && (overwrite || dst.Protocol == "") && dst.Protocol != meta.Protocol {
+		dst.Protocol = meta.Protocol
+		changed = true
+	}
+	return changed
 }
 
 // TrafficStore persists 90-day daily per-app traffic and 7-day hourly buckets in
 // a dedicated hacbox-traffic.json file so frequent traffic flushes never bloat hacbox-state.json.
 type TrafficStore struct {
-	mu        sync.Mutex
-	writeMu   sync.Mutex
-	filePath  string
-	loadErr   error
-	data      persistedTrafficData
-	dirty     bool
-	dataGen   uint64
-	redirects map[int64]int64
+	mu            sync.Mutex
+	writeMu       sync.Mutex
+	filePath      string
+	loadErr       error
+	data          persistedTrafficData
+	dirty         bool
+	dataGen       uint64
+	redirects     map[int64]int64
+	tombstoneMeta map[int64]NodeMeta
+	profileLookup func(int64) (NodeMeta, bool)
 }
 
 func OpenTrafficStore(dataDir string) *TrafficStore {
@@ -108,6 +166,517 @@ func formatDayKey(t time.Time) string {
 	return t.Local().Format("2006-01-02")
 }
 
+// SetProfileLookup configures a live profile lookup used when recording node
+// traffic deltas. The callback is always invoked outside TrafficStore.mu.
+func (s *TrafficStore) SetProfileLookup(fn func(int64) (NodeMeta, bool)) {
+	s.mu.Lock()
+	s.profileLookup = fn
+	s.mu.Unlock()
+}
+
+// BackfillNodeMetadata lazily fills missing (ProfileName, Protocol) snapshots
+// on existing positive node rows from the current live profiles without
+// overwriting already-captured snapshots or touching negative tombstones.
+func (s *TrafficStore) BackfillNodeMetadata(profiles []model.ProxyProfile) bool {
+	metaByID := NodeMetaMap(profiles)
+	if len(metaByID) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, nodes := range s.data.DailyNodes {
+		for id, row := range nodes {
+			if id <= 0 {
+				continue
+			}
+			meta, ok := metaByID[id]
+			if !ok {
+				continue
+			}
+			if applyLiveNodeMeta(&row, meta, false) {
+				nodes[id] = row
+				changed = true
+			}
+		}
+	}
+	if changed {
+		s.dirty = true
+		s.dataGen++
+	}
+	return changed
+}
+
+// Scan existing history once per batch, including when a subscription is removed.
+func (s *TrafficStore) archiveDestinationsLocked(toArchive []int64, beforeMeta map[int64]NodeMeta) map[int64]int64 {
+	if len(toArchive) == 0 {
+		return nil
+	}
+	candidate := s.data.NextTombstoneID
+	if candidate >= 0 {
+		candidate = -1
+	}
+	for _, nodes := range s.data.DailyNodes {
+		for id := range nodes {
+			if id <= candidate {
+				candidate = id - 1
+			}
+		}
+	}
+	for _, target := range s.redirects {
+		if target <= candidate {
+			candidate = target - 1
+		}
+	}
+	sort.Slice(toArchive, func(i, j int) bool { return toArchive[i] < toArchive[j] })
+
+	archiveMap := make(map[int64]int64, len(toArchive))
+	for _, id := range toArchive {
+		tombID := candidate
+		candidate--
+		archiveMap[id] = tombID
+		meta := beforeMeta[id]
+		if meta.Name == "" || meta.Protocol == "" {
+			if prev, ok := s.latestNodeMetaLocked(id); ok {
+				if meta.Name == "" {
+					meta.Name = prev.Name
+				}
+				if meta.Protocol == "" {
+					meta.Protocol = prev.Protocol
+				}
+			}
+		}
+		s.rememberTombstoneMetaLocked(tombID, meta)
+	}
+	s.data.NextTombstoneID = candidate
+	return archiveMap
+}
+
+func (s *TrafficStore) latestNodeMetaLocked(id int64) (NodeMeta, bool) {
+	var bestNameDay, bestProtoDay string
+	var meta NodeMeta
+	for day, nodes := range s.data.DailyNodes {
+		row, ok := nodes[id]
+		if !ok {
+			continue
+		}
+		if row.ProfileName != "" && (bestNameDay == "" || day > bestNameDay) {
+			bestNameDay = day
+			meta.Name = row.ProfileName
+		}
+		if row.Protocol != "" && (bestProtoDay == "" || day > bestProtoDay) {
+			bestProtoDay = day
+			meta.Protocol = row.Protocol
+		}
+	}
+	return meta, meta.Name != "" || meta.Protocol != ""
+}
+
+func (s *TrafficStore) rememberTombstoneMetaLocked(tombID int64, meta NodeMeta) {
+	if tombID >= 0 || (meta.Name == "" && meta.Protocol == "") {
+		return
+	}
+	if s.tombstoneMeta == nil {
+		s.tombstoneMeta = make(map[int64]NodeMeta)
+	}
+	s.tombstoneMeta[tombID] = meta
+}
+
+// A live connection may report its first bytes after its profile was removed.
+// Keep an in-memory destination for those deltas even when no daily row exists.
+func (s *TrafficStore) priorNodeIDsLocked(before map[int64]NodeMeta) map[int64]struct{} {
+	ids := make(map[int64]struct{}, len(before))
+	for id := range before {
+		ids[id] = struct{}{}
+	}
+	for _, nodes := range s.data.DailyNodes {
+		for id := range nodes {
+			if id > 0 {
+				ids[id] = struct{}{}
+			}
+		}
+	}
+	for _, target := range s.redirects {
+		if target > 0 {
+			ids[target] = struct{}{}
+		}
+	}
+	return ids
+}
+
+// ArchiveDeletedNodes snapshots metadata from beforeProfiles and moves every
+// deleted positive profile ID onto one stable unique
+// negative tombstone ID (< 0) across all days so daily rows remain grouped and
+// future ID reuse can never collide with or inherit old traffic.
+func (s *TrafficStore) ArchiveDeletedNodes(beforeProfiles []model.ProxyProfile, deletedIDs map[int64]bool) {
+	if len(deletedIDs) == 0 {
+		return
+	}
+	beforeMeta := NodeMetaMap(beforeProfiles)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	present := s.priorNodeIDsLocked(beforeMeta)
+	toArchive := make([]int64, 0, len(deletedIDs))
+	for id, del := range deletedIDs {
+		if !del || id <= 0 {
+			continue
+		}
+		if _, ok := present[id]; ok {
+			toArchive = append(toArchive, id)
+		}
+	}
+	if len(toArchive) == 0 {
+		return
+	}
+	archiveMap := s.archiveDestinationsLocked(toArchive, beforeMeta)
+
+	nextRedirects := make(map[int64]int64, len(s.redirects)+len(archiveMap))
+	for orig, cur := range s.redirects {
+		next := cur
+		if tomb, ok := archiveMap[cur]; ok {
+			next = tomb
+		}
+		if next != orig {
+			nextRedirects[orig] = next
+		}
+	}
+	for id, tomb := range archiveMap {
+		if _, existed := s.redirects[id]; existed {
+			continue
+		}
+		nextRedirects[id] = tomb
+	}
+	s.redirects = nextRedirects
+
+	changed := false
+	for day, nodes := range s.data.DailyNodes {
+		dayChanged := false
+		for id, tomb := range archiveMap {
+			row, ok := nodes[id]
+			if !ok {
+				continue
+			}
+			delete(nodes, id)
+			if meta, hasMeta := beforeMeta[id]; hasMeta {
+				applyLiveNodeMeta(&row, meta, true)
+			}
+			nodes[tomb] = row
+			dayChanged = true
+		}
+		if dayChanged {
+			s.data.DailyNodes[day] = nodes
+			changed = true
+		}
+	}
+	if changed {
+		s.dirty = true
+		s.dataGen++
+	}
+}
+
+// ReconcileSubscriptionNodes reconciles traffic rows across a subscription
+// refresh or deduplication: matched old IDs remap cleanly (merging bytes and
+// preserving non-empty metadata), while removed IDs (and any pre-existing
+// orphaned IDs colliding with newly inserted IDs or remap targets) are archived
+// onto stable unique negative tombstone IDs (< 0).
+func (s *TrafficStore) ReconcileSubscriptionNodes(
+	beforeProfiles, afterProfiles []model.ProxyProfile,
+	remap map[int64]int64,
+	deletedIDs map[int64]bool,
+) {
+	beforeMeta := NodeMetaMap(beforeProfiles)
+	afterMeta := NodeMetaMap(afterProfiles)
+
+	effectiveRemap := make(map[int64]int64, len(remap))
+	remapTargets := make(map[int64]struct{}, len(remap))
+	for oldID, newID := range remap {
+		if oldID > 0 && newID > 0 && oldID != newID {
+			effectiveRemap[oldID] = newID
+			remapTargets[newID] = struct{}{}
+		}
+	}
+
+	removedSet := make(map[int64]struct{}, len(deletedIDs))
+	for id, del := range deletedIDs {
+		if del && id > 0 {
+			if _, isRemapped := effectiveRemap[id]; !isRemapped {
+				removedSet[id] = struct{}{}
+			}
+		}
+	}
+	for id := range beforeMeta {
+		if _, alive := afterMeta[id]; !alive {
+			if _, isRemapped := effectiveRemap[id]; !isRemapped {
+				removedSet[id] = struct{}{}
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	present := s.priorNodeIDsLocked(beforeMeta)
+	toArchive := make([]int64, 0, len(removedSet))
+	for id := range present {
+		if _, isRemapped := effectiveRemap[id]; isRemapped {
+			continue
+		}
+		if _, removed := removedSet[id]; removed {
+			toArchive = append(toArchive, id)
+			continue
+		}
+		// Evacuate pre-existing orphaned positive IDs if a newly added profile or
+		// remap target is about to reuse that numeric ID.
+		if _, wasLiveBefore := beforeMeta[id]; !wasLiveBefore {
+			_, collidesNew := afterMeta[id]
+			_, collidesTarget := remapTargets[id]
+			if collidesNew || collidesTarget {
+				toArchive = append(toArchive, id)
+			}
+		}
+	}
+	archiveMap := s.archiveDestinationsLocked(toArchive, beforeMeta)
+
+	if len(effectiveRemap) == 0 && len(archiveMap) == 0 {
+		return
+	}
+
+	nextRedirects := make(map[int64]int64, len(s.redirects)+len(effectiveRemap)+len(archiveMap))
+	for orig, cur := range s.redirects {
+		var next int64
+		if cur < 0 {
+			next = cur
+		} else if mapped := effectiveRemap[cur]; mapped > 0 {
+			next = mapped
+		} else if tomb, ok := archiveMap[cur]; ok {
+			next = tomb
+		} else {
+			next = cur
+		}
+		if next != orig {
+			nextRedirects[orig] = next
+		}
+	}
+	for oldID, newID := range effectiveRemap {
+		if _, existed := s.redirects[oldID]; existed {
+			continue
+		}
+		nextRedirects[oldID] = newID
+	}
+	for oldID, tombID := range archiveMap {
+		if _, existed := s.redirects[oldID]; existed {
+			continue
+		}
+		nextRedirects[oldID] = tombID
+	}
+	s.redirects = nextRedirects
+
+	changed := false
+	for day, nodes := range s.data.DailyNodes {
+		if len(nodes) == 0 {
+			continue
+		}
+		nextNodes := make(map[int64]model.NodeTrafficTotal, len(nodes))
+		dayChanged := false
+		for id, row := range nodes {
+			if id <= 0 {
+				nextNodes[id] = row
+				continue
+			}
+			if nextID := effectiveRemap[id]; nextID > 0 {
+				if meta, hasBefore := beforeMeta[id]; hasBefore {
+					applyLiveNodeMeta(&row, meta, false)
+				}
+				dst := nextNodes[nextID]
+				dst.TxBytes += row.TxBytes
+				dst.RxBytes += row.RxBytes
+				mergeNodeMeta(&dst, row)
+				if meta, hasAfter := afterMeta[nextID]; hasAfter {
+					applyLiveNodeMeta(&dst, meta, true)
+				}
+				nextNodes[nextID] = dst
+				dayChanged = true
+				continue
+			}
+			if tombID, archived := archiveMap[id]; archived {
+				if meta, hasBefore := beforeMeta[id]; hasBefore {
+					applyLiveNodeMeta(&row, meta, true)
+				}
+				nextNodes[tombID] = row
+				dayChanged = true
+				continue
+			}
+			dst := nextNodes[id]
+			dst.TxBytes += row.TxBytes
+			dst.RxBytes += row.RxBytes
+			mergeNodeMeta(&dst, row)
+			if meta, hasAfter := afterMeta[id]; hasAfter {
+				if applyLiveNodeMeta(&dst, meta, false) {
+					dayChanged = true
+				}
+			}
+			nextNodes[id] = dst
+		}
+		if dayChanged {
+			s.data.DailyNodes[day] = nextNodes
+			changed = true
+		}
+	}
+	if changed {
+		s.dirty = true
+		s.dataGen++
+	}
+}
+
+// ReconcileSyncedNodes handles full-table profile replacement on CloudSync pull:
+// snapshots metadata from beforeProfiles, archives ANY orphaned or deleted
+// positive profileId (> 0) not confirmed into afterProfiles onto one stable
+// unique negative tombstone ID (< 0) across all days (preventing ID-reuse
+// collisions), and remaps confirmed moves while preserving non-empty metadata.
+func (s *TrafficStore) ReconcileSyncedNodes(
+	beforeProfiles, afterProfiles []model.ProxyProfile,
+	confirmed, remap map[int64]int64,
+	staleIDs, validNewIDs map[int64]struct{},
+) {
+	beforeMeta := NodeMetaMap(beforeProfiles)
+	afterMeta := NodeMetaMap(afterProfiles)
+
+	fullConfirmed := make(map[int64]int64, len(confirmed)+len(remap))
+	for oldID, newID := range confirmed {
+		if oldID > 0 && newID > 0 {
+			fullConfirmed[oldID] = newID
+		}
+	}
+	for oldID, newID := range remap {
+		if oldID > 0 && newID > 0 {
+			fullConfirmed[oldID] = newID
+		}
+	}
+	// If a caller supplied only remap + staleIDs + validNewIDs without confirmed,
+	// treat surviving non-stale pre-pull IDs that remain in validNewIDs as identity-kept.
+	if confirmed == nil {
+		remapTargets := make(map[int64]struct{}, len(remap))
+		for _, newID := range remap {
+			if newID > 0 {
+				remapTargets[newID] = struct{}{}
+			}
+		}
+		for id := range beforeMeta {
+			if _, ok := fullConfirmed[id]; ok {
+				continue
+			}
+			if _, isStale := staleIDs[id]; isStale {
+				continue
+			}
+			if _, isTarget := remapTargets[id]; isTarget {
+				continue
+			}
+			if _, stillValid := validNewIDs[id]; stillValid {
+				fullConfirmed[id] = id
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	present := s.priorNodeIDsLocked(beforeMeta)
+	toArchive := make([]int64, 0)
+	for id := range present {
+		if nextID, ok := fullConfirmed[id]; ok && nextID > 0 {
+			continue
+		}
+		toArchive = append(toArchive, id)
+	}
+	archiveMap := s.archiveDestinationsLocked(toArchive, beforeMeta)
+
+	nextRedirects := make(map[int64]int64, len(s.redirects)+len(fullConfirmed)+len(archiveMap))
+	for orig, cur := range s.redirects {
+		var next int64
+		if cur < 0 {
+			next = cur
+		} else if mapped, ok := fullConfirmed[cur]; ok && mapped > 0 {
+			next = mapped
+		} else if tomb, ok := archiveMap[cur]; ok {
+			next = tomb
+		}
+		if next != 0 && next != orig {
+			nextRedirects[orig] = next
+		}
+	}
+	for oldID, newID := range fullConfirmed {
+		if oldID == newID {
+			continue
+		}
+		if _, existed := s.redirects[oldID]; existed {
+			continue
+		}
+		nextRedirects[oldID] = newID
+	}
+	for oldID, tombID := range archiveMap {
+		if _, existed := s.redirects[oldID]; existed {
+			continue
+		}
+		nextRedirects[oldID] = tombID
+	}
+	s.redirects = nextRedirects
+
+	changed := false
+	for day, nodes := range s.data.DailyNodes {
+		if len(nodes) == 0 {
+			continue
+		}
+		nextNodes := make(map[int64]model.NodeTrafficTotal, len(nodes))
+		dayChanged := false
+		for id, row := range nodes {
+			if id <= 0 {
+				nextNodes[id] = row
+				continue
+			}
+			if nextID, ok := fullConfirmed[id]; ok && nextID > 0 {
+				if meta, hasBefore := beforeMeta[id]; hasBefore {
+					if applyLiveNodeMeta(&row, meta, false) {
+						dayChanged = true
+					}
+				}
+				dst := nextNodes[nextID]
+				dst.TxBytes += row.TxBytes
+				dst.RxBytes += row.RxBytes
+				mergeNodeMeta(&dst, row)
+				if meta, hasAfter := afterMeta[nextID]; hasAfter {
+					if applyLiveNodeMeta(&dst, meta, true) {
+						dayChanged = true
+					}
+				}
+				nextNodes[nextID] = dst
+				if nextID != id {
+					dayChanged = true
+				}
+				continue
+			}
+			if tombID, archived := archiveMap[id]; archived {
+				if meta, hasBefore := beforeMeta[id]; hasBefore {
+					applyLiveNodeMeta(&row, meta, true)
+				}
+				nextNodes[tombID] = row
+				dayChanged = true
+				continue
+			}
+			nextNodes[id] = row
+		}
+		if dayChanged {
+			s.data.DailyNodes[day] = nextNodes
+			changed = true
+		}
+	}
+	if changed {
+		s.dirty = true
+		s.dataGen++
+	}
+}
+
 // RemapNodes moves only matched subscription nodes. A connection opened
 // before a refresh may still report its old tag until the core is replaced.
 func (s *TrafficStore) RemapNodes(remap map[int64]int64) {
@@ -116,39 +685,50 @@ func (s *TrafficStore) RemapNodes(remap map[int64]int64) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.redirects == nil {
-		s.redirects = make(map[int64]int64)
-	}
+	nextRedirects := make(map[int64]int64, len(s.redirects)+len(remap))
 	for old, current := range s.redirects {
-		if next := remap[current]; next > 0 {
-			s.redirects[old] = next
+		next := current
+		if current > 0 {
+			if mapped := remap[current]; mapped > 0 {
+				next = mapped
+			}
+		}
+		if next != old {
+			nextRedirects[old] = next
 		}
 	}
 	for old, next := range remap {
-		if old > 0 && next > 0 && old != next {
-			s.redirects[old] = next
+		if old <= 0 || next <= 0 || old == next {
+			continue
 		}
+		if _, existed := s.redirects[old]; existed {
+			continue
+		}
+		nextRedirects[old] = next
 	}
-	for _, nodes := range s.data.DailyNodes {
-		moved := make(map[int64]model.NodeTrafficTotal)
+	s.redirects = nextRedirects
+	for day, nodes := range s.data.DailyNodes {
+		if len(nodes) == 0 {
+			continue
+		}
+		nextNodes := make(map[int64]model.NodeTrafficTotal, len(nodes))
+		dayChanged := false
 		for id, row := range nodes {
-			next := remap[id]
-			if next <= 0 || next == id {
-				continue
+			target := id
+			if id > 0 {
+				if next := remap[id]; next > 0 && next != id {
+					target = next
+					dayChanged = true
+				}
 			}
-			delete(nodes, id)
-			total := moved[next]
-			total.TxBytes += row.TxBytes
-			total.RxBytes += row.RxBytes
-			moved[next] = total
+			dst := nextNodes[target]
+			dst.TxBytes += row.TxBytes
+			dst.RxBytes += row.RxBytes
+			mergeNodeMeta(&dst, row)
+			nextNodes[target] = dst
 		}
-		for id, row := range moved {
-			total := nodes[id]
-			total.TxBytes += row.TxBytes
-			total.RxBytes += row.RxBytes
-			nodes[id] = total
-		}
-		if len(moved) > 0 {
+		if dayChanged {
+			s.data.DailyNodes[day] = nextNodes
 			s.dirty = true
 			s.dataGen++
 		}
@@ -158,6 +738,7 @@ func (s *TrafficStore) RemapNodes(remap map[int64]int64) {
 func (s *TrafficStore) BeginSession() {
 	s.mu.Lock()
 	s.redirects = nil
+	s.tombstoneMeta = nil
 	s.mu.Unlock()
 }
 
@@ -170,6 +751,43 @@ func (s *TrafficStore) Record(now time.Time, deltas []model.AppTrafficDelta) {
 	hour := localNow.Hour()
 	if hour < 0 || hour > 23 {
 		hour = 0
+	}
+
+	// Resolve live profile metadata outside TrafficStore.mu to keep lock order acyclic.
+	var liveMeta map[int64]NodeMeta
+	s.mu.Lock()
+	lookup := s.profileLookup
+	var lookupIDs []int64
+	if lookup != nil {
+		var seen map[int64]struct{}
+		for _, d := range deltas {
+			if d.ProfileID <= 0 || (d.ProxyUp <= 0 && d.ProxyDown <= 0) {
+				continue
+			}
+			effID := d.ProfileID
+			if cur := s.redirects[effID]; cur != 0 {
+				effID = cur
+			}
+			if effID <= 0 {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[int64]struct{}, 4)
+			}
+			if _, ok := seen[effID]; !ok {
+				seen[effID] = struct{}{}
+				lookupIDs = append(lookupIDs, effID)
+			}
+		}
+	}
+	s.mu.Unlock()
+	if lookup != nil && len(lookupIDs) > 0 {
+		liveMeta = make(map[int64]NodeMeta, len(lookupIDs))
+		for _, id := range lookupIDs {
+			if meta, ok := lookup(id); ok {
+				liveMeta[id] = meta
+			}
+		}
 	}
 
 	s.mu.Lock()
@@ -207,12 +825,25 @@ func (s *TrafficStore) Record(now time.Time, deltas []model.AppTrafficDelta) {
 		hours[hour].add(d.ProxyUp, d.ProxyDown, d.DirectUp, d.DirectDown)
 		if d.ProfileID > 0 && (d.ProxyUp > 0 || d.ProxyDown > 0) {
 			id := d.ProfileID
-			if current := s.redirects[id]; current > 0 {
+			if current := s.redirects[id]; current != 0 {
 				id = current
 			}
 			node := dayNodes[id]
 			node.TxBytes += max(d.ProxyUp, 0)
 			node.RxBytes += max(d.ProxyDown, 0)
+			if id > 0 {
+				if meta, ok := liveMeta[id]; ok {
+					applyLiveNodeMeta(&node, meta, true)
+				}
+			} else if id < 0 {
+				if meta, ok := s.tombstoneMeta[id]; ok {
+					applyLiveNodeMeta(&node, meta, false)
+				} else if node.ProfileName == "" || node.Protocol == "" {
+					if meta, ok := s.latestNodeMetaLocked(id); ok {
+						applyLiveNodeMeta(&node, meta, false)
+					}
+				}
+			}
 			dayNodes[id] = node
 		}
 		recorded = true
@@ -389,6 +1020,8 @@ func (s *TrafficStore) Reset() error {
 	s.data = empty
 	s.loadErr = nil
 	s.dirty = false
+	s.redirects = nil
+	s.tombstoneMeta = nil
 	s.dataGen++
 	s.mu.Unlock()
 	return nil
@@ -588,6 +1221,8 @@ func (s *TrafficStore) Query(rangeKey string, now time.Time) model.TrafficStatsR
 	})
 
 	// Legacy per-profile totals have no date, so never import them into a range.
+	// Iterate newest -> oldest so mergeNodeMeta preserves the latest non-empty
+	// (ProfileName, Protocol) snapshot across multi-day aggregation.
 	nodes := make(map[int64]model.NodeTrafficTotal)
 	for offset := 0; offset < days; offset++ {
 		day := formatDayKey(localNow.AddDate(0, 0, -offset))
@@ -595,6 +1230,7 @@ func (s *TrafficStore) Query(rangeKey string, now time.Time) model.TrafficStatsR
 			total := nodes[id]
 			total.TxBytes += delta.TxBytes
 			total.RxBytes += delta.RxBytes
+			mergeNodeMeta(&total, delta)
 			nodes[id] = total
 		}
 	}

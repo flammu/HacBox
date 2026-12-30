@@ -270,7 +270,7 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 		built, _, _ = s.previewBuilder().buildCandidate(source, snap.Settings, snap.Settings.OverrideJson)
 		fallthrough
 	case "agent/policy/list":
-		snap.RuntimeGroups = s.engine.OutboundGroups()
+		snap.RuntimeGroups = s.filteredRuntimeGroups(s.engine.OutboundGroups(), snap.Profiles)
 	}
 	v, err := agent.ReadView(method, raw, snap, built)
 	if errors.Is(err, agent.ErrAmbiguous) {
@@ -803,12 +803,16 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 					result["wouldReload"] = false
 					result["requiresReload"] = false
 				} else if remote {
-					s.deferRemoteOperationLocked(ep, "", result)
+					s.deferRemoteOperationLocked(ep, "", restoreFiles != nil, result)
 				} else if reload {
-					err = s.reloadCoreIfRunningLocked()
+					if restoreFiles != nil {
+						err = s.reloadCoreIfRunningLocked()
+					} else {
+						_, err = s.reloadCoreIfRunningIfChangedLocked()
+					}
 				}
 			} else if remote && reload {
-				s.deferRemoteOperationLocked(ep, "", result)
+				s.deferRemoteOperationLocked(ep, "", restoreFiles != nil, result)
 			}
 		}
 		if err != nil && !committed && restoreFiles != nil {
@@ -1017,7 +1021,7 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		return nil
 	}
 	if ep != nil && ep.remote != nil && (method == "agent/core/stop" || method == "agent/core/reload") {
-		s.deferRemoteOperationLocked(ep, method, result)
+		s.deferRemoteOperationLocked(ep, method, method == "agent/core/reload", result)
 		return nil
 	}
 	switch method {
@@ -1055,7 +1059,7 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		if method == "agent/nodes/test" {
 			result["nodes"] = agentPage(nil, agent.RedactNodes(snap, p.Group, ""))
 		} else {
-			snap.RuntimeGroups = s.engine.OutboundGroups()
+			snap.RuntimeGroups = s.filteredRuntimeGroups(s.engine.OutboundGroups(), snap.Profiles)
 			result["groups"] = agentPage(nil, agent.RedactPolicy(snap))
 		}
 	default:

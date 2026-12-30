@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/controller"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
 type ProxyProtocol string
@@ -366,7 +367,8 @@ func (a *AgentControl) UnmarshalJSON(data []byte) error {
 }
 
 type AppSettings struct {
-	AgentControl AgentControl `json:"agentControl,omitempty"`
+	SmartMode    topology.SmartCompileConfig `json:"smartMode"`
+	AgentControl AgentControl                `json:"agentControl,omitempty"`
 
 	OutboundMode            string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
 	SystemProxyEnabled      bool            `json:"systemProxyEnabled"`
@@ -417,6 +419,7 @@ type AppSettings struct {
 	LastProfileByGroup      map[int64]int64 `json:"lastProfileByGroup,omitempty"`
 	ProxyGridColumns        int             `json:"proxyGridColumns"`
 	ProxySortMode           string          `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC
+	HideTimeoutNodes        bool            `json:"hideTimeoutNodes"`
 	PolicyGroupsEnabled     bool            `json:"policyGroupsEnabled"`
 	ProxyViewMode           string          `json:"proxyViewMode"`
 	StripGroupEmojis        bool            `json:"stripGroupEmojis"`       // default true (UI display only)
@@ -557,6 +560,7 @@ func DefaultAppSettings() AppSettings {
 		ActiveRoutingProfileID: DefaultRoutingProfileID,
 		ProxyGridColumns:       3,
 		ProxySortMode:          "DEFAULT",
+		SmartMode:              topology.DefaultSmartConfig(),
 		PolicyGroupsEnabled:    false,
 		ProxyViewMode:          "NODES",
 		StripGroupEmojis:       true,
@@ -702,8 +706,10 @@ type AppTrafficRankItem struct {
 }
 
 type NodeTrafficTotal struct {
-	TxBytes int64 `json:"txBytes"`
-	RxBytes int64 `json:"rxBytes"`
+	TxBytes     int64  `json:"txBytes"`
+	RxBytes     int64  `json:"rxBytes"`
+	ProfileName string `json:"profileName,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
 }
 
 type TrafficStatsResponse struct {

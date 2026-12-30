@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -359,6 +360,7 @@ type Server struct {
 	lastStatus           atomic.Pointer[model.CoreStatus]
 
 	trafficMu             sync.Mutex
+	stagedTrafficPaused   bool
 	historyResetGen       uint64
 	profileResetGen       uint64
 	pendingProfileTraffic map[int64][2]int64
@@ -369,15 +371,16 @@ type Server struct {
 	bridgeHealHistory []time.Time
 
 	// Test hooks (nil/zero in production)
-	sysProxy            *sysProxyDriver
-	nowFn               func() time.Time
-	networkProbeFn      func() networkReadiness
-	corePauseStateFn    func() (networkPaused, devicePaused bool)
-	recoverCoreLockedFn func() error
-	stopWinBridgeFn     func()
-	winBridgeActiveFn   func() bool
-	winBridgeStandbyFn  func() bool
-	powerTimings        powerTimingOverrides
+	sysProxy                 *sysProxyDriver
+	nowFn                    func() time.Time
+	networkProbeFn           func() networkReadiness
+	corePauseStateFn         func() (networkPaused, devicePaused bool)
+	recoverCoreLockedFn      func() error
+	stopWinBridgeFn          func()
+	winBridgeActiveFn        func() bool
+	winBridgeStandbyFn       func() bool
+	powerTimings             powerTimingOverrides
+	onBeforeStagedCommitHook func()
 
 	appsCacheMu               sync.Mutex
 	appsScanSeq               uint64
@@ -473,6 +476,18 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 		stopCh:              make(chan struct{}),
 	}
 	srv.stateRev.Store(1)
+	if srv.traffic != nil {
+		srv.traffic.SetProfileLookup(func(id int64) (store.NodeMeta, bool) {
+			p, ok := srv.store.GetProfile(id)
+			if !ok {
+				return store.NodeMeta{}, false
+			}
+			return store.NodeMetaFromProfile(p), true
+		})
+		if srv.traffic.BackfillNodeMetadata(st.Profiles()) {
+			_ = srv.traffic.Flush()
+		}
+	}
 	initialStatus := srv.currentStatus()
 	srv.lastStatus.Store(&initialStatus)
 	sysproxy.SetDataDir(dataDir)
@@ -508,10 +523,14 @@ func (s *Server) Shutdown() {
 		s.clientsMu.Unlock()
 		_ = s.stopCore()
 		if s.traffic != nil {
+			s.trafficMu.Lock()
 			now := time.Now()
-			s.traffic.Record(now, s.engine.DrainAppTrafficDeltas())
-			s.traffic.RecordDomains(now, s.engine.DrainDomainTrafficDeltas())
+			if s.engine != nil {
+				s.traffic.Record(now, s.engine.DrainAppTrafficDeltas())
+				s.traffic.RecordDomains(now, s.engine.DrainDomainTrafficDeltas())
+			}
 			_ = s.traffic.Flush()
+			s.trafficMu.Unlock()
 		}
 		s.closeEndpoint()
 	})
@@ -885,7 +904,7 @@ func (s *Server) accumulateProfileTrafficForGen(profileID, txDelta, rxDelta int6
 	}
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
-	if s.profileResetGen != expectedProfileGen {
+	if s.stagedTrafficPaused || s.profileResetGen != expectedProfileGen {
 		return
 	}
 	if s.pendingProfileTraffic == nil {
@@ -912,6 +931,9 @@ func (s *Server) accumulateProfileTrafficForGen(profileID, txDelta, rxDelta int6
 func (s *Server) settleTrafficSnapshot(now time.Time, flushProfile, flushDisk bool) error {
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
+	if s.stagedTrafficPaused {
+		return nil
+	}
 	var profileErr error
 	if flushProfile && len(s.pendingProfileTraffic) > 0 {
 		for pid, pair := range s.pendingProfileTraffic {
@@ -945,14 +967,49 @@ func (s *Server) settleTrafficSnapshot(now time.Time, flushProfile, flushDisk bo
 // Publish node history only for a validated, committed subscription. A failed
 // traffic flush remains dirty for the next poll and cannot undo a config commit.
 func (s *Server) commitSubscription(commit func() error, remap map[int64]int64) error {
+	return s.commitWithTraffic(commit, true, remap, nil)
+}
+
+func (s *Server) commitWithTraffic(
+	commit func() error,
+	drainBefore bool,
+	remap map[int64]int64,
+	reconcile func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile),
+) error {
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
+
+	var beforeProfiles []model.ProxyProfile
+	if s.traffic != nil {
+		if drainBefore && s.engine != nil {
+			now := time.Now()
+			s.traffic.Record(now, s.engine.DrainAppTrafficDeltas())
+			s.traffic.RecordDomains(now, s.engine.DrainDomainTrafficDeltas())
+		}
+		if s.store != nil {
+			beforeProfiles = s.store.Profiles()
+		}
+	}
 	if err := commit(); err != nil {
 		return err
 	}
-	if s.traffic != nil && len(remap) != 0 {
-		s.traffic.RemapNodes(remap)
-		if err := s.traffic.Flush(); err != nil {
+	if s.traffic != nil {
+		var afterProfiles []model.ProxyProfile
+		if s.store != nil {
+			afterProfiles = s.store.Profiles()
+		}
+		if reconcile != nil {
+			reconcile(s.traffic, beforeProfiles, afterProfiles)
+		} else {
+			s.traffic.ReconcileSubscriptionNodes(beforeProfiles, afterProfiles, remap, diffDeletedProfileIDs(beforeProfiles, afterProfiles))
+		}
+		if !drainBefore {
+			// Core was already restarted onto the new store IDs before commit();
+			// clear redirects immediately while holding trafficMu so new-core traffic
+			// on reused or swapped IDs never routes onto tombstones or old targets.
+			s.traffic.BeginSession()
+		}
+		if err := s.traffic.Flush(); err != nil && s.engine != nil {
 			s.engine.LogHub().AppendSystem(3, "failed to persist remapped node traffic: "+err.Error())
 		}
 	}
@@ -1001,6 +1058,8 @@ func (s *Server) monitorLoop() {
 	lastTick := time.Now()
 	lastWall := lastTick.Round(0)
 	tickCount := 0
+	var lastSmartTag string
+	var lastSmartDelay int
 
 	for {
 		select {
@@ -1020,6 +1079,10 @@ func (s *Server) monitorLoop() {
 			s.trafficMu.Unlock()
 			s.opMu.Lock()
 			pidBefore := s.activeProfileID
+			smartRunning := s.engine.SmartRunning()
+			if smartRunning {
+				pidBefore = 0
+			}
 			s.opMu.Unlock()
 
 			stats := s.engine.Stats()
@@ -1052,6 +1115,18 @@ func (s *Server) monitorLoop() {
 			stats.DownlinkRate = stats.ProxyDownRate + stats.DirectDownRate
 
 			s.broadcast("event/stats", stats)
+			// A probe or completed flow can change the primary without a state mutation.
+			if smartRunning {
+				groups := s.filteredRuntimeGroups(s.engine.OutboundGroups(), nil)
+				for _, group := range groups {
+					if group.Type == "smart" && (group.Resolved != lastSmartTag || group.DelayMs != lastSmartDelay) {
+						lastSmartTag, lastSmartDelay = group.Resolved, group.DelayMs
+						s.broadcast("event/runtimeGroups", groups)
+					}
+				}
+			} else {
+				lastSmartTag, lastSmartDelay = "", 0
+			}
 
 			s.opMu.Lock()
 			pidAfter := s.activeProfileID
@@ -1949,7 +2024,7 @@ func (s *Server) stateSnapshotLocked(priv model.PrivilegeStatus) model.StateSnap
 	var runtimeGroups []model.OutboundGroupSnapshot
 	var tailscaleStatus model.TailscaleStatusSnapshot
 	if s.engine != nil {
-		runtimeGroups = s.engine.OutboundGroups()
+		runtimeGroups = s.filteredRuntimeGroups(s.engine.OutboundGroups(), ss.Profiles)
 		tailscaleStatus = s.engine.TailscaleStatus()
 	} else {
 		tailscaleStatus = model.TailscaleStatusSnapshot{Peers: []model.TailscalePeerStatus{}}
@@ -2253,6 +2328,7 @@ type startCoreOptions struct {
 	builtPathsSeq            uint64
 	hasBuiltPathsSeq         bool
 	builtAppsDegraded        bool
+	deferTrafficCommit       bool
 }
 
 func (s *Server) startCoreLocked() error {
@@ -2336,6 +2412,14 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
 	_ = s.stopAgentRuntimeLocked()
+	if opts.deferTrafficCommit {
+		// Pause traffic settlement after draining/stopping the old core and BEFORE
+		// starting the candidate core on staged IDs so concurrent polls cannot
+		// settle new-core deltas against pre-commit s.store / s.traffic.
+		s.trafficMu.Lock()
+		s.stagedTrafficPaused = true
+		s.trafficMu.Unlock()
+	}
 	if !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().disable(s.userSID); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
@@ -2601,7 +2685,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	s.activeConfigJSON = built.ConfigJSON
 	s.activeBuilt = built
 	s.activeProfiles = profiles
-	if s.traffic != nil {
+	if s.traffic != nil && !opts.deferTrafficCommit {
 		s.trafficMu.Lock()
 		s.traffic.BeginSession()
 		s.trafficMu.Unlock()
@@ -2804,14 +2888,24 @@ func (s *Server) applyStagedRuntimeMutationLocked(
 }
 
 type stagedOptions struct {
-	endpoint     *agentEndpoint
-	trafficRemap map[int64]int64
+	endpoint         *agentEndpoint
+	trafficRemap     map[int64]int64
+	reconcileTraffic func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile)
 	// Rule files may change without changing their paths in the runtime JSON.
 	restoreFiles func() error
 }
 
 func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bool, error), opts stagedOptions) error {
-	prepare := func() (*store.Store, func() error) {
+	var startedCandidate bool
+	defer func() {
+		if !startedCandidate {
+			return
+		}
+		s.trafficMu.Lock()
+		s.stagedTrafficPaused = false
+		s.trafficMu.Unlock()
+	}()
+	prepare := func() (*store.Store, func(drainBefore bool) error) {
 		var view *store.Store
 		var commit func() error
 		if opts.trafficRemap != nil {
@@ -2829,10 +2923,12 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 				return commit()
 			})
 		}
-		if opts.trafficRemap != nil {
-			return view, func() error { return s.commitSubscription(publish, opts.trafficRemap) }
+		if opts.trafficRemap != nil || opts.reconcileTraffic != nil {
+			return view, func(drainBefore bool) error {
+				return s.commitWithTraffic(publish, drainBefore, opts.trafficRemap, opts.reconcileTraffic)
+			}
 		}
-		return view, publish
+		return view, func(bool) error { return publish() }
 	}
 	restoreCore := func() error {
 		if opts.restoreFiles != nil {
@@ -2855,7 +2951,7 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			}
 		}
 		if !needReload || s.state != model.StateRunning {
-			if err := commit(); err != nil {
+			if err := commit(true); err != nil {
 				if errors.Is(err, store.ErrStagedRevisionConflict) && attempt < 2 {
 					continue
 				}
@@ -2883,16 +2979,17 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			}
 		}
 		stagedUseWinBridge := winbridge.Supported() && stagedSettings.WinBridgeEnabled && !stagedSettings.TunEnabled && !stagedDirect
+		stagedWinBridgeSame := stagedUseWinBridge == s.activeWinBridge &&
+			(!stagedUseWinBridge || reflect.DeepEqual(s.resolveWinBridgeEntries(stagedSettings), s.activeWinBridgeEntries))
 		stagedSysProxySame := stagedSettings.SystemProxyEnabled == s.activeSysProxy &&
 			(!stagedSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(stagedSettings))
 		if opts.restoreFiles == nil && s.activeConfigJSON != "" &&
 			built.ConfigJSON == s.activeConfigJSON &&
 			reflect.DeepEqual(runtimeProfiles(staged, built, stagedActiveID, stagedSettings.ExternalController.Enabled), s.activeProfiles) &&
-			stagedSettings.ExternalController == s.activeController &&
-			stagedUseWinBridge == s.activeWinBridge &&
-			!stagedUseWinBridge &&
+			stagedSettings.ExternalController.RuntimeEqual(s.activeController) &&
+			stagedWinBridgeSame &&
 			stagedSysProxySame {
-			if err := commit(); err != nil {
+			if err := commit(true); err != nil {
 				if errors.Is(err, store.ErrStagedRevisionConflict) && attempt < 2 {
 					continue
 				}
@@ -2912,6 +3009,7 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			return agent.ErrDenied
 		}
 		s.resetRecoveryCycleLocked()
+		startedCandidate = true
 		if startErr := s.startCoreWithOptionsLocked(built, startCoreOptions{
 			allowControllerFallback: true,
 			preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(stagedSettings),
@@ -2919,6 +3017,7 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			builtPathsSeq:           builtPathsSeq,
 			hasBuiltPathsSeq:        true,
 			builtAppsDegraded:       builtDegraded,
+			deferTrafficCommit:      true,
 		}); startErr != nil {
 			restartErr := restoreCore()
 			if restartErr != nil {
@@ -2927,7 +3026,10 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			return fmt.Errorf("reload after %s failed (restored previous core): %w", reason, startErr)
 		}
 
-		commitErr := commit()
+		if s.onBeforeStagedCommitHook != nil {
+			s.onBeforeStagedCommitHook()
+		}
+		commitErr := commit(false)
 		for rebase := 0; errors.Is(commitErr, store.ErrStagedRevisionConflict) && rebase < 3; rebase++ {
 			freshStaged, freshCommit := prepare()
 			freshNeedReload, mErr := mutate(freshStaged)
@@ -2938,7 +3040,7 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			if !freshNeedReload {
 				// Mutation became a no-op on the latest store (e.g. target group became empty):
 				// commit if needed and restore the live core to match the committed store.
-				if err := freshCommit(); err != nil {
+				if err := freshCommit(false); err != nil {
 					commitErr = err
 					if errors.Is(err, store.ErrStagedRevisionConflict) {
 						continue
@@ -2974,13 +3076,14 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 					builtPathsSeq:           freshPathsSeq,
 					hasBuiltPathsSeq:        true,
 					builtAppsDegraded:       freshDegraded,
+					deferTrafficCommit:      true,
 				}); startErr != nil {
 					commitErr = startErr
 					break
 				}
 				built = freshBuilt
 			}
-			commitErr = freshCommit()
+			commitErr = freshCommit(false)
 		}
 		if commitErr != nil {
 			if restartErr := restoreCore(); restartErr != nil {
@@ -2988,6 +3091,13 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			}
 			return fmt.Errorf("commit after %s failed (restored previous core): %w", reason, commitErr)
 		}
+		s.trafficMu.Lock()
+		if s.traffic != nil {
+			s.traffic.BeginSession()
+		}
+		s.stagedTrafficPaused = false
+		s.trafficMu.Unlock()
+		startedCandidate = false
 		return nil
 	}
 	return store.ErrStagedRevisionConflict
@@ -3551,12 +3661,8 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 		}
 		return nil
 	}
-	clashChanged := next.ExternalController.Enabled != previous.ExternalController.Enabled ||
-		next.ExternalController.EffectiveHost() != previous.ExternalController.EffectiveHost() ||
-		next.ExternalController.Port != previous.ExternalController.Port ||
-		next.ExternalController.Secret != previous.ExternalController.Secret ||
-		next.ExternalController.PanelURL != previous.ExternalController.PanelURL
-	nativeChanged := next.ExternalController.Native != previous.ExternalController.Native
+	clashChanged := !previous.ExternalController.ClashRuntimeEqual(next.ExternalController)
+	nativeChanged := !previous.ExternalController.NativeRuntimeEqual(next.ExternalController)
 	// Keep any untouched controller that is already degraded in this session degraded across
 	// unrelated setting reloads (e.g. Sniff, DNS, or enabling the other API), while still
 	// strictly validating and rolling back any controller the user actively edited.
@@ -3566,8 +3672,74 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	if keepClashDegraded || keepNativeDegraded {
 		preservedWarning = s.lastError
 	}
+
+	// Skip tearing down and restarting the live core when the effective compiled config,
+	// active controllers, system proxy, and WinBridge state are unchanged.
+	var prebuilt *config.RuntimeBuildOutput
+	if s.activeConfigJSON != "" && s.engine.IsRunning() {
+		curSettings := s.store.Settings()
+		curDirect := strings.EqualFold(curSettings.OutboundMode, "DIRECT")
+		activeID := int64(-1)
+		haveNodeOrDirect := curDirect
+		if !curDirect {
+			if prof, ok := s.store.GetProfile(curSettings.SelectedProfileId); ok {
+				activeID = prof.ID
+				haveNodeOrDirect = true
+			} else if all := s.store.Profiles(); len(all) > 0 {
+				activeID = all[0].ID
+				haveNodeOrDirect = true
+			}
+		}
+		if haveNodeOrDirect {
+			useWinBridge := winbridge.Supported() && curSettings.WinBridgeEnabled && !curSettings.TunEnabled && !curDirect
+			coreSettings := s.resolveTunPerApp(curSettings)
+			if useWinBridge {
+				coreSettings.PerAppEnabled = false
+			}
+			if built, buildErr := s.buildActiveRuntimeWithOverrides(activeID, coreSettings, curSettings.OverrideJson); buildErr == nil {
+				prebuilt = built
+				expectedCtrl := curSettings.ExternalController
+				if keepClashDegraded {
+					expectedCtrl.Enabled = false
+					expectedCtrl.SuppressCustom = true
+				}
+				if keepNativeDegraded {
+					expectedCtrl.Native.Enabled = false
+					expectedCtrl.Native.SuppressCustom = true
+				}
+				sysProxySame := curSettings.SystemProxyEnabled == s.activeSysProxy &&
+					(!curSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(curSettings))
+				if built.ConfigJSON == s.activeConfigJSON &&
+					reflect.DeepEqual(runtimeProfiles(s.store, built, activeID, expectedCtrl.Enabled), s.activeProfiles) &&
+					expectedCtrl.RuntimeEqual(s.activeController) &&
+					sysProxySame {
+					s.engine.SetPrimaryTag(built.PrimaryTag)
+					if len(built.DesiredSelections) > 0 {
+						s.engine.ApplySelections(built.DesiredSelections)
+					}
+					winBridgeSame := useWinBridge == s.activeWinBridge &&
+						(!useWinBridge || reflect.DeepEqual(s.resolveWinBridgeEntries(curSettings), s.activeWinBridgeEntries))
+					if winBridgeSame {
+						return nil
+					}
+					if err := s.hotSyncWinBridgeLocked(curSettings); err != nil {
+						_, restoreStoreErr := s.store.UpdateSettings(func(st *model.AppSettings) {
+							rollbackAppSettingsFields(st, previous, next)
+						})
+						if restoreStoreErr != nil {
+							return errors.Join(err, restoreStoreErr)
+						}
+						_ = s.hotSyncWinBridgeLocked(previous)
+						return err
+					}
+					return nil
+				}
+			}
+		}
+	}
+
 	s.resetRecoveryCycleLocked()
-	startErr := s.startCoreWithOptionsLocked(nil, startCoreOptions{
+	startErr := s.startCoreWithOptionsLocked(prebuilt, startCoreOptions{
 		allowControllerFallback: false,
 		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(next),
 		keepClashDegraded:       keepClashDegraded,
@@ -3665,11 +3837,13 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 		return false, err
 	}
 
+	sysProxySame := settings.SystemProxyEnabled == s.activeSysProxy &&
+		(!settings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(settings))
 	if s.activeConfigJSON != "" &&
 		built.ConfigJSON == s.activeConfigJSON &&
 		reflect.DeepEqual(runtimeProfiles(s.store, built, activeID, settings.ExternalController.Enabled), s.activeProfiles) &&
-		settings.ExternalController == s.activeController &&
-		settings.SystemProxyEnabled == s.activeSysProxy {
+		settings.ExternalController.RuntimeEqual(s.activeController) &&
+		sysProxySame {
 		s.engine.SetPrimaryTag(built.PrimaryTag)
 		if len(built.DesiredSelections) > 0 {
 			s.engine.ApplySelections(built.DesiredSelections)
@@ -4011,6 +4185,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			// Bulk settings can predate a revocation. Desktop access management
 			// explicitly names agentControl or the field being changed.
 			candidate.AgentControl = prev.AgentControl
+			candidate.SmartMode = prev.SmartMode
 			// Server-owned sync metadata is updated exclusively by cloud sync, never by stale snapshots.
 			candidate.SyncLastAtMs = prev.SyncLastAtMs
 			candidate.SyncLastDevice = prev.SyncLastDevice
@@ -4111,16 +4286,30 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			}
 		}
 
-		ctrlChanged := external != prev.ExternalController
-		clashChanged := external.Enabled != prev.ExternalController.Enabled ||
-			external.EffectiveHost() != prev.ExternalController.EffectiveHost() ||
-			external.Port != prev.ExternalController.Port ||
-			external.Secret != prev.ExternalController.Secret ||
-			external.PanelURL != prev.ExternalController.PanelURL
-		nativeChanged := external.Native != prev.ExternalController.Native
+		clashChanged := !prev.ExternalController.ClashRuntimeEqual(external)
+		nativeChanged := !prev.ExternalController.NativeRuntimeEqual(external)
+		ctrlChanged := clashChanged || nativeChanged
 		overrideOrPolicyChanged := candidate.OverrideJson != prev.OverrideJson ||
 			candidate.PolicyGroupsEnabled != prev.PolicyGroupsEnabled
-		runtimeRelevantChange := ctrlChanged ||
+		smartChanged := candidate.SmartMode != prev.SmartMode
+		if smartChanged && candidate.SmartMode.Enabled {
+			cfg := candidate.SmartMode
+			if _, err := cfg.CandidateFilter(); err != nil {
+				return nil, err
+			}
+			if cfg.Strategy == "custom" && cfg.LatencyWeight <= 0 && cfg.ThroughputWeight <= 0 && cfg.StabilityWeight <= 0 {
+				return nil, fmt.Errorf("smart: custom weights must not all be zero")
+			}
+		}
+		if !candidate.SmartMode.Enabled || candidate.PolicyGroupsEnabled || candidate.SelectedProfileId != prev.SelectedProfileId || candidate.SelectedGroupId != prev.SelectedGroupId {
+			candidate.SmartMode.Active = false
+			candidate.SmartMode.ActiveGroupID = 0
+		}
+		if candidate.SmartMode.Active && (!prev.SmartMode.Active || candidate.SmartMode.ActiveGroupID != prev.SmartMode.ActiveGroupID) {
+			return nil, fmt.Errorf("use smart/select to activate Smart")
+		}
+		bothDirect := strings.EqualFold(prev.OutboundMode, "DIRECT") && strings.EqualFold(candidate.OutboundMode, "DIRECT")
+		runtimeRelevantChange := ctrlChanged || (smartChanged && !bothDirect) ||
 			overrideOrPolicyChanged ||
 			candidate.Tailscale != prev.Tailscale ||
 			candidate.MixedPort != prev.MixedPort ||
@@ -4137,7 +4326,8 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				!slices.Equal(candidate.TunAppBundles, prev.TunAppBundles)))
 		// A live OS proxy must never point at a port the core hasn't bound.
 		proxyPortChanged := candidate.MixedPort != prev.MixedPort && (prev.SystemProxyEnabled || candidate.SystemProxyEnabled)
-		if ctrlChanged || perAppChanged || proxyPortChanged {
+		smartReloadNeeded := smartChanged && !bothDirect && (prev.SmartMode.Active || candidate.SmartMode.Active)
+		if ctrlChanged || perAppChanged || proxyPortChanged || smartReloadNeeded {
 			p.ReloadIfRun = true
 		}
 
@@ -4335,6 +4525,68 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		return snap, nil
 
+	case "smart/probe", "smart/reset":
+		if err := s.engine.SmartAction(method == "smart/reset"); err != nil {
+			return nil, err
+		}
+		return s.stateSnapshot(), nil
+	case "smart/select":
+		var p struct {
+			GroupID int64 `json:"groupId"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		s.opMu.Lock()
+		err := s.applyStagedRuntimeMutationLocked("smart selection", func(staged *store.Store) (bool, error) {
+			st := staged.Settings()
+			if !st.SmartMode.Enabled || st.PolicyGroupsEnabled || strings.EqualFold(st.OutboundMode, "DIRECT") || p.GroupID <= 0 {
+				return false, fmt.Errorf("smart: unavailable in this mode")
+			}
+			eligible, err := st.SmartMode.CandidateFilter()
+			if err != nil {
+				return false, err
+			}
+			profiles := staged.Profiles()
+			fallback := int64(0)
+			for _, node := range profiles {
+				proto := strings.TrimSpace(string(node.Protocol))
+				if proto == "" {
+					proto = strings.TrimSpace(string(node.Config.Protocol))
+				}
+				if node.GroupID != p.GroupID || !eligible(node.Name, proto) {
+					continue
+				}
+				if fallback == 0 || node.ID == st.LastProfileByGroup[p.GroupID] {
+					fallback = node.ID
+				}
+				if node.ID == st.SelectedProfileId {
+					fallback = node.ID
+					break
+				}
+			}
+			if fallback <= 0 {
+				return false, fmt.Errorf("smart: no fallback node")
+			}
+			st.SmartMode.Active = true
+			st.SmartMode.ActiveGroupID = p.GroupID
+			if _, err := topology.Compile(topology.CompileRequest{ActiveGroupID: p.GroupID, ActiveProfileID: fallback, Profiles: config.TopologyProfiles(profiles), Smart: &st.SmartMode, AllPolicyGroups: config.TopologyPolicyGroups(staged.PolicyGroups())}); err != nil {
+				return false, err
+			}
+			_, err = staged.UpdateSettings(func(next *model.AppSettings) {
+				next.SelectedProfileId = fallback
+				next.SelectedGroupId = p.GroupID
+				next.SmartMode = st.SmartMode
+			})
+			return true, err
+		})
+		s.opMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		snap := s.stateSnapshot()
+		s.broadcast("event/stateSync", snap)
+		return snap, nil
 	case "profile/select":
 		var p struct {
 			ProfileID int64 `json:"profileId"`
@@ -4405,6 +4657,8 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				return false, fmt.Errorf("profile not found")
 			}
 			if _, err := staged.UpdateSettings(func(st *model.AppSettings) {
+				st.SmartMode.Active = false
+				st.SmartMode.ActiveGroupID = 0
 				st.SelectedProfileId = target.ID
 				st.SelectedGroupId = target.GroupID
 				if st.LastProfileByGroup == nil {
@@ -4477,6 +4731,13 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		var saved model.ProxyProfile
 		if err := s.applyStagedRuntimeMutation("profile save", func(staged *store.Store) (bool, error) {
+			prevSt := staged.Settings()
+			var prevGroupID int64
+			if p.ID > 0 {
+				if existing, ok := staged.GetProfile(p.ID); ok {
+					prevGroupID = existing.GroupID
+				}
+			}
 			var err error
 			saved, err = staged.SaveProfile(p)
 			if err != nil {
@@ -4489,7 +4750,12 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 					return false, err
 				}
 			}
-			return st.SelectedProfileId == saved.ID || st.PolicyGroupsEnabled, nil
+			smartAffected := st.SmartMode.ForGroup(saved.GroupID, false) != nil ||
+				(prevGroupID > 0 && (prevSt.SmartMode.ForGroup(prevGroupID, false) != nil || st.SmartMode.ForGroup(prevGroupID, false) != nil))
+			if st.SelectedProfileId == saved.ID || prevSt.SelectedProfileId == saved.ID || st.PolicyGroupsEnabled || smartAffected {
+				return true, nil
+			}
+			return p.ID > 0 && s.activeChainUsesProfile(staged, st, saved.ID), nil
 		}); err != nil {
 			snap := s.stateSnapshot()
 			s.broadcast("event/stateSync", snap)
@@ -4507,9 +4773,14 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			return nil, err
 		}
 		s.opMu.Lock()
-		curSt := s.store.Settings()
-		wasActive := curSt.SelectedProfileId == p.ProfileID || s.activeProfileID == p.ProfileID
-		delErr := s.applyStagedRuntimeMutationLocked("profile delete", func(staged *store.Store) (bool, error) {
+		var (
+			needReload  bool
+			smartPrune  []string
+			clearDelays []string
+		)
+		delErr := s.commitStagedLocked("profile delete", func(staged *store.Store) (bool, error) {
+			needReload, smartPrune, clearDelays = false, nil, nil
+			base := s.captureDeleteReloadBaselineLocked(staged)
 			if err := staged.DeleteProfile(p.ProfileID); err != nil {
 				return false, err
 			}
@@ -4519,10 +4790,20 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			if err := s.repairPolicySelections(staged, 0, nil); err != nil {
 				return false, err
 			}
-			return wasActive || staged.Settings().PolicyGroupsEnabled, nil
+			deletedIDs := diffDeletedProfileIDs(base.beforeProfiles, staged.Profiles())
+			needReload, smartPrune, clearDelays = s.deletedProfilesAffectRunningCoreLocked(base, staged, deletedIDs)
+			return needReload, nil
+		}, stagedOptions{
+			reconcileTraffic: func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile) {
+				ts.ArchiveDeletedNodes(beforeProfiles, diffDeletedProfileIDs(beforeProfiles, afterProfiles))
+			},
 		})
-		if delErr == nil && s.state == model.StateRunning && len(s.store.Profiles()) == 0 && !strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
-			s.stopRunningCoreOnlyLocked()
+		if delErr == nil && s.state == model.StateRunning {
+			if len(s.store.Profiles()) == 0 && !strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
+				s.stopRunningCoreOnlyLocked()
+			} else if !needReload && s.engine.IsRunning() {
+				s.applyDeferredNodeDeletionsLocked(smartPrune, clearDelays)
+			}
 		}
 		s.opMu.Unlock()
 		if delErr != nil {
@@ -4679,10 +4960,16 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			GroupID int64 `json:"groupId"`
 		}
 		_ = json.Unmarshal(rawParams, &p)
-		var removed int
+		var (
+			removed     int
+			needReload  bool
+			smartPrune  []string
+			clearDelays []string
+		)
 		s.opMu.Lock()
-		delErr := s.applyStagedRuntimeMutationLocked("delete timed out profiles", func(staged *store.Store) (bool, error) {
-			prevSel := staged.Settings().SelectedProfileId
+		delErr := s.commitStagedLocked("delete timed out profiles", func(staged *store.Store) (bool, error) {
+			needReload, smartPrune, clearDelays = false, nil, nil
+			base := s.captureDeleteReloadBaselineLocked(staged)
 			var err error
 			removed, err = staged.DeleteTimedOutProfiles(p.GroupID)
 			if err != nil {
@@ -4697,10 +4984,20 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			if err := s.repairPolicySelections(staged, 0, nil); err != nil {
 				return false, err
 			}
-			return staged.Settings().SelectedProfileId != prevSel || staged.Settings().PolicyGroupsEnabled, nil
+			deletedIDs := diffDeletedProfileIDs(base.beforeProfiles, staged.Profiles())
+			needReload, smartPrune, clearDelays = s.deletedProfilesAffectRunningCoreLocked(base, staged, deletedIDs)
+			return needReload, nil
+		}, stagedOptions{
+			reconcileTraffic: func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile) {
+				ts.ArchiveDeletedNodes(beforeProfiles, diffDeletedProfileIDs(beforeProfiles, afterProfiles))
+			},
 		})
-		if delErr == nil && s.state == model.StateRunning && len(s.store.Profiles()) == 0 && !strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
-			s.stopRunningCoreOnlyLocked()
+		if delErr == nil && s.state == model.StateRunning {
+			if len(s.store.Profiles()) == 0 && !strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
+				s.stopRunningCoreOnlyLocked()
+			} else if !needReload && s.engine.IsRunning() {
+				s.applyDeferredNodeDeletionsLocked(smartPrune, clearDelays)
+			}
 		}
 		s.opMu.Unlock()
 		if delErr != nil {
@@ -4715,14 +5012,19 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if err != nil {
 			return nil, err
 		}
-		var removed int
-		var remapped map[int64]int64
+		var (
+			removed     int
+			remapped    map[int64]int64
+			needReload  bool
+			smartPrune  []string
+			clearDelays []string
+		)
 		s.opMu.Lock()
-		dedupErr := s.applyStagedRuntimeMutationLocked("deduplicate profiles", func(staged *store.Store) (bool, error) {
-			prevSel := staged.Settings().SelectedProfileId
-			var changedRuntime bool
+		dedupErr := s.commitStagedLocked("deduplicate profiles", func(staged *store.Store) (bool, error) {
+			needReload, smartPrune, clearDelays = false, nil, nil
+			base := s.captureDeleteReloadBaselineLocked(staged)
 			var err error
-			removed, remapped, changedRuntime, err = staged.DeduplicateProfiles(targetGroupID)
+			removed, remapped, _, err = staged.DeduplicateProfiles(targetGroupID)
 			if err != nil {
 				return false, err
 			}
@@ -4732,19 +5034,20 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			if err := s.repairPolicySelections(staged, 0, nil); err != nil {
 				return false, err
 			}
-			return changedRuntime || staged.Settings().SelectedProfileId != prevSel || staged.Settings().PolicyGroupsEnabled, nil
+			deletedIDs := diffDeletedProfileIDs(base.beforeProfiles, staged.Profiles())
+			needReload, smartPrune, clearDelays = s.deletedProfilesAffectRunningCoreLocked(base, staged, deletedIDs)
+			return needReload, nil
+		}, stagedOptions{
+			reconcileTraffic: func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile) {
+				ts.ReconcileSubscriptionNodes(beforeProfiles, afterProfiles, remapped, diffDeletedProfileIDs(beforeProfiles, afterProfiles))
+			},
 		})
+		if dedupErr == nil && s.state == model.StateRunning && !needReload && s.engine.IsRunning() {
+			s.applyDeferredNodeDeletionsLocked(smartPrune, clearDelays)
+		}
 		s.opMu.Unlock()
 		if dedupErr != nil {
 			return nil, dedupErr
-		}
-		if len(remapped) > 0 && s.traffic != nil {
-			s.trafficMu.Lock()
-			s.traffic.RemapNodes(remapped)
-			if err := s.traffic.Flush(); err != nil {
-				s.engine.LogHub().AppendSystem(3, "failed to persist remapped deduplicated node traffic: "+err.Error())
-			}
-			s.trafficMu.Unlock()
 		}
 		snap := s.stateSnapshot()
 		s.broadcast("event/stateSync", snap)
@@ -4863,6 +5166,9 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			}
 			gid = grp.ID
 			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+				if st.SmartMode.Active {
+					return
+				}
 				st.SelectedGroupId = gid
 			})
 			_ = s.store.PruneEmptyDefaultGroup()
@@ -4870,7 +5176,12 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			gid = s.store.Settings().SelectedGroupId
 		}
 		toAdd, detours := importedNodes(parsed)
-		added, err := s.store.AddProfilesWithDetours(gid, toAdd, detours)
+		var added []model.ProxyProfile
+		err := s.applyStagedRuntimeMutation("import profiles", func(staged *store.Store) (bool, error) {
+			var err error
+			added, err = staged.AddProfilesWithDetours(gid, toAdd, detours)
+			return staged.Settings().SmartMode.ForGroup(gid, false) != nil, err
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -4957,7 +5268,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			return nil, err
 		}
 		s.opMu.Lock()
-		delErr := s.applyStagedRuntimeMutationLocked("group delete", func(staged *store.Store) (bool, error) {
+		delErr := s.commitStagedLocked("group delete", func(staged *store.Store) (bool, error) {
 			prevActiveGrp := s.activeRoutingGroupIDFromStore(staged, staged.Settings())
 			if err := staged.DeleteGroup(p.GroupID); err != nil {
 				return false, err
@@ -4969,6 +5280,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				return false, err
 			}
 			return prevActiveGrp == p.GroupID || staged.Settings().PolicyGroupsEnabled, nil
+		}, stagedOptions{
+			reconcileTraffic: func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile) {
+				ts.ArchiveDeletedNodes(beforeProfiles, diffDeletedProfileIDs(beforeProfiles, afterProfiles))
+			},
 		})
 		if delErr == nil && s.state == model.StateRunning && len(s.store.Profiles()) == 0 && !strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
 			s.stopRunningCoreOnlyLocked()
@@ -5647,12 +5962,23 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		if err := s.applyStagedRuntimeMutation("backup import", func(staged *store.Store) (bool, error) {
+		s.opMu.Lock()
+		err := s.commitStagedLocked("backup import", func(staged *store.Store) (bool, error) {
 			if err := staged.ImportBackupJSON(p.JSON); err != nil {
 				return false, err
 			}
 			return true, nil
-		}); err != nil {
+		}, stagedOptions{
+			reconcileTraffic: func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile) {
+				confirmed := store.BuildProfileIDRemap(beforeProfiles, afterProfiles)
+				if confirmed == nil {
+					confirmed = map[int64]int64{}
+				}
+				ts.ReconcileSyncedNodes(beforeProfiles, afterProfiles, confirmed, nil, nil, nil)
+			},
+		})
+		s.opMu.Unlock()
+		if err != nil {
 			return nil, err
 		}
 		snap := s.stateSnapshot()
@@ -5662,11 +5988,11 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 	case "policy/list":
 		return map[string]any{
 			"policyGroups":  s.store.PolicyGroups(),
-			"runtimeGroups": s.engine.OutboundGroups(),
+			"runtimeGroups": s.filteredRuntimeGroups(s.engine.OutboundGroups(), nil),
 		}, nil
 
 	case "policy/runtimeGroups":
-		return s.engine.OutboundGroups(), nil
+		return s.filteredRuntimeGroups(s.engine.OutboundGroups(), nil), nil
 
 	case "policy/save", "policy/saveWithRules":
 		var p struct {
@@ -5678,6 +6004,17 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		var saved model.PolicyGroup
 		if err := s.applyStagedRuntimeMutation("policy group save", func(staged *store.Store) (bool, error) {
+			var prevGroup model.PolicyGroup
+			hadPrev := false
+			if p.Group.ID > 0 {
+				for _, g := range staged.PolicyGroups() {
+					if g.ID == p.Group.ID {
+						prevGroup = g
+						hadPrev = true
+						break
+					}
+				}
+			}
 			var err error
 			saved, err = staged.SavePolicyGroupWithRules(p.Group, p.Edits)
 			if err != nil {
@@ -5693,7 +6030,18 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 					break
 				}
 			}
-			return len(p.Edits) > 0 || staged.Settings().PolicyGroupsEnabled, nil
+			if len(p.Edits) == 0 && hadPrev {
+				a, b := prevGroup, saved
+				a.Hidden, b.Hidden = false, false
+				if reflect.DeepEqual(a, b) {
+					return false, nil
+				}
+			}
+			st := staged.Settings()
+			if strings.EqualFold(st.OutboundMode, "DIRECT") {
+				return false, nil
+			}
+			return len(p.Edits) > 0 || st.PolicyGroupsEnabled, nil
 		}); err != nil {
 			snap := s.stateSnapshot()
 			s.broadcast("event/stateSync", snap)
@@ -5732,10 +6080,30 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			return nil, err
 		}
 		if err := s.applyStagedRuntimeMutation("policy group reorder", func(staged *store.Store) (bool, error) {
+			stBefore := staged.Settings()
+			activeSubBefore := s.activeRoutingGroupIDFromStore(staged, stBefore)
+			beforePGs, _ := staged.EffectivePolicyGroupsForSub(activeSubBefore)
+			beforePrimary, beforeFinal, beforeSel := policyScopeRoutingSignature(beforePGs)
 			if err := staged.ReorderPolicyGroups(p.IDs); err != nil {
 				return false, err
 			}
-			return staged.Settings().PolicyGroupsEnabled, s.repairPolicySelections(staged, 0, nil)
+			if err := s.repairPolicySelections(staged, 0, nil); err != nil {
+				return false, err
+			}
+			stAfter := staged.Settings()
+			if !stAfter.PolicyGroupsEnabled || strings.EqualFold(stAfter.OutboundMode, "DIRECT") {
+				return false, nil
+			}
+			activeSubAfter := s.activeRoutingGroupIDFromStore(staged, stAfter)
+			afterPGs, _ := staged.EffectivePolicyGroupsForSub(activeSubAfter)
+			afterPrimary, afterFinal, afterSel := policyScopeRoutingSignature(afterPGs)
+			if activeSubBefore == activeSubAfter &&
+				beforePrimary == afterPrimary &&
+				beforeFinal == afterFinal &&
+				maps.Equal(beforeSel, afterSel) {
+				return false, nil
+			}
+			return true, nil
 		}); err != nil {
 			snap := s.stateSnapshot()
 			s.broadcast("event/stateSync", snap)
@@ -5843,6 +6211,13 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		} else {
 			effective, full := s.store.EffectivePolicyGroupsForSub(activeSubID)
 			if s.state == model.StateRunning && s.engine.IsRunning() {
+				// An idle member may still be in the live selector after a no-reload delete.
+				if id, isNode := parseNodeRefID(p.TargetTag); isNode {
+					if _, exists := s.store.GetProfile(id); !exists {
+						s.opMu.Unlock()
+						return nil, fmt.Errorf("target %q is not a member of policy group %q", p.TargetTag, p.GroupTag)
+					}
+				}
 				if !s.engine.HasGroupMember(p.GroupTag, p.TargetTag) {
 					s.opMu.Unlock()
 					return nil, fmt.Errorf("target %q is not a member of policy group %q", p.TargetTag, p.GroupTag)
@@ -6304,17 +6679,32 @@ func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
 			}
 		}
 
+		var pullNodeRec cloudsync.PullNodeReconciliation
 		var opts stagedOptions
 		if filesChanged && restoreFiles != nil {
 			opts.restoreFiles = restoreFiles
 		}
+		opts.reconcileTraffic = func(ts *store.TrafficStore, beforeProfiles, afterProfiles []model.ProxyProfile) {
+			if !pullNodeRec.Applied {
+				return
+			}
+			ts.ReconcileSyncedNodes(
+				beforeProfiles,
+				afterProfiles,
+				pullNodeRec.Confirmed,
+				pullNodeRec.Remap,
+				pullNodeRec.StaleIDs,
+				pullNodeRec.ValidNewIDs,
+			)
+		}
 		commitErr := s.commitStagedLocked("cloud sync pull", func(staged *store.Store) (bool, error) {
 			localStaged := s.currentSyncStateFromStore(staged)
-			merged, applied, applyErr := cloudsync.DefaultEngine().ApplyPullPayload(localStaged, payload, modules, runtime.GOOS)
+			merged, applied, nodeRec, applyErr := cloudsync.DefaultEngine().ApplyPullPayloadDetailed(localStaged, payload, modules, runtime.GOOS)
 			if applyErr != nil {
 				return false, applyErr
 			}
 			appliedModules = applied
+			pullNodeRec = nodeRec
 			if ruleSetsWillApply && len(merged.CustomRuleSets) > 0 {
 				for i := range merged.CustomRuleSets {
 					tagKey := strings.ToLower(strings.TrimSpace(merged.CustomRuleSets[i].Tag))
@@ -6534,6 +6924,9 @@ func (s *Server) importSubscriptionURLWithOptions(
 		}
 		if handled && count > 0 {
 			_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+				if st.SmartMode.Active {
+					return
+				}
 				st.SelectedGroupId = grp.ID
 				if pgCount > 0 {
 					st.PolicyGroupsEnabled = true
@@ -6556,6 +6949,9 @@ func (s *Server) importSubscriptionURLWithOptions(
 		return nil, err
 	}
 	_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+		if st.SmartMode.Active {
+			return
+		}
 		st.SelectedGroupId = grp.ID
 	})
 	_ = s.store.PruneEmptyDefaultGroup()
@@ -6859,7 +7255,7 @@ func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 		liveTag := topology.NodeTag(pid)
 		pCtx, pCancel := context.WithTimeout(context.Background(), 6*time.Second)
 		ms, found, testErr := s.engine.TestSingleOutbound(pCtx, liveTag, settings.UrlTestUrl, 5000)
-		if !found && !settings.PolicyGroupsEnabled && settings.OutboundMode != "DIRECT" && pid == settings.SelectedProfileId {
+		if !found && !settings.PolicyGroupsEnabled && settings.OutboundMode != "DIRECT" && pid == settings.SelectedProfileId && !s.engine.SmartRunning() {
 			ms, found, testErr = s.engine.TestSingleOutbound(pCtx, "proxy", settings.UrlTestUrl, 5000)
 		}
 		pCancel()

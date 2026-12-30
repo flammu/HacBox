@@ -74,7 +74,6 @@ import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.DashboardStyle
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyProtocol
-import com.hacrubin.hacbox.data.repo.EgressIpInspector
 import com.hacrubin.hacbox.service.CoreController
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.CountryFlagIcon
@@ -94,7 +93,6 @@ import com.hacrubin.hacbox.ui.components.TrafficBeatChart
 import com.hacrubin.hacbox.ui.components.inferCountryCodeFromNodeName
 import com.hacrubin.hacbox.ui.components.resolveLandmarkCountryCode
 import com.hacrubin.hacbox.ui.components.stripMatchingLeadingTwFlag
-import com.hacrubin.hacbox.ui.components.prismCombinedPressable
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismRowClickable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
@@ -139,6 +137,7 @@ internal fun LandmarkDashboardBody(
     coreController: CoreController,
     settings: AppSettings,
     selectedProfile: ProxyProfileEntity?,
+    isSmartModeActive: Boolean = false,
     policyModels: List<PolicyGroupDisplayModel>,
     isActiveTab: Boolean,
     onToggleCore: () -> Unit,
@@ -221,15 +220,18 @@ internal fun LandmarkDashboardBody(
     val headlineTitle = when {
         isDirectMode -> strings.modeDirect
         settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.displayName
+        isSmartModeActive -> strings.smartModeTitle
         selectedProfile != null -> selectedProfile.name
         else -> statusText(coreState, strings)
     }
     val protocolShort = when {
         isDirectMode -> strings.modeDirect
         settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.resolvedProtocol
-        selectedProfile?.protocolEnum == ProxyProtocol.CHAIN -> "CHAIN"
-        selectedProfile != null -> selectedProfile.protocolEnum.shortTag
-        else -> "--"
+        isSmartModeActive && selectedProfile?.protocol.isNullOrEmpty() -> "Smart"
+        selectedProfile == null -> "--"
+        selectedProfile.protocol.isEmpty() -> "Smart"
+        selectedProfile.protocolEnum == ProxyProtocol.CHAIN -> "CHAIN"
+        else -> selectedProfile.protocolEnum.shortTag
     }
     val activeLatency = when {
         isDirectMode -> -1
@@ -344,6 +346,16 @@ internal fun LandmarkDashboardBody(
                                             fontSizeSp = 12f,
                                         )
                                     }
+                                    if (isSmartModeActive && !selectedProfile?.name.isNullOrBlank()) {
+                                        FlagSafeText(
+                                            text = selectedProfile!!.name,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -352,13 +364,10 @@ internal fun LandmarkDashboardBody(
                             PrismPopoverMenu(
                                 expanded = true,
                                 onDismissRequest = { groupMenuOpen = false },
-                                actions = policyModels.map { m ->
-                                    PrismMenuAction(
-                                        title = m.displayName,
-                                        selected = m.tag == activePolicyGroup?.tag,
-                                        onClick = { coreController.setEgressTargetGroup(m.tag) },
-                                    )
-                                },
+                                actions = policyTargetActions(
+                                    policyModels, activePolicyGroup, strings.locateCurrentNode,
+                                    onOpenPolicyGroup, coreController::setEgressTargetGroup,
+                                ),
                             )
                         }
                     }
@@ -698,6 +707,7 @@ internal fun FocusDashboardBody(
     coreController: CoreController,
     settings: AppSettings,
     selectedProfile: ProxyProfileEntity?,
+    isSmartModeActive: Boolean = false,
     policyModels: List<PolicyGroupDisplayModel>,
     isActiveTab: Boolean,
     onToggleCore: () -> Unit,
@@ -864,44 +874,12 @@ internal fun FocusDashboardBody(
                         )
                     }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        val info = egressState.info
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .prismCombinedPressable(
-                                    enabled = info != null || egressState.error != null,
-                                    scaleDown = 0.96f,
-                                    onLongClick = { info?.ip?.let(onCopyIp) },
-                                    onClick = {
-                                        if (info != null) ipRevealed = !ipRevealed
-                                        else coreController.refreshEgressIp(force = true)
-                                    },
-                                )
-                                .padding(horizontal = 4.dp, vertical = 3.dp),
-                        ) {
-                            Text(
-                                text = when {
-                                    info != null -> if (ipRevealed) info.ip else EgressIpInspector.maskIp(info.ip)
-                                    egressState.loading -> strings.egressDetecting
-                                    else -> "--"
-                                },
-                                style = MonoMetricStyle.copy(
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IpRefreshMiniButton(
-                            loading = egressState.loading,
-                            onClick = { coreController.refreshEgressIp(force = true) },
-                        )
-                    }
                 }
+                Spacer(Modifier.height(10.dp))
+                EgressRowSection(
+                    egressState, ipRevealed, { ipRevealed = !ipRevealed }, onCopyIp,
+                    onRefreshIp = { coreController.refreshEgressIp(force = true) },
+                )
             }
         }
 
@@ -983,13 +961,10 @@ internal fun FocusDashboardBody(
                                             PrismPopoverMenu(
                                                 expanded = true,
                                                 onDismissRequest = { groupMenuOpen = false },
-                                                actions = policyModels.map { m ->
-                                                    PrismMenuAction(
-                                                        title = m.displayName,
-                                                        selected = m.tag == activePolicyGroup.tag,
-                                                        onClick = { coreController.setEgressTargetGroup(m.tag) },
-                                                    )
-                                                },
+                                                actions = policyTargetActions(
+                                                    policyModels, activePolicyGroup, strings.locateCurrentNode,
+                                                    onOpenPolicyGroup, coreController::setEgressTargetGroup,
+                                                ),
                                             )
                                         }
                                     }
@@ -1044,10 +1019,14 @@ internal fun FocusDashboardBody(
                                             cornerRadius = 4.dp,
                                         )
                                         FlagSafeText(
-                                            text = stripMatchingLeadingTwFlag(
-                                                selectedProfile?.name ?: strings.noNodeSelectedHint,
-                                                nodeCountryCode,
-                                            ),
+                                            text = if (isSmartModeActive) {
+                                                strings.smartModeTitle
+                                            } else {
+                                                stripMatchingLeadingTwFlag(
+                                                    selectedProfile?.name ?: strings.noNodeSelectedHint,
+                                                    nodeCountryCode,
+                                                )
+                                            },
                                             style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.5.sp),
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onSurface,
@@ -1055,7 +1034,15 @@ internal fun FocusDashboardBody(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
-                                        if (selectedProfile != null) {
+                                        if (isSmartModeActive && !selectedProfile?.name.isNullOrBlank()) {
+                                            FlagSafeText(
+                                                text = stripMatchingLeadingTwFlag(selectedProfile!!.name, nodeCountryCode),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        } else if (!isSmartModeActive && selectedProfile != null && selectedProfile.protocol.isNotEmpty()) {
                                             val protoTag = if (selectedProfile.protocolEnum == ProxyProtocol.CHAIN) {
                                                 "CHAIN"
                                             } else {
@@ -1367,6 +1354,7 @@ internal fun CompactDashboardBody(
     coreController: CoreController,
     settings: AppSettings,
     selectedProfile: ProxyProfileEntity?,
+    isSmartModeActive: Boolean = false,
     policyModels: List<PolicyGroupDisplayModel>,
     isActiveTab: Boolean,
     onToggleCore: () -> Unit,
@@ -1578,6 +1566,8 @@ internal fun CompactDashboardBody(
                 if (!isDirectMode) {
                     val nodeTitle = when {
                         settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.displayName
+                        isSmartModeActive -> selectedProfile?.name?.takeIf { it.isNotBlank() }
+                            ?.let { "${strings.smartModeTitle} $it" } ?: strings.smartModeTitle
                         selectedProfile != null -> selectedProfile.name
                         else -> strings.noNodeSelectedHint
                     }
@@ -1671,55 +1661,11 @@ internal fun CompactDashboardBody(
                     PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
                 }
 
-                // Egress IP Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .prismCombinedPressable(
-                            enabled = info != null || egressState.error != null,
-                            scaleDown = 0.99f,
-                            onLongClick = { info?.ip?.let(onCopyIp) },
-                            onClick = {
-                                if (info != null) ipRevealed = !ipRevealed
-                                else coreController.refreshEgressIp(force = true)
-                            },
-                        )
-                        .padding(horizontal = 22.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = strings.dashboardEgressRowLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                Box(Modifier.padding(horizontal = 22.dp, vertical = 14.dp)) {
+                    EgressRowSection(
+                        egressState, ipRevealed, { ipRevealed = !ipRevealed }, onCopyIp,
+                        onRefreshIp = { coreController.refreshEgressIp(force = true) },
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val ipCountry = info?.countryCode.orEmpty().trim().uppercase()
-                        if (ipCountry.length == 2) {
-                            CountryFlagIcon(
-                                countryCode = ipCountry,
-                                width = 20.dp,
-                                height = 14.dp,
-                                cornerRadius = 3.dp,
-                            )
-                        }
-                        Text(
-                            text = when {
-                                info != null -> if (ipRevealed) info.ip else EgressIpInspector.maskIp(info.ip)
-                                egressState.loading -> strings.egressDetecting
-                                else -> "--"
-                            },
-                            style = MonoMetricStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        IpRefreshMiniButton(
-                            loading = egressState.loading,
-                            onClick = { coreController.refreshEgressIp(force = true) },
-                        )
-                    }
                 }
 
                 PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)

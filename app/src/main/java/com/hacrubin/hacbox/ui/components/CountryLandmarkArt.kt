@@ -7,10 +7,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -76,17 +76,14 @@ fun CountryLandmarkArt(
     } else {
         sceneCache.get(key)
     }
-    val asyncCompiled by produceState(
-        initialValue = syncHit ?: lastDisplayed,
-        key1 = key,
-        key2 = holdWhileResolving,
-    ) {
-        if (holdWhileResolving && value != null) return@produceState
-        if (value?.scene?.key == key) return@produceState
-        if (value != null && code.isBlank()) {
+    var asyncCompiled by remember { mutableStateOf(syncHit ?: lastDisplayed) }
+    LaunchedEffect(key, holdWhileResolving) {
+        if (holdWhileResolving && asyncCompiled != null) return@LaunchedEffect
+        if (asyncCompiled?.scene?.key == key) return@LaunchedEffect
+        if (asyncCompiled != null && code.isBlank()) {
             delay(240L)
         }
-        value = sceneCache.get(key) ?: withContext(Dispatchers.Default) {
+        asyncCompiled = sceneCache.get(key) ?: withContext(Dispatchers.Default) {
             compileScene(panoramicSceneFor(key)).also { sceneCache.put(key, it) }
         }
     }

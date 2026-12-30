@@ -11,15 +11,20 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.referentialEqualityPolicy
@@ -45,7 +51,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.compositeOver
@@ -125,6 +130,7 @@ data class PolicyGroupDisplayModel(
     val isPrimary: Boolean = false,
     val ruleCount: Int = 0,
     val isResolvedDirect: Boolean = false,
+    val hiddenTimeoutCount: Int = 0,
 )
 
 @Composable
@@ -264,8 +270,11 @@ internal fun buildPolicyGroupDisplayModels(
 
     val hiddenTags = persistedGroups.filter { it.hidden }.mapTo(HashSet()) { it.tag }
     val orderedTags = linkedSetOf<String>()
+    persistedGroups
+        .sortedWith(compareBy({ it.orderIndex }, { it.id }))
+        .filterNot { it.hidden }
+        .forEach { orderedTags += it.tag }
     runtimeGroups.forEach { if (it.tag !in hiddenTags) orderedTags += it.tag }
-    persistedGroups.filterNot { it.hidden }.forEach { orderedTags += it.tag }
 
     fun displayTag(raw: String): String = when (raw.lowercase()) {
         "direct" -> if (isEnglish) "Direct" else "直连"
@@ -477,12 +486,16 @@ internal fun buildPolicyGroupDisplayModels(
         }
 
         // The dashboard uses only the resolved group and its delay.
-        val candidates = if (!includeCandidates) emptyList() else memberTags.map { mTag ->
+        val candidates = if (!includeCandidates) emptyList() else memberTags.mapNotNull { mTag ->
             val isDirect = mTag.equals("direct", true)
             val isBlock = mTag.equals("block", true) || mTag.equals("reject", true)
             val isSubGroup = runtimeByTag.containsKey(mTag) || persistedByTag.containsKey(mTag)
             val pid = mTag.removePrefix("node_").toLongOrNull()
             val profile = pid?.let { profileById[it] }
+            // Hide stale deleted leaf node tags still present in live runtime snapshots after non-disruptive deletion.
+            if (mTag.startsWith("node_") && pid != null && profile == null && mTag != selectedTag) {
+                return@mapNotNull null
+            }
             val rtDelay = rt?.delays?.get(mTag)
             when {
                 isDirect -> PolicyCandidateUi(
@@ -592,6 +605,103 @@ internal fun buildPolicyGroupDisplayModels(
     }
 }
 
+internal fun filterPolicyGroupTimeouts(
+    models: List<PolicyGroupDisplayModel>,
+    hideTimeoutNodes: Boolean,
+    testingProfileIds: Set<Long>,
+): Pair<List<PolicyGroupDisplayModel>, Int> {
+    if (!hideTimeoutNodes) return models to 0
+    val hiddenUniqueIds = HashSet<Long>()
+    val filtered = models.map { group ->
+        if (group.candidates.isEmpty()) return@map group
+        var hiddenInGroup = 0
+        val kept = ArrayList<PolicyCandidateUi>(group.candidates.size)
+        for (candidate in group.candidates) {
+            val profile = candidate.profile
+            val shouldHide = !candidate.isBuiltIn &&
+                profile != null &&
+                candidate.latencyMs == 0 &&
+                candidate.targetTag != group.selectedTag &&
+                profile.id !in testingProfileIds
+            if (shouldHide) {
+                hiddenInGroup++
+                hiddenUniqueIds.add(profile!!.id)
+            } else {
+                kept.add(candidate)
+            }
+        }
+        if (hiddenInGroup == 0) group
+        else group.copy(candidates = kept, hiddenTimeoutCount = hiddenInGroup)
+    }
+    return filtered to hiddenUniqueIds.size
+}
+
+@Composable
+internal fun HiddenTimeoutBanner(
+    hiddenCount: Int,
+    onShowAll: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val surfaces = LocalPrismSurfaces.current
+    val strings = LocalStrings.current
+    val primary = MaterialTheme.colorScheme.primary
+    val view = LocalView.current
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        shape = shape,
+        color = surfaces.card,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                HacIcon(
+                    glyph = HacGlyph.EyeOff,
+                    size = 14.dp,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = strings.hiddenTimedOutCount(hiddenCount),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(primary.copy(alpha = if (surfaces.isDark) 0.16f else 0.10f))
+                    .prismPressable(scaleDown = 0.94f) {
+                        HacHaptics.selectTick(view)
+                        onShowAll()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = strings.showHiddenShort,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = primary,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
 /**
  * Monochrome-first Accordion Policy Groups view (zero Tabs layout, zero color soup, zero ripples).
  */
@@ -600,6 +710,7 @@ internal fun PolicyGroupsContent(
     models: List<PolicyGroupDisplayModel>?,
     profileById: Map<Long, ProxyProfileEntity>,
     onConsumeFocus: () -> Unit,
+    onClearSearch: () -> Unit,
     isCoreRunning: Boolean,
     isDirectMode: Boolean,
     gridColumns: Int,
@@ -608,9 +719,15 @@ internal fun PolicyGroupsContent(
     testingProfileIds: Set<Long>,
     expandedGroupTags: Set<String>,
     focusedGroupTag: String?,
+    activeGroupTag: String? = null,
+    onActiveVisibleChanged: (Boolean) -> Unit = {},
     contentTopPadding: Dp,
     contentBottomPadding: Dp,
     isEnglish: Boolean,
+    hideTimeoutNodes: Boolean = false,
+    onToggleHideTimeoutNodes: () -> Unit = {},
+    onReorderGroups: ((List<Long>) -> Unit)? = null,
+    onOpenReorderScreen: (() -> Unit)? = null,
     onHeaderBlurNeededChanged: (Boolean) -> Unit,
     onToggleExpanded: (String) -> Unit,
     onSelectOutbound: (groupTag: String, targetTag: String) -> Unit,
@@ -725,6 +842,7 @@ internal fun PolicyGroupsContent(
     }
 
     val query = searchQuery.trim()
+    var searchReady by remember(models, query) { mutableStateOf(query.isEmpty()) }
     val filteredModels = if (query.isEmpty()) {
         models
     } else {
@@ -743,8 +861,18 @@ internal fun PolicyGroupsContent(
                     }
                 }
             }
+            searchReady = true
         }
         matches
+    }
+
+    val (visibleModels, totalHiddenTimeout) = remember(filteredModels, hideTimeoutNodes, testingProfileIds) {
+        filterPolicyGroupTimeouts(filteredModels, hideTimeoutNodes, testingProfileIds)
+    }
+    val showHiddenBanner = hideTimeoutNodes && totalHiddenTimeout > 0
+    val bannerOffset = if (showHiddenBanner) 1 else 0
+    val visiblePersistedOrder = remember(models) {
+        models.mapNotNull { it.persisted?.takeIf { dto -> dto.id > 0L } }
     }
 
     val effectiveCols = gridColumns.coerceIn(1, 2)
@@ -752,11 +880,46 @@ internal fun PolicyGroupsContent(
     val canScrollBack by remember(listState) { derivedStateOf { listState.canScrollBackward } }
     LaunchedEffect(canScrollBack) { onHeaderBlurNeededChanged(canScrollBack) }
     val searching = query.isNotEmpty()
-    LaunchedEffect(focusedGroupTag, filteredModels.size, expandedGroupTags, effectiveCols) {
-        if (!focusedGroupTag.isNullOrBlank()) {
-            val index = policyHeaderIndex(filteredModels, focusedGroupTag, expandedGroupTags, effectiveCols, searching)
-            if (index >= 0) listState.animateScrollToItem(index)
+    val activeFocusIndex = remember(visibleModels, activeGroupTag, expandedGroupTags, effectiveCols, searching, bannerOffset) {
+        activeGroupTag?.let { tag ->
+            val raw = policyFocusIndex(visibleModels, tag, expandedGroupTags, effectiveCols, searching)
+            if (raw >= 0) raw + bannerOffset else raw
+        }
+    }
+    val activeVisible by remember(listState, activeFocusIndex, activeGroupTag) {
+        derivedStateOf {
+            val tag = activeGroupTag ?: return@derivedStateOf true
+            val idx = activeFocusIndex ?: return@derivedStateOf true
+            if (idx < 0) return@derivedStateOf false
+            listState.layoutInfo.visibleItemsInfo.any { it.index == idx || it.key == "group:$tag" }
+        }
+    }
+    LaunchedEffect(activeVisible) { onActiveVisibleChanged(activeVisible) }
+    var locatedGroup by remember { mutableStateOf<String?>(null) }
+    var locatedFlashSeq by remember { mutableIntStateOf(0) }
+    LaunchedEffect(focusedGroupTag, query, searchReady, expandedGroupTags, effectiveCols, bannerOffset) {
+        val tag = focusedGroupTag ?: return@LaunchedEffect
+        if (!searchReady || tag !in expandedGroupTags) return@LaunchedEffect
+        val rawIndex = policyFocusIndex(visibleModels, tag, expandedGroupTags, effectiveCols, searching)
+        val index = if (rawIndex >= 0) rawIndex + bannerOffset else rawIndex
+        if (index < 0 && searching) {
+            onClearSearch()
+            return@LaunchedEffect
+        }
+        try {
+            if (index >= 0) {
+                listState.animateScrollToItem(index)
+                locatedGroup = tag
+                locatedFlashSeq++
+            }
+        } finally {
             onConsumeFocus()
+        }
+    }
+    LaunchedEffect(locatedFlashSeq) {
+        if (locatedGroup != null) {
+            kotlinx.coroutines.delay(1200)
+            locatedGroup = null
         }
     }
 
@@ -772,13 +935,44 @@ internal fun PolicyGroupsContent(
             .fillMaxSize()
             .prismVerticalOverscroll(),
     ) {
-        filteredModels.forEachIndexed { index, group ->
+        if (showHiddenBanner) {
+            item(key = "policy-hidden-timeout-banner", contentType = "banner") {
+                HiddenTimeoutBanner(
+                    hiddenCount = totalHiddenTimeout,
+                    onShowAll = onToggleHideTimeoutNodes,
+                    modifier = Modifier.padding(bottom = 10.dp),
+                )
+            }
+        }
+        visibleModels.forEachIndexed { index, group ->
             val expanded = searching || group.tag in expandedGroupTags
             val isTesting = group.tag in testingGroupTags
             val rows = policyLazyRows(group.candidates.size, effectiveCols, expanded)
+            val persistedIndex = group.persisted?.id?.let { pid ->
+                visiblePersistedOrder.indexOfFirst { it.id == pid }
+            } ?: -1
+            val canReorder = onReorderGroups != null && visiblePersistedOrder.size >= 2 && persistedIndex >= 0
+            val moveUpAction: (() -> Unit)? = if (canReorder && persistedIndex > 0) {
+                {
+                    val ids = visiblePersistedOrder.map { it.id }.toMutableList()
+                    val moved = ids.removeAt(persistedIndex)
+                    ids.add(persistedIndex - 1, moved)
+                    onReorderGroups?.invoke(ids)
+                }
+            } else null
+            val moveDownAction: (() -> Unit)? = if (canReorder && persistedIndex in 0 until visiblePersistedOrder.lastIndex) {
+                {
+                    val ids = visiblePersistedOrder.map { it.id }.toMutableList()
+                    val moved = ids.removeAt(persistedIndex)
+                    ids.add(persistedIndex + 1, moved)
+                    onReorderGroups?.invoke(ids)
+                }
+            } else null
             val candidateRow: @Composable (Int) -> Unit = { row ->
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     repeat(effectiveCols) { column ->
@@ -793,10 +987,11 @@ internal fun PolicyGroupsContent(
                         } else {
                             isTesting && !candidate.isBuiltIn
                         }
-                        Box(modifier = Modifier.weight(1f)) {
+                        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                             PolicyCandidateCard(
                                 candidate = candidate,
                                 selected = !isDirectMode && group.selectedTag == candidate.targetTag,
+                                located = group.tag == locatedGroup,
                                 selectable = group.selectable,
                                 isTesting = nodeTesting,
                                 showDetailLine = effectiveCols == 1,
@@ -828,7 +1023,7 @@ internal fun PolicyGroupsContent(
                         .animateItem(
                             fadeInSpec = tween(220),
                             fadeOutSpec = tween(160),
-                            placementSpec = spring(dampingRatio = 0.88f, stiffness = 250f),
+                            placementSpec = spring(dampingRatio = 0.90f, stiffness = 520f),
                         )
                         .padding(top = if (index == 0) 0.dp else 12.dp),
                     onToggleExpanded = { onToggleExpanded(group.tag) },
@@ -838,6 +1033,10 @@ internal fun PolicyGroupsContent(
                     },
                     onEditGroup = group.persisted?.let { dto -> { onEditGroup(dto) } },
                     onDeleteGroup = group.persisted?.let { dto -> { onDeleteGroup(dto) } },
+                    onMoveUp = moveUpAction,
+                    onMoveDown = moveDownAction,
+                    onOpenReorderScreen = if (canReorder) onOpenReorderScreen else null,
+                    onShowHiddenNodes = onToggleHideTimeoutNodes,
                     candidateRow = candidateRow,
                 )
             }
@@ -878,6 +1077,21 @@ private const val InlinePolicyRows = 6
 internal fun policyLazyRows(count: Int, columns: Int, expanded: Boolean): Int =
     if (expanded && count > InlinePolicyRows * columns) (count + columns - 1) / columns else 0
 
+internal fun policyFocusIndex(
+    groups: List<PolicyGroupDisplayModel>,
+    tag: String,
+    expanded: Set<String>,
+    columns: Int,
+    searching: Boolean,
+): Int {
+    val target = groups.firstOrNull { it.tag == tag } ?: return -1
+    val candidate = target.candidates.indexOfFirst { it.targetTag == target.selectedTag }
+    if (candidate < 0 && searching && target.selectedTag.isNotBlank()) return -1
+    val header = policyHeaderIndex(groups, tag, expanded, columns, searching)
+    if (candidate < 0 || policyLazyRows(target.candidates.size, columns, true) == 0) return header
+    return header + 1 + candidate / columns
+}
+
 internal fun policyHeaderIndex(
     groups: List<PolicyGroupDisplayModel>,
     tag: String,
@@ -906,6 +1120,10 @@ private fun PolicyAccordionCard(
     onTestGroup: () -> Unit,
     onEditGroup: (() -> Unit)?,
     onDeleteGroup: (() -> Unit)?,
+    onMoveUp: (() -> Unit)? = null,
+    onMoveDown: (() -> Unit)? = null,
+    onOpenReorderScreen: (() -> Unit)? = null,
+    onShowHiddenNodes: () -> Unit = {},
     candidateRow: @Composable (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -931,19 +1149,9 @@ private fun PolicyAccordionCard(
     } else {
         RoundedCornerShape(24.dp)
     }
-    val cardModifier = if (!surfaces.isDark && !hasLazyRows) {
-        modifier
-            .fillMaxWidth()
-            .shadow(
-                elevation = 10.dp,
-                shape = cardShape,
-                clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.045f),
-                spotColor = Color.Black.copy(alpha = 0.09f),
-            )
-    } else {
-        modifier.fillMaxWidth()
-    }
+    // Keep inline accordion cards free of animated per-frame elevation shadows inside hazeSource
+    // so short groups expand as smoothly and consistently as large lazy-row groups.
+    val cardModifier = modifier.fillMaxWidth()
 
     Surface(
         modifier = cardModifier.graphicsLayer { alpha = if (isDirectMode) 0.70f else 1f },
@@ -1068,6 +1276,33 @@ private fun PolicyAccordionCard(
                                         ),
                                     )
                                 }
+                                if (onMoveUp != null) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.moveUp,
+                                            glyph = HacGlyph.ArrowUp,
+                                            onClick = onMoveUp,
+                                        ),
+                                    )
+                                }
+                                if (onMoveDown != null) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.moveDown,
+                                            glyph = HacGlyph.ArrowDown,
+                                            onClick = onMoveDown,
+                                        ),
+                                    )
+                                }
+                                if (onOpenReorderScreen != null) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.reorderPolicyGroups,
+                                            glyph = HacGlyph.Sort,
+                                            onClick = onOpenReorderScreen,
+                                        ),
+                                    )
+                                }
                                 if (onDeleteGroup != null) {
                                     add(
                                         PrismMenuAction(
@@ -1087,16 +1322,16 @@ private fun PolicyAccordionCard(
             AnimatedVisibility(
                 visible = expanded && !hasLazyRows,
                 enter = expandVertically(
-                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 220f),
+                    animationSpec = spring(dampingRatio = 0.90f, stiffness = 520f),
                     expandFrom = Alignment.Top,
                 ) + fadeIn(
-                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
                 ),
                 exit = shrinkVertically(
-                    animationSpec = spring(dampingRatio = 0.92f, stiffness = 280f),
+                    animationSpec = spring(dampingRatio = 0.92f, stiffness = 600f),
                     shrinkTowards = Alignment.Top,
                 ) + fadeOut(
-                    animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+                    animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
                 ),
             ) {
                 Column(
@@ -1106,9 +1341,44 @@ private fun PolicyAccordionCard(
                 ) {
                     PrismHairlineDivider(startIndent = 6.dp, endIndent = 6.dp)
                     Spacer(Modifier.height(10.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        repeat(minOf(InlinePolicyRows, (group.candidates.size + columns - 1) / columns)) { row ->
-                            candidateRow(row)
+                    if (group.candidates.isEmpty() && group.hiddenTimeoutCount > 0) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = strings.hiddenTimedOutCount(group.hiddenTimeoutCount),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(primary.copy(alpha = if (surfaces.isDark) 0.16f else 0.10f))
+                                    .prismPressable(scaleDown = 0.94f) {
+                                        HacHaptics.selectTick(view)
+                                        onShowHiddenNodes()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = strings.showAllNodes,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = primary,
+                                )
+                            }
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            repeat(minOf(InlinePolicyRows, (group.candidates.size + columns - 1) / columns)) { row ->
+                                candidateRow(row)
+                            }
                         }
                     }
                 }
@@ -1117,10 +1387,12 @@ private fun PolicyAccordionCard(
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun PolicyCandidateCard(
     candidate: PolicyCandidateUi,
     selected: Boolean,
+    located: Boolean,
     selectable: Boolean,
     isTesting: Boolean,
     showDetailLine: Boolean,
@@ -1141,7 +1413,7 @@ private fun PolicyCandidateCard(
 
     val bg by animateColorAsState(
         targetValue = if (selected) {
-            primary.copy(alpha = if (surfaces.isDark) 0.17f else 0.09f).compositeOver(surfaces.block)
+            primary.copy(alpha = if (located) 0.30f else if (surfaces.isDark) 0.17f else 0.09f).compositeOver(surfaces.block)
         } else {
             surfaces.block
         },
@@ -1154,12 +1426,19 @@ private fun PolicyCandidateCard(
         label = "candTitle",
     )
 
-    Box {
+    // A short accordion occupies one lazy item, so the selected card can
+    // still be below the fold after scrolling to its header.
+    val focusModifier = if (located && selected) {
+        val requester = remember { BringIntoViewRequester() }
+        LaunchedEffect(requester) { requester.bringIntoView() }
+        Modifier.bringIntoViewRequester(requester)
+    } else Modifier
+    Box(modifier = focusModifier.fillMaxSize()) {
         Surface(
             shape = shape,
             color = bg,
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .clip(shape)
                 .prismCombinedPressable(
                     enabled = selectable || hasProfileMenu,
@@ -1177,11 +1456,14 @@ private fun PolicyCandidateCard(
         ) {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .fillMaxSize()
                     .padding(horizontal = 12.dp, vertical = 11.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 22.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -1230,7 +1512,9 @@ private fun PolicyCandidateCard(
 
                 Spacer(Modifier.height(7.dp))
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {

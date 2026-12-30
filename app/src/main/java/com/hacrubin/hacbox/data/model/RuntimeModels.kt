@@ -159,6 +159,7 @@ data class TopologyCompileRequestDto(
     val profiles: List<TopologyProfileInputDto>,
     val policyGroups: List<PolicyGroupDto> = emptyList(),
     val allPolicyGroups: List<PolicyGroupDto> = emptyList(),
+    val smart: SmartModeSettings? = null,
     val policyGroupsEnabled: Boolean = false,
     val ruleOutbounds: List<String> = emptyList(),
     val serverDomainStrategy: String = "",

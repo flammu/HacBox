@@ -389,7 +389,11 @@ func (s runtimeBuilder) validateSubscription(view *store.Store, groupID int64, p
 	for _, id := range targets {
 		relaxed := s
 		relaxed.allowMissingOverrideNodes = true
-		built, err := relaxed.build(view, id, settings, settings.OverrideJson)
+		candidate := settings
+		if id == chosen.ID && groupID != settings.SmartMode.ActiveGroupID {
+			candidate.SmartMode.Active = false
+		}
+		built, err := relaxed.build(view, id, candidate, candidate.OverrideJson)
 		if err != nil {
 			return fmt.Errorf("invalid subscription topology (%s); existing configuration preserved", subscription.ValidationReason(err.Error()))
 		}

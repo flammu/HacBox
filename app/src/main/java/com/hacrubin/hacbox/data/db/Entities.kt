@@ -146,6 +146,8 @@ data class NodeTrafficDailyEntity(
     val profileId: Long,
     val uplinkBytes: Long = 0L,
     val downlinkBytes: Long = 0L,
+    @ColumnInfo(defaultValue = "''") val profileName: String = "",
+    @ColumnInfo(defaultValue = "''") val protocol: String = "",
 )
 
 @Entity(

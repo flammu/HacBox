@@ -911,14 +911,14 @@ private fun ChainIconAction(
 ) {
     Box(
         modifier = Modifier
-            .size(32.dp)
+            .size(34.dp)
             .clip(CircleShape)
             .prismPressable(scaleDown = 0.84f, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         HacIcon(
             glyph = glyph,
-            size = 14.dp,
+            size = 16.dp,
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
         )
     }

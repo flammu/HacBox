@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -190,6 +191,7 @@ func waitRemoteReload(t *testing.T, s *Server, before uint64) {
 func TestRemoteAgentHTTPWorkflow(t *testing.T) {
 	s, group, first, second := newPolicySelectionServer(t, "")
 	st, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.EnableFakeDns = false
 		st.Tailscale.AuthKey = "hidden-value"
 		st.WebdavPassword = "hidden-value"
 	})
@@ -477,5 +479,158 @@ func TestRemoteStoppedCoreError(t *testing.T) {
 	code, body, err := c.post("tools/call", invocation("diagnostics", map[string]any{"action": "dns-lookup", "domain": "probe.test"}))
 	if err != nil || code != 200 || !bytes.Contains(body, []byte(`"isError":true`)) || !bytes.Contains(body, []byte("core_stopped")) || bytes.Contains(body, []byte("probe.test")) {
 		t.Fatal("missing safe stopped-core result")
+	}
+}
+
+func TestAgentCoreReloadAndRemoteRulesetUpdateForceReloadWhenConfigUnchanged(t *testing.T) {
+	s, _, first, _ := newPolicySelectionServer(t, "")
+	s.execPath, _ = os.Executable()
+	t.Cleanup(s.Shutdown)
+	relayPort := startLocalSOCKS5ConnectRelay(t)
+	first.Config.ServerPort = relayPort
+	if _, err := s.store.SaveProfile(first); err != nil {
+		t.Fatal(err)
+	}
+	var rsMu sync.Mutex
+	rsBody := `{"version":2,"rules":[{"domain_suffix":["v1.example.test"]}]}`
+	rsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rsMu.Lock()
+		body := rsBody
+		rsMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer rsSrv.Close()
+
+	entry := model.RuleSetEntry{
+		Tag:        "remote-rs-reload",
+		Name:       "Remote RS",
+		Format:     "source",
+		SourceType: "REMOTE_URL",
+		URL:        rsSrv.URL + "/rules.json",
+	}
+	if _, err := s.store.SaveCustomRuleSet(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.rules.RestoreLocalFiles(s.rules.BackupLocalFiles(entry.Tag)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.SaveRule(model.RoutingRule{
+		Name:     "RS Rule",
+		Enabled:  true,
+		RuleSets: entry.Tag,
+		Outbound: "direct",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.OutboundMode = "RULE"
+		st.SelectedGroupId = first.GroupID
+		st.SelectedProfileId = first.ID
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := remoteLoopback(t, s)
+	desktopRemote(t, s, "update", map[string]any{"permission": "admin"})
+
+	// Download initial rule-set file so core can start with the active rule-set referenced in ConfigJSON.
+	if _, err := s.agentWrite(nil, "agent/ruleset/update", "admin", agentParams{Tag: entry.Tag}); err != nil {
+		t.Fatalf("initial ruleset update failed: %v", err)
+	}
+	if err := s.startCore(); err != nil {
+		t.Fatalf("startCore failed: %v", err)
+	}
+	defer s.stopCore()
+
+	// 1. Explicit local agent/core/reload MUST reload even when ConfigJSON is unchanged.
+	setAgent(t, s, true, "control")
+	before := s.testRuntimeGeneration()
+	if _, err := s.agentRequest(nil, "agent/core/reload", nil); err != nil {
+		t.Fatalf("local agent/core/reload failed: %v", err)
+	}
+	if s.testRuntimeGeneration() <= before {
+		t.Fatalf("local agent/core/reload skipped reload when ConfigJSON unchanged: gen stayed %d", before)
+	}
+
+	// 2. Explicit remote MCP proxy_control reload MUST reload even when ConfigJSON is unchanged.
+	before = s.testRuntimeGeneration()
+	c.tool(t, "proxy_control", map[string]any{"action": "reload"})
+	waitRemoteReload(t, s, before)
+
+	// 3. Remote MCP ruleset-update changes .json file contents on disk while keeping ConfigJSON identical:
+	//    MUST force reload so sing-box loads the updated rule-set!
+	rsMu.Lock()
+	rsBody = `{"version":2,"rules":[{"domain_suffix":["v2.example.test"]}]}`
+	rsMu.Unlock()
+	before = s.testRuntimeGeneration()
+	updateRaw := c.tool(t, "routing", map[string]any{"action": "ruleset-update", "tag": entry.Tag})
+	var updateReceipt struct {
+		SnapshotID string `json:"snapshotId"`
+	}
+	if err := json.Unmarshal([]byte(updateRaw), &updateReceipt); err != nil || updateReceipt.SnapshotID == "" {
+		t.Fatalf("expected snapshotId from ruleset-update, got %s", updateRaw)
+	}
+	waitRemoteReload(t, s, before)
+
+	// 4. Remote MCP rollback/apply restores the prior rule-set file with ConfigJSON still identical:
+	//    MUST also force reload!
+	before = s.testRuntimeGeneration()
+	c.tool(t, "rollback", map[string]any{"action": "apply", "snapshotId": updateReceipt.SnapshotID})
+	waitRemoteReload(t, s, before)
+}
+
+func TestAgentRemoveFailedPreservesSelectedProfileAndExactCount(t *testing.T) {
+	s, _, first, second := newPolicySelectionServer(t, "")
+	s.execPath, _ = os.Executable()
+	t.Cleanup(s.Shutdown)
+	deadInactive, err := s.store.SaveProfile(model.ProxyProfile{
+		GroupID:  first.GroupID,
+		Name:     "Dead-Inactive",
+		Protocol: model.ProtocolSOCKS5,
+		Config:   model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "127.0.0.1", ServerPort: 1089},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SaveProfile sets LatencyMs=-1 on insert; mark deadInactive as timed out (0) via update.
+	deadInactive.LatencyMs = 0
+	if _, err := s.store.SaveProfile(deadInactive); err != nil {
+		t.Fatal(err)
+	}
+	// Mark SelectedProfileId (first) as LatencyMs=0 AND reference it from second's DetourRef
+	// so checkRemoval would fail if agent/nodes/removeFailed mistakenly included SelectedProfileId.
+	first.LatencyMs = 0
+	second.LatencyMs = 30
+	second.Config.DetourRef = fmt.Sprintf("node:%d", first.ID)
+	if _, err := s.store.SaveProfile(first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.SaveProfile(second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.SelectedGroupId = first.GroupID
+		st.SelectedProfileId = first.ID
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.state = model.StateStopped
+	setAgent(t, s, true, "control")
+
+	rawParams, _ := json.Marshal(map[string]any{"groupId": first.GroupID})
+	res, rpcErr := s.agentRequest(nil, "agent/nodes/removeFailed", rawParams)
+	if rpcErr != nil {
+		t.Fatalf("agent/nodes/removeFailed failed: %+v", rpcErr)
+	}
+	out, _ := res.(map[string]any)
+	if removed, _ := out["removed"].(int); removed != 1 {
+		t.Fatalf("expected removed=1 (excluding SelectedProfileId), got %#v", out["removed"])
+	}
+	if _, ok := s.store.GetProfile(first.ID); !ok {
+		t.Fatal("SelectedProfileId was unexpectedly deleted")
+	}
+	if _, ok := s.store.GetProfile(deadInactive.ID); ok {
+		t.Fatal("inactive timed-out node was not deleted")
 	}
 }

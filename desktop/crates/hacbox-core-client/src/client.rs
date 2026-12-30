@@ -1350,6 +1350,22 @@ impl CoreClient {
         )
     }
 
+    pub fn smart_select(self: &Arc<Self>, group_id: i64) -> CoreResult<StateSnapshot> {
+        self.call_state_snapshot(rpc_method::SMART_SELECT, json!({"groupId":group_id}), None)
+    }
+
+    pub fn smart_action(self: &Arc<Self>, reset: bool) -> CoreResult<StateSnapshot> {
+        self.call_state_snapshot(
+            if reset {
+                rpc_method::SMART_RESET
+            } else {
+                rpc_method::SMART_PROBE
+            },
+            json!({}),
+            None,
+        )
+    }
+
     pub fn profile_select(self: &Arc<Self>, profile_id: i64) -> CoreResult<StateSnapshot> {
         self.call_state_snapshot(
             rpc_method::PROFILE_SELECT,

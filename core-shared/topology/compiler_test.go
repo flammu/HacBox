@@ -29,7 +29,7 @@ func newTestBoxContext(t *testing.T) (context.Context, context.CancelFunc) {
 		ctx,
 		include.InboundRegistry(),
 		outboundgroup.NewOutboundRegistry(),
-		include.EndpointRegistry(),
+		outboundgroup.NewEndpointRegistry(),
 		include.DNSTransportRegistry(),
 		include.ServiceRegistry(),
 		include.CertificateProviderRegistry(),

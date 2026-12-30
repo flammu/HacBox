@@ -86,6 +86,44 @@ func IsDirectOutbound(matchOutbound adapter.Outbound, network string) bool {
 	return direct
 }
 
+// SmartInspector deliberately does not implement adapter.OutboundGroup: sing-box
+// would unwrap it before the destination-aware dialer has seen the request.
+type SmartInspector interface {
+	All() []string
+	NowTag() string
+	ResolvedTag() string
+}
+
+func SmartAction(instance *box.Box, reset bool) error {
+	if instance != nil {
+		ob, _ := instance.Outbound().Outbound("proxy")
+		if smart, ok := ob.(*outboundgroup.Smart); ok {
+			if reset {
+				smart.ResetStats()
+			} else {
+				smart.ProbeNow()
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("smart: inactive")
+}
+
+// RemoveSmartCandidates prunes deleted outbound tags from a live Smart outbound
+// without restarting sing-box. Returns false if Smart is inactive or removal
+// would leave the Smart pool empty.
+func RemoveSmartCandidates(instance *box.Box, tags []string) bool {
+	if instance == nil || instance.Outbound() == nil {
+		return false
+	}
+	ob, _ := instance.Outbound().Outbound("proxy")
+	smart, ok := ob.(*outboundgroup.Smart)
+	if !ok {
+		return false
+	}
+	return smart.RemoveCandidates(tags)
+}
+
 // TrafficRoute captures the leaf once when the flow is opened. A later selector
 // change must not reattribute bytes already carried by an existing connection.
 func TrafficRoute(outbound adapter.Outbound, network string, activeID int64) (int64, bool) {
@@ -95,6 +133,9 @@ func TrafficRoute(outbound adapter.Outbound, network string, activeID int64) (in
 	network = N.NetworkName(network)
 	if network == "" {
 		network = N.NetworkTCP
+	}
+	if _, ok := outbound.(SmartInspector); ok {
+		return 0, false
 	}
 	tag := group.RealTag(outbound, network)
 	if strings.EqualFold(tag, "direct") {
@@ -196,6 +237,11 @@ func snapshotGroups(om adapter.OutboundManager, history *urltest.HistoryStorage)
 		return d
 	}
 	for _, ob := range outbounds {
+		if smart, ok := ob.(SmartInspector); ok {
+			selected := smart.NowTag()
+			result = append(result, GroupSnapshot{Tag: ob.Tag(), Type: ob.Type(), Selected: selected, Resolved: selected, Chain: []string{selected}, All: smart.All(), DelayMs: -1})
+			continue
+		}
 		og, ok := ob.(adapter.OutboundGroup)
 		if !ok {
 			if ob != nil && history != nil {
@@ -330,17 +376,26 @@ func SetOutboundDelay(boxCtx context.Context, instance *box.Box, outboundTag str
 	if history == nil {
 		return
 	}
+	var h *adapter.URLTestHistory
 	if delayMs > 0 {
 		d := delayMs
 		if d > 65535 {
 			d = 65535
 		}
-		history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+		h = &adapter.URLTestHistory{
 			Time:  time.Now(),
 			Delay: uint16(d),
-		})
+		}
+		history.StoreURLTestHistory(tag, h)
 	} else {
 		history.DeleteURLTestHistory(tag)
+	}
+	if om := instance.Outbound(); om != nil {
+		if ob, ok := om.Outbound("proxy"); ok {
+			if smart, isSmart := ob.(*outboundgroup.Smart); isSmart {
+				smart.RecordExternalDelay(tag, delayMs, h)
+			}
+		}
 	}
 	refreshAutoGroups(instance.Outbound(), history)
 }
@@ -357,6 +412,13 @@ func ClearOutboundDelays(boxCtx context.Context, instance *box.Box, tags []strin
 	}
 	for _, tag := range tags {
 		history.DeleteURLTestHistory(tag)
+	}
+	if om := instance.Outbound(); om != nil {
+		if ob, ok := om.Outbound("proxy"); ok {
+			if smart, isSmart := ob.(*outboundgroup.Smart); isSmart {
+				smart.ClearDelays(tags)
+			}
+		}
 	}
 	refreshAutoGroups(instance.Outbound(), history)
 }

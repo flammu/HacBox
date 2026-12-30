@@ -267,6 +267,29 @@ func (d *blockingDNSRouter) Lookup(context.Context, string, adapter.DNSQueryOpti
 	return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}, nil
 }
 
+func TestHy2LookupOutlivedHandshake(t *testing.T) {
+	h, _ := testHy2(nil)
+	h.pending = &hy2Attempt{ready: make(chan struct{})}
+	blocked := &blockingDNSRouter{entered: make(chan struct{}), release: make(chan struct{})}
+	resolver := h.clients[0].(*hy2TestClient).resolver
+	resolver.DNSRouter = blocked
+	done := make(chan error, 1)
+	go func() {
+		_, err := resolver.Lookup(t.Context(), "node.test", adapter.DNSQueryOptions{})
+		done <- err
+	}()
+	<-blocked.entered
+	h.mu.Lock()
+	h.pending = nil
+	h.ready = true
+	h.gen++
+	h.mu.Unlock()
+	close(blocked.release)
+	if err := <-done; !errors.Is(err, errHy2NeedRace) {
+		t.Fatalf("valid caller should rejoin the session, got %v", err)
+	}
+}
+
 func TestHy2OldDNSAfterNetworkChange(t *testing.T) {
 	for iter := range 20 {
 		synctest.Test(t, func(t *testing.T) {

@@ -197,6 +197,35 @@ impl RankRowData<'_> {
     }
 }
 
+fn resolve_node_traffic_display(
+    state: &HacAppState,
+    s: &'static UiStrings,
+    pid_str: &str,
+    totals: &hacbox_core_client::NodeTrafficTotals,
+) -> (String, Option<String>) {
+    let parsed_pid = pid_str.parse::<i64>().ok();
+    let matched = parsed_pid
+        .filter(|&pid| pid > 0)
+        .and_then(|pid| state.traffic_profile(pid));
+    let name = matched
+        .map(|p| p.name.trim())
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let snap = totals.profile_name.trim();
+            (!snap.is_empty()).then(|| snap.to_owned())
+        })
+        .unwrap_or_else(|| s.traffic_deleted_node_label(parsed_pid));
+    let protocol_badge = matched
+        .map(|p| p.protocol.trim().to_ascii_uppercase())
+        .filter(|proto| !proto.is_empty())
+        .or_else(|| {
+            let snap = totals.protocol.trim().to_ascii_uppercase();
+            (!snap.is_empty()).then_some(snap)
+        });
+    (name, protocol_badge)
+}
+
 pub fn view_traffic_stats(
     state: &HacAppState,
     theme: &HacTheme,
@@ -591,16 +620,8 @@ pub fn view_traffic_stats(
             .map(|map| {
                 map.iter()
                     .map(|(pid_str, totals)| {
-                        let matched = pid_str
-                            .parse::<i64>()
-                            .ok()
-                            .and_then(|pid| state.traffic_profile(pid));
-                        let name = matched
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| format!("#{pid_str}"));
-                        let protocol_badge = matched
-                            .map(|p| p.protocol.trim().to_ascii_uppercase())
-                            .filter(|proto| !proto.is_empty());
+                        let (name, protocol_badge) =
+                            resolve_node_traffic_display(state, s, pid_str, totals);
                         RankRowData {
                             key: format!("node:{pid_str}"),
                             label: name,
@@ -1371,4 +1392,84 @@ fn selector_leaf_and_full_path_are_searchable_beyond_the_first_page() {
     assert!(!connection_matches(&connections[120], 1, ""));
     assert_eq!(quick_route_host("User.Pages.Dev."), "user.pages.dev");
     assert_eq!(quick_route_host("127.0.0.1"), "");
+}
+
+#[test]
+fn node_traffic_display_fallback_handles_live_snapshot_legacy_and_tombstone() {
+    use hacbox_core_client::{NodeTrafficTotals, ProxyProfile};
+    use hacbox_ui::{ResolvedLocale, strings_for};
+    use std::sync::mpsc;
+
+    let (tx, _rx) = mpsc::channel();
+    let mut state = HacAppState::new(
+        crate::commands::CommandBus::new(tx),
+        crate::app_state::LaunchOptions::default(),
+        "0.3.0".to_string(),
+        "C:/Temp/hacbox".to_string(),
+    );
+    state.profiles = vec![ProxyProfile {
+        id: 10,
+        name: "Live Tokyo".into(),
+        protocol: "vless".into(),
+        ..Default::default()
+    }];
+
+    let cn = strings_for(ResolvedLocale::ZhCn);
+    let tw = strings_for(ResolvedLocale::ZhTw);
+    let en = strings_for(ResolvedLocale::En);
+
+    // 1. Live profile overrides stale snapshot.
+    let (name, proto) = resolve_node_traffic_display(
+        &state,
+        cn,
+        "10",
+        &NodeTrafficTotals {
+            tx_bytes: 100,
+            rx_bytes: 200,
+            profile_name: "Old Snapshot".into(),
+            protocol: "TROJAN".into(),
+        },
+    );
+    assert_eq!(name, "Live Tokyo");
+    assert_eq!(proto.as_deref(), Some("VLESS"));
+
+    // 2. Deleted negative tombstone with snapshot preserves name + protocol and never shows "#-1".
+    let (name, proto) = resolve_node_traffic_display(
+        &state,
+        cn,
+        "-1",
+        &NodeTrafficTotals {
+            tx_bytes: 300,
+            rx_bytes: 400,
+            profile_name: "Retired HK".into(),
+            protocol: "hysteria2".into(),
+        },
+    );
+    assert_eq!(name, "Retired HK");
+    assert_eq!(proto.as_deref(), Some("HYSTERIA2"));
+
+    // 3. Legacy positive ID without snapshot shows localized Deleted #497 (zero middle dots).
+    assert_eq!(
+        resolve_node_traffic_display(&state, cn, "497", &NodeTrafficTotals::default()),
+        ("已删除节点 #497".into(), None)
+    );
+    assert_eq!(
+        resolve_node_traffic_display(&state, tw, "497", &NodeTrafficTotals::default()),
+        ("已刪除節點 #497".into(), None)
+    );
+    assert_eq!(
+        resolve_node_traffic_display(&state, en, "497", &NodeTrafficTotals::default()),
+        ("Deleted #497".into(), None)
+    );
+
+    // 4. Negative tombstone with empty snapshot shows localized deleted node WITHOUT "#-1" or "·".
+    for (loc, expected) in [(cn, "已删除节点"), (tw, "已刪除節點"), (en, "Deleted node")]
+    {
+        let (label, proto) =
+            resolve_node_traffic_display(&state, loc, "-1", &NodeTrafficTotals::default());
+        assert_eq!(label, expected);
+        assert!(!label.contains("#-1"));
+        assert!(!label.contains('·'));
+        assert!(proto.is_none());
+    }
 }

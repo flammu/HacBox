@@ -252,7 +252,7 @@ func BuildRuntimeConfigWithScopedTopology(
 	isDirectOnly := strings.EqualFold(settings.OutboundMode, "DIRECT")
 	usePolicyGroups := settings.PolicyGroupsEnabled && len(policyGroups) > 0 && !isDirectOnly
 
-	if !isDirectOnly && !usePolicyGroups {
+	if !isDirectOnly && !usePolicyGroups && !(settings.SmartMode.Enabled && settings.SmartMode.Active && !settings.PolicyGroupsEnabled) {
 		for _, p := range profiles {
 			if p.ID == activeProfileID && p.Config.Protocol == model.ProtocolCustom && strings.TrimSpace(p.Config.RawSingBoxJson) != "" {
 				return &RuntimeBuildOutput{
@@ -316,9 +316,13 @@ func BuildRuntimeConfigWithScopedTopology(
 	}
 
 	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
+	if !isDirectOnly && !settings.PolicyGroupsEnabled && settings.SmartMode.Active && settings.SmartMode.Enabled && settings.SmartMode.ForGroup(resolvedActiveGroupID, false) == nil {
+		return nil, fmt.Errorf("smart: invalid fallback group")
+	}
 	compiled, err := topology.Compile(topology.CompileRequest{
 		ActiveProfileID:      activeProfileID,
 		ActiveGroupID:        resolvedActiveGroupID,
+		Smart:                settings.SmartMode.ForGroup(resolvedActiveGroupID, settings.PolicyGroupsEnabled),
 		Profiles:             TopologyProfiles(profiles),
 		PolicyGroups:         topoGroups,
 		AllPolicyGroups:      allTopoGroups,

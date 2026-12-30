@@ -974,8 +974,13 @@ mod tests {
     fn exhaustive_svg_catalogs_rasterize_cleanly() {
         use rune::{SvgRasterOptions, svg_rgba_with_options};
 
-        // 1. All 68 HacGlyph variants (idle + filled) have valid viewBox & SVG body.
-        assert_eq!(HacGlyph::ALL.len(), 69);
+        // 1. All HacGlyph variants (idle + filled) have valid viewBox & SVG body.
+        assert_eq!(HacGlyph::ALL.len(), 71);
+        assert!(HacGlyph::ALL.contains(&HacGlyph::ChevronUp));
+        assert_ne!(
+            HacGlyph::ChevronUp.icon(false).body,
+            HacGlyph::ChevronDown.icon(false).body
+        );
         for glyph in HacGlyph::ALL {
             for filled in [false, true] {
                 let icon = glyph.icon(filled);
@@ -2523,5 +2528,173 @@ mod tests {
         assert!(uri_a.len() > 256 && uri_b.len() > 256);
         assert!(app_data_uri_icon(&uri_a, 32.0).is_some());
         assert!(app_data_uri_icon(&uri_b, 32.0).is_some());
+    }
+
+    #[test]
+    fn prism_popover_menu_expands_for_long_labels_and_fits_eight_items_without_scroll() {
+        #[derive(Default)]
+        struct PopState {
+            open: bool,
+            item_count: usize,
+            extra_long: bool,
+        }
+
+        fn pop_view(s: &PopState, _cx: &mut Cx<PopState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let trigger = rune::el()
+                .key("more-anchor")
+                .size(32.0, 32.0)
+                .fill(theme.tokens.block);
+
+            if s.open {
+                let mut items = vec![
+                    PrismMenuItem::new("item-1", ZH_CN.save_policy_yaml, |_: &mut PopState| {})
+                        .glyph(HacGlyph::Export),
+                    PrismMenuItem::new("item-2", ZH_CN.save_nodes_txt, |_: &mut PopState| {})
+                        .glyph(HacGlyph::Export),
+                    PrismMenuItem::new("item-3", ZH_CN.hide_timed_out_nodes, |_: &mut PopState| {})
+                        .glyph(HacGlyph::EyeOff)
+                        .divider_before(true),
+                    PrismMenuItem::new("item-4", "净化组名 Emoji", |_: &mut PopState| {})
+                        .glyph(HacGlyph::Filter)
+                        .selected(true),
+                    PrismMenuItem::new("item-5", ZH_CN.deduplicate_nodes, |_: &mut PopState| {})
+                        .glyph(HacGlyph::Deduplicate)
+                        .divider_before(true),
+                    PrismMenuItem::new("item-6", ZH_CN.clear_test_results, |_: &mut PopState| {})
+                        .glyph(HacGlyph::Sync),
+                    PrismMenuItem::new(
+                        "item-7",
+                        ZH_CN.delete_timed_out_nodes,
+                        |_: &mut PopState| {},
+                    )
+                    .glyph(HacGlyph::Delete)
+                    .danger(true)
+                    .divider_before(true),
+                    PrismMenuItem::new("item-8", "恢复默认模板", |_: &mut PopState| {})
+                        .glyph(HacGlyph::Reset)
+                        .divider_before(true),
+                ];
+                if s.extra_long {
+                    items.push(
+                        PrismMenuItem::new(
+                            "item-long",
+                            "Export super long diagnostic configuration archive to external YAML file…",
+                            |_: &mut PopState| {},
+                        )
+                        .glyph(HacGlyph::Export),
+                    );
+                }
+                while items.len() < s.item_count {
+                    let idx = items.len() + 1;
+                    items.push(
+                        PrismMenuItem::new(
+                            format!("item-{idx}"),
+                            format!("Extra Option {idx}"),
+                            |_: &mut PopState| {},
+                        )
+                        .glyph(HacGlyph::Edit),
+                    );
+                }
+                prism_popover_menu(
+                    &theme,
+                    "more-anchor",
+                    true,
+                    Placement::BottomEnd,
+                    items,
+                    |st: &mut PopState| st.open = false,
+                    &mut layer,
+                );
+            }
+
+            let page = col()
+                .w_full()
+                .h_full()
+                .padding(24.0)
+                .items_end()
+                .fill(theme.tokens.page)
+                .child(trigger);
+            root(page, layer)
+        }
+
+        // 1. 8-item Policy Mode menu: expands past min_w(168) so "导出当前配置为 YAML…" never
+        // collapses/truncates, and displays ALL 8 items without hidden scroll clipping.
+        let mut rt = Runtime::new(
+            PopState {
+                open: true,
+                item_count: 8,
+                extra_long: false,
+            },
+            pop_view,
+            (960.0, 720.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let elems = rt.elements();
+        let rect_of = |key: &str| -> [f32; 4] {
+            elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key:?}"))
+                .rect
+        };
+        let card_r = rect_of("more-anchor-menu");
+        let item1_r = rect_of("item-1");
+        let item8_r = rect_of("item-8");
+        assert!(
+            card_r[2] > 185.0 && card_r[2] <= 268.5,
+            "8-item menu should expand naturally past min_w(168) to fit YAML label, got width={}",
+            card_r[2]
+        );
+        assert!(
+            elems
+                .iter()
+                .all(|e| e.key.as_deref() != Some("more-anchor-menu-scroll")),
+            "8-item menu with 4 dividers must fit inside 360pt without scrolling"
+        );
+        assert!(
+            item1_r[1] >= card_r[1] && item8_r[1] + item8_r[3] <= card_r[1] + card_r[3] + 0.5,
+            "all 8 items must sit inside card bounds: card={card_r:?}, item1={item1_r:?}, item8={item8_r:?}"
+        );
+
+        // 2. Extra-long label still clamps cleanly to max_w(268.0).
+        rt.update(|s, _| s.extra_long = true);
+        rt.frame(0.05);
+        let long_card_r = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("more-anchor-menu"))
+            .expect("long menu card")
+            .rect;
+        assert!(
+            long_card_r[2] >= 250.0 && long_card_r[2] <= 268.5,
+            "extra-long item should clamp at max_w(268), got {}",
+            long_card_r[2]
+        );
+
+        // 3. 12-item menu activates scrolling AND still expands width cleanly for long labels.
+        rt.update(|s, _| {
+            s.extra_long = false;
+            s.item_count = 12;
+        });
+        rt.frame(0.05);
+        let elems_scroll = rt.elements();
+        let scroll_card_r = elems_scroll
+            .iter()
+            .find(|e| e.key.as_deref() == Some("more-anchor-menu"))
+            .expect("scrolling menu card")
+            .rect;
+        assert!(
+            elems_scroll
+                .iter()
+                .any(|e| e.key.as_deref() == Some("more-anchor-menu-scroll")),
+            "12-item menu should activate scroll viewport"
+        );
+        assert!(
+            scroll_card_r[2] > 185.0 && scroll_card_r[2] <= 268.5,
+            "scrolling menu must also expand past min_w(168), got {}",
+            scroll_card_r[2]
+        );
     }
 }

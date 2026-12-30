@@ -154,6 +154,7 @@ class HacBoxRepository(
         if (!initialized) {
             settings.markDefaultsInitialized()
         }
+        runCatching { db.trafficStatsDao().backfillNodeMetadataFromProfiles() }
     }
 
     suspend fun resetDefaultRules(profileId: String = com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID) =
@@ -273,6 +274,8 @@ class HacBoxRepository(
 
     suspend fun getGroup(id: Long): ProxyGroupEntity? = db.groupDao().getById(id)
 
+    fun observeProfile(id: Long) = db.profileDao().observeById(id)
+
     suspend fun getProfile(id: Long): ProxyProfileEntity? = db.profileDao().getById(id)
 
     suspend fun getProfilesInGroup(groupId: Long): List<ProxyProfileEntity> =
@@ -322,6 +325,52 @@ class HacBoxRepository(
         }
     }
 
+    suspend fun shouldReloadAfterProfileSave(
+        savedId: Long,
+        targetGroupId: Long,
+        configChanged: Boolean,
+        nameChanged: Boolean,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!configChanged && !nameChanged) return@withContext false
+        val cur = settings.current()
+        if (cur.outboundMode == OutboundMode.DIRECT) return@withContext false
+        val allProfiles = getAllProfiles()
+        val activeGroupId = allProfiles.firstOrNull { it.id == cur.selectedProfileId }
+            ?.groupId
+            ?.takeIf { it > 0L }
+            ?: cur.selectedGroupId
+        val activePolicyGroups = if (cur.policyGroupsEnabled) {
+            effectivePolicyGroupsForSub(activeGroupId).first
+        } else {
+            emptyList()
+        }
+        val allPolicyGroups = allEffectivePolicyGroups()
+        val (effRules, effFinal) = if (cur.outboundMode == OutboundMode.RULE) {
+            effectiveRoutingForGroup(
+                subGroupId = activeGroupId,
+                policyMode = cur.policyGroupsEnabled,
+                globalProfileId = cur.activeRoutingProfileId,
+            )
+        } else {
+            emptyList<RoutingRuleEntity>() to ""
+        }
+        val configsById = allProfiles.associate { it.id to decodeConfigOrNull(it) }
+        profileSaveAffectsActiveRuntime(
+            savedId = savedId,
+            targetGroupId = targetGroupId,
+            configChanged = configChanged,
+            nameChanged = nameChanged,
+            settings = cur,
+            activeGroupId = activeGroupId,
+            allProfiles = allProfiles,
+            activePolicyGroups = activePolicyGroups,
+            allPolicyGroups = allPolicyGroups,
+            effectiveRules = effRules,
+            defaultFinalOutbound = effFinal,
+            configById = { configsById[it] },
+        )
+    }
+
     suspend fun deleteProfile(profile: ProxyProfileEntity): Boolean = removeNodes {
         val current = db.profileDao().getById(profile.id) ?: return@removeNodes
         if (!current.sameProbeTarget(profile)) throw NodeRemovalBlocked.Changed()
@@ -337,69 +386,119 @@ class HacBoxRepository(
     ): Boolean = withContext(Dispatchers.IO) {
         configurationMutex.withLock {
             settings.withWriteLock { cur, publish ->
-                val (next, needsReload) = db.withTransaction {
-                    beforeChange(cur)
-                    val beforeProfiles = getAllProfiles()
-                    val before = beforeProfiles.mapTo(HashSet()) { it.id }
-                    val activeBefore = beforeProfiles.firstOrNull { it.id == cur.selectedProfileId }
-                    val beforeById = beforeProfiles.associateBy { it.id }
-                    delete()
-                    val remaining = getAllProfiles()
-                    val byId = remaining.associateBy { it.id }
-                    before.removeAll(byId.keys)
-                    if (cur.policyGroupsEnabled) {
-                        checkOverrideNodeRemoval(cur.overrideJson, before)
-                    }
-                    if (before.isNotEmpty() && remaining.isEmpty() && cur.outboundMode != OutboundMode.DIRECT) {
-                        if (CoreBridge.isRunning()) throw NodeRemovalBlocked.Active()
-                    }
+                nodeTrafficMutex.withLock {
+                    var smartPrune = emptyList<String>()
+                    val generation = CoreBridge.getCoreInstanceGen()
+                    val (next, needsReload, trafficReconcile) = db.withTransaction {
+                        beforeChange(cur)
+                        val beforeProfiles = getAllProfiles()
+                        val before = beforeProfiles.mapTo(HashSet()) { it.id }
+                        val activeBefore = beforeProfiles.firstOrNull { it.id == cur.selectedProfileId }
+                        val beforeById = beforeProfiles.associateBy { it.id }
+                        val activeGroupBefore = activeBefore?.groupId?.takeIf { it > 0L } ?: cur.selectedGroupId
+                        val activePolicyOriginBefore = if (cur.policyGroupsEnabled) {
+                            effectiveOriginGroupIdForSub(activeGroupBefore)
+                        } else {
+                            0L
+                        }
+                        val activePolicyGroupsBefore = if (cur.policyGroupsEnabled) {
+                            effectivePolicyGroupsForSub(activeGroupBefore).first
+                        } else {
+                            emptyList()
+                        }
+                        val allPolicyGroupsBefore = allEffectivePolicyGroups()
+                        val (effRulesBefore, effFinalBefore) = if (cur.outboundMode == OutboundMode.RULE) {
+                            effectiveRoutingForGroup(
+                                subGroupId = activeGroupBefore,
+                                policyMode = cur.policyGroupsEnabled,
+                                globalProfileId = cur.activeRoutingProfileId,
+                            )
+                        } else {
+                            emptyList<RoutingRuleEntity>() to ""
+                        }
+                        if (beforeProfiles.isNotEmpty()) {
+                            db.trafficStatsDao().backfillNodeMetadataFromProfiles()
+                        }
+                        delete()
+                        val remaining = getAllProfiles()
+                        val byId = remaining.associateBy { it.id }
+                        before.removeAll(byId.keys)
+                        if (cur.policyGroupsEnabled) {
+                            checkOverrideNodeRemoval(cur.overrideJson, before)
+                        }
+                        if (before.isNotEmpty() && remaining.isEmpty() && cur.outboundMode != OutboundMode.DIRECT) {
+                            if (CoreBridge.isRunning()) throw NodeRemovalBlocked.Active()
+                        }
+                        val trafficReconcile = if (before.isNotEmpty()) {
+                            db.trafficStatsDao().reconcileNodeHistory(
+                                remap = emptyMap(),
+                                deletedProfileIds = before,
+                                confirmedKeepingIds = byId.keys,
+                                reservedNewIds = byId.keys,
+                                metadataByOldId = beforeById.mapValues { (_, p) -> p.name to p.protocol },
+                                minAllocatedTombstoneId = nodeTrafficIds.minTombstoneId(),
+                            )
+                        } else {
+                            com.hacrubin.hacbox.data.db.NodeTrafficReconcileResult()
+                        }
                     val groups = getAllGroups().mapTo(linkedSetOf()) { it.id }
                     val remembered = cur.lastProfileByGroup.filter { (gid, pid) ->
                         gid in groups && byId[pid]?.groupId == gid
                     }
                     val preferred = cur.selectedGroupId.takeIf { it in groups } ?: groups.firstOrNull() ?: -1L
+                    val smartFallback = if (cur.smartMode.active) {
+                        evaluateSmartCandidatesOrNull(
+                            cur.smartMode,
+                            remaining.filter { it.groupId == cur.smartMode.activeGroupId },
+                        )?.firstOrNull()
+                    } else null
                     val selected = byId[cur.selectedProfileId]
+                        ?: smartFallback
                         ?: pickDefaultProfile(remaining.filter { it.groupId == preferred }, remembered[preferred])
                         ?: remaining.firstOrNull()
                     val groupId = selected?.groupId ?: preferred
                     val nextSettings = cur.copy(
                         selectedProfileId = selected?.id ?: -1L,
+                        smartMode = if (cur.smartMode.active && (smartFallback == null || groupId != cur.smartMode.activeGroupId)) {
+                            cur.smartMode.deselect()
+                        } else cur.smartMode,
                         selectedGroupId = groupId,
                         lastProfileByGroup = if (selected == null) remembered else remembered + (groupId to selected.id),
                         expandedProfileGroupIds = cur.expandedProfileGroupIds.intersect(groups),
                     )
-                    repairDanglingNodePolicySelections(nextSettings.selectedProfileId, groupId)
-                    val affectsRuntime = if (before.isEmpty() || cur.outboundMode == OutboundMode.DIRECT) {
-                        false
-                    } else if (cur.selectedProfileId in before || cur.policyGroupsEnabled) {
-                        true
-                    } else {
-                        val activeGroupBefore = activeBefore?.groupId?.takeIf { it > 0L } ?: cur.selectedGroupId
-                        val (effRules, effFinal) = effectiveRoutingForGroup(
-                            subGroupId = activeGroupBefore,
-                            policyMode = false,
-                            globalProfileId = cur.activeRoutingProfileId,
-                        )
-                        nodeRemovalAffectsActiveRuntime(
-                            removedIds = before,
-                            settings = cur,
-                            activeConfig = activeBefore?.let(::decodeConfig),
-                            effectiveRules = effRules,
-                            defaultFinalOutbound = effFinal,
-                            hasChainedOutbound = { id ->
-                                val cfg = beforeById[id]?.let(::decodeConfig)
-                                cfg != null && (cfg.protocol == ProxyProtocol.CHAIN || cfg.detourRef.isNotBlank())
-                            },
-                        )
-                    }
+                    val repairedOrigins = repairDanglingNodePolicySelections(nextSettings.selectedProfileId, groupId)
+                    val beforeConfigs = beforeProfiles.associate { it.id to decodeConfigOrNull(it) }
+                    val liveGroups = if (CoreBridge.isRunning()) CoreBridge.getOutboundGroups() else emptyList()
+                    val decision = evaluateNodeRemovalReload(
+                        removedIds = before,
+                        cur = cur,
+                        nextSettings = nextSettings,
+                        activeBefore = activeBefore,
+                        beforeById = beforeById,
+                        beforeConfigs = beforeConfigs,
+                        activeGroupBefore = activeGroupBefore,
+                        liveGroups = liveGroups,
+                        repairedActivePolicyOrigin = cur.policyGroupsEnabled && activePolicyOriginBefore in repairedOrigins,
+                        activePolicyGroups = activePolicyGroupsBefore,
+                        allPolicyGroups = allPolicyGroupsBefore,
+                        effectiveRules = effRulesBefore,
+                        defaultFinalOutbound = effFinalBefore,
+                    )
+                    smartPrune = decision.smartPruneTags
+                    val affectsRuntime = decision.needsReload
                     if (affectsRuntime && CoreBridge.isRunning()) {
                         validateCandidateConfig(appContext, nextSettings, verifyPolicy = true).getOrThrow()
                     }
                     checkChange(nextSettings, before.size)
-                    nextSettings to affectsRuntime
+                    Triple(nextSettings, affectsRuntime, trafficReconcile)
+                }
+                if (trafficReconcile.isNotEmpty) {
+                    nodeTrafficIds.remap(trafficReconcile.redirects, trafficReconcile.tombstoneMetadata)
                 }
                 if (next != cur) publish(next)
-                needsReload
+                // Never prune before the transaction has committed (including agent preview/rollback).
+                needsReload || (smartPrune.isNotEmpty() && !CoreBridge.removeSmartCandidates(generation, smartPrune))
+                }
             }
         }
     }
@@ -413,9 +512,10 @@ class HacBoxRepository(
     private suspend fun repairDanglingNodePolicySelections(
         fallbackProfileId: Long,
         activeGroupId: Long = -1L,
-    ) {
+    ): Set<Long> {
+        val repairedOrigins = LinkedHashSet<Long>()
         val allProfiles = db.profileDao().getAll()
-        if (allProfiles.isEmpty()) return
+        if (allProfiles.isEmpty()) return repairedOrigins
         val resolvedActiveGroupId = if (activeGroupId > 0L) activeGroupId else settings.current().selectedGroupId
         val overrideJson = settings.current().overrideJson
         val profilesById = allProfiles.associateBy { it.id }
@@ -471,7 +571,9 @@ class HacBoxRepository(
                 eligibleIds.firstOrNull()
             } ?: return@forEach
             db.policyGroupDao().update(entity.copy(selected = "node:$replacementId"))
+            repairedOrigins.add(entity.originGroupId)
         }
+        return repairedOrigins
     }
 
     suspend fun importFromText(rawText: String, targetGroupId: Long, fallbackName: String = "Imported"): Int =
@@ -549,7 +651,7 @@ class HacBoxRepository(
                 orderIndex = count,
             ),
         )
-        settings.update { it.copy(selectedGroupId = id) }
+        settings.update { if (it.smartMode.active) it else it.copy(selectedGroupId = id) }
         id
     }
 
@@ -586,6 +688,9 @@ class HacBoxRepository(
         val warnings: List<String> = emptyList(),
         val activeChainOrDetourAffected: Boolean = false,
         val profileIdRemap: Map<Long, Long> = emptyMap(),
+        val nodesReplaced: Boolean = true,
+        val artifactsChanged: Boolean = true,
+        val oldGroupIdSet: Set<Long> = emptySet(),
     )
 
     // Validate the incoming group and any active cross-subscription dependency
@@ -675,11 +780,126 @@ class HacBoxRepository(
             }
         }
 
+        // Content-equality fast-path on FULL_CONFIG refresh (mirrors Desktop fullsub.go):
+        // when incoming profiles + resolved detours + policy groups + rules + hosts + finalOutbound
+        // are identical to persisted state, skip deleteByGroup/re-insert so profile IDs, latency,
+        // and running sing-box outbound tags stay completely intact with zero reload.
+        if (isRefresh && existingProfiles.size == bundle.proxies.size) {
+            val existingNameToId = LinkedHashMap<String, Long>(existingProfiles.size)
+            existingProfiles.forEach { ep -> existingNameToId.putIfAbsent(ep.name, ep.id) }
+            val candGroupTags = bundle.policyGroups.mapTo(HashSet()) { it.tag }
+            var invalidDetour = false
+            val candidateProfiles = bundle.proxies.mapIndexed { idx, bp ->
+                val rawCfg = bp.config
+                val baseCfg = if (bp.providerName.isNotBlank() && rawCfg.sourceProvider.isBlank()) {
+                    rawCfg.copy(sourceProvider = bp.providerName, sourceName = rawCfg.sourceName.ifBlank { bp.name })
+                } else {
+                    rawCfg
+                }
+                val rawDetour = bp.dialerProxyName.trim()
+                val cfg = if (rawDetour.isNotEmpty()) {
+                    val resolvedByIdx = bp.dialerProxyIndex?.let { existingProfiles.getOrNull(it)?.id }
+                        ?.takeIf { it > 0L }?.let { "node:$it" }
+                    val ref = resolvedByIdx ?: normalizeImportedTargetRef(rawDetour, candGroupTags, existingNameToId)
+                    if (ref == "block") {
+                        invalidDetour = true
+                        baseCfg
+                    } else if (ref != "proxy" && ref != "direct") {
+                        baseCfg.copy(detourRef = ref)
+                    } else {
+                        baseCfg
+                    }
+                } else {
+                    baseCfg
+                }
+                ProxyProfileEntity(
+                    groupId = groupId,
+                    name = bp.name.ifBlank { cfg.server.ifBlank { "Node ${idx + 1}" } },
+                    protocol = cfg.protocol.name,
+                    server = cfg.server,
+                    serverPort = cfg.serverPort,
+                    configJson = encodeConfig(cfg),
+                    orderIndex = idx,
+                )
+            }
+            if (!invalidDetour && profilesContentEqual(existingProfiles, candidateProfiles, ::decodeConfigOrNull)) {
+                val candPgs = bundle.policyGroups.mapIndexed { idx, pg ->
+                    val explicitCount = (pg.members.size - pg.providerMemberIndices.size).coerceAtLeast(0)
+                    val refs = LinkedHashSet<String>(pg.members.size)
+                    pg.members.take(explicitCount).forEach { m ->
+                        val r = normalizeImportedTargetRef(m, candGroupTags, existingNameToId)
+                        if (r.isNotEmpty()) refs.add(r)
+                    }
+                    pg.providerMemberIndices.forEach { proxyIdx ->
+                        val prof = existingProfiles.getOrNull(proxyIdx)
+                        if (prof != null && prof.id > 0L) refs.add("node:${prof.id}")
+                    }
+                    com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                        tag = pg.tag,
+                        type = pg.type,
+                        selected = "",
+                        memberRefs = refs.toList(),
+                        sourceGroupIds = if (pg.includeAllNodes) listOf(groupId) else emptyList(),
+                        includeAllNodes = pg.includeAllNodes,
+                        includeRegex = pg.includeRegex,
+                        excludeRegex = pg.excludeRegex,
+                        url = pg.url,
+                        intervalSec = if (pg.intervalSec > 0) pg.intervalSec else 600,
+                        toleranceMs = if (pg.toleranceMs > 0) pg.toleranceMs else 50,
+                        idleTimeoutSec = 1800,
+                        hidden = pg.hidden,
+                        orderIndex = idx,
+                        originGroupId = groupId,
+                    )
+                }
+                val candRules = bundle.rules.mapIndexed { idx, r ->
+                    val target = normalizeImportedTargetRef(r.outbound, candGroupTags, existingNameToId)
+                    r.toImportedRule(groupId, idx, target)
+                }
+                val candHosts = if (bundle.hosts.isNotEmpty()) {
+                    runCatching { json.encodeToString(bundle.hosts) }.getOrDefault("")
+                } else {
+                    ""
+                }
+                val candFinal = normalizeImportedTargetRef(bundle.finalOutbound, candGroupTags, existingNameToId, isFinal = true)
+                val existingOwnedPgs = db.policyGroupDao().getByOriginGroup(groupId).map(::decodePolicyGroup)
+                val existingImportedRules = db.routingRuleDao().getByOriginGroup(groupId)
+                    .filter { it.profileId != RoutingRuleEntity.USER_SUB_OVERRIDE_PROFILE_ID }
+                if (fullConfigArtifactsEqual(
+                        existingPGs = existingOwnedPgs,
+                        incomingPGs = candPgs,
+                        existingRules = existingImportedRules,
+                        incomingRules = candRules,
+                        existingHosts = group.hostsJson,
+                        incomingHosts = candHosts,
+                        existingFinal = group.finalOutbound,
+                        incomingFinal = candFinal,
+                    )
+                ) {
+                    verifyBeforeWrite?.invoke(groupId, existingProfiles.size)
+                    return FullImportSummary(
+                        groupId = groupId,
+                        groupName = group.name,
+                        nodeCount = existingProfiles.size,
+                        groupCount = existingOwnedPgs.size,
+                        ruleCount = existingImportedRules.size,
+                        warnings = bundle.warnings,
+                        activeChainOrDetourAffected = false,
+                        profileIdRemap = existingProfiles.associate { it.id to it.id },
+                        nodesReplaced = false,
+                        artifactsChanged = false,
+                        oldGroupIdSet = emptySet(),
+                    )
+                }
+            }
+        }
+
         var activeChainOrDetourAffected = false
         var insertedNodes = 0
         var insertedGroups = 0
         var insertedRules = 0
         var finalProfileIdMap: Map<Long, Long> = emptyMap()
+        var capturedOldGroupIdSet: Set<Long> = emptySet()
         replaceSubscriptionProfiles {
             beforeChange()
             // Keep the new group invisible until its profiles, policies and rules commit together.
@@ -688,8 +908,12 @@ class HacBoxRepository(
             }
             val oldGroupProfiles = db.profileDao().getByGroup(groupId)
             val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
+            capturedOldGroupIdSet = oldGroupIdSet
             val prevSelectedByTag = db.policyGroupDao().getByOriginGroup(groupId).associate { it.tag to it.selected }
 
+            if (oldGroupProfiles.isNotEmpty()) {
+                db.trafficStatsDao().backfillNodeMetadataFromProfiles()
+            }
             db.profileDao().deleteByGroup(groupId)
             val now = System.currentTimeMillis()
             val entities = bundle.proxies.mapIndexed { idx, p ->
@@ -881,7 +1105,14 @@ class HacBoxRepository(
                 validateSubscriptionCandidate(groupId, finalProfileIdMap, activeChainOrDetourAffected)
             }
             verifyBeforeWrite?.invoke(groupId, insertedNodes)
-            finalProfileIdMap
+            val updatedIdSet = updatedProfiles.mapTo(HashSet()) { it.id }
+            ProfileReplacementResult(
+                remap = finalProfileIdMap,
+                deletedProfileIds = oldGroupIdSet - finalProfileIdMap.keys,
+                confirmedKeepingIds = liveIds - updatedIdSet,
+                reservedNewIds = liveIds,
+                metadataByOldId = oldGroupProfiles.associate { it.id to (it.name to it.protocol) },
+            )
         }
         publishOverrideRemap(finalProfileIdMap)
         return FullImportSummary(
@@ -893,6 +1124,9 @@ class HacBoxRepository(
             warnings = bundle.warnings,
             activeChainOrDetourAffected = activeChainOrDetourAffected,
             profileIdRemap = finalProfileIdMap,
+            nodesReplaced = true,
+            artifactsChanged = true,
+            oldGroupIdSet = capturedOldGroupIdSet,
         )
     }
 
@@ -1252,66 +1486,115 @@ class HacBoxRepository(
                         val prevSelectedName = prevSelectedEntity?.name
                         val prevSelectedConfigJson = prevSelectedEntity?.configJson
                         val prevRememberedId = curSettings.lastProfileByGroup[currentGroup.id]
+                        val activeGroupId = prevSelectedEntity?.groupId?.takeIf { it > 0L }
+                            ?: curSettings.selectedGroupId
 
                         var insertedCount = 0
                         var updatedProfiles: List<ProxyProfileEntity> = emptyList()
                         var activeChainOrDetourAffected = false
                         var appliedFullConfig = false
+                        var nodesReplaced = false
+                        var fullConfigArtifactsChanged = false
+                        var oldGroupIdSet: Set<Long> = emptySet()
                         var profileIdRemap: Map<Long, Long> = emptyMap()
-                        if (isFullMode) {
-                            val proxyPort = if (CoreBridge.isRunning()) curSettings.mixedPort.coerceIn(1024, 65535) else 0
-                            val fullRes = applyFullSubscriptionBody(
-                                group = verifiedGroup,
-                                rawBody = fetched.body,
-                                proxyPort = proxyPort,
-                                userAgent = reqUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
-                                prevSelectedEntity = prevSelectedEntity,
-                                prevSelectedWasInThisGroup = prevSelectedWasInThisGroup,
-                                isRefresh = true,
-                                prepared = prepared, beforeChange = beforeChange,
-                                verifyBeforeWrite = { _, _ -> beforeCommit(); assertGroupUnchanged() },
-                            )
-                            if (fullRes != null) {
-                                appliedFullConfig = true
-                                insertedCount = fullRes.nodeCount
-                                updatedProfiles = db.profileDao().getByGroup(verifiedGroup.id)
-                                activeChainOrDetourAffected = fullRes.activeChainOrDetourAffected
-                                profileIdRemap = fullRes.profileIdRemap
-                            }
-                        }
-                        if (!appliedFullConfig) {
-                            require(fetched.parsed.isNotEmpty()) { "No valid proxy nodes found in subscription" }
-                            replaceSubscriptionProfiles {
-                                beforeCommit()
-                                assertGroupUnchanged()
-                                beforeChange()
-                                val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
-                                val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
-                                db.profileDao().deleteByGroup(currentGroup.id)
-                                insertedCount = appendNodes(fetched.parsed, currentGroup.id).size
-                                updatedProfiles = db.profileDao().getByGroup(currentGroup.id)
-                                val profileIdMap = buildProfileIdRemap(oldGroupProfiles, updatedProfiles)
-                                profileIdRemap = profileIdMap
-                                if (profileIdMap.isNotEmpty()) {
-                                    remapNodeReferencesLocked(profileIdMap)
+                        // Snapshot active policy groups and routing rules BEFORE applyFullSubscriptionBody /
+                        // replaceSubscriptionProfiles runs remapNodeReferencesLocked & repairDanglingNodePolicySelections,
+                        // otherwise node:<oldId> refs are already rewritten to node:<newId> and miss oldGroupIdSet.
+                        val (preRemapScope, _) = withPreRemapRefreshScope(
+                            settings = curSettings,
+                            activeGroupId = activeGroupId,
+                            readPolicyGroups = { gid -> effectivePolicyGroupsForSub(gid).first },
+                            readRouting = { gid ->
+                                effectiveRoutingForGroup(
+                                    subGroupId = gid,
+                                    policyMode = curSettings.policyGroupsEnabled,
+                                    globalProfileId = curSettings.activeRoutingProfileId,
+                                )
+                            },
+                        ) {
+                            if (isFullMode) {
+                                val proxyPort = if (CoreBridge.isRunning()) curSettings.mixedPort.coerceIn(1024, 65535) else 0
+                                val fullRes = applyFullSubscriptionBody(
+                                    group = verifiedGroup,
+                                    rawBody = fetched.body,
+                                    proxyPort = proxyPort,
+                                    userAgent = reqUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
+                                    prevSelectedEntity = prevSelectedEntity,
+                                    prevSelectedWasInThisGroup = prevSelectedWasInThisGroup,
+                                    isRefresh = true,
+                                    prepared = prepared, beforeChange = beforeChange,
+                                    verifyBeforeWrite = { _, _ -> beforeCommit(); assertGroupUnchanged() },
+                                )
+                                if (fullRes != null) {
+                                    appliedFullConfig = true
+                                    nodesReplaced = fullRes.nodesReplaced
+                                    fullConfigArtifactsChanged = fullRes.artifactsChanged
+                                    oldGroupIdSet = fullRes.oldGroupIdSet
+                                    insertedCount = fullRes.nodeCount
+                                    updatedProfiles = db.profileDao().getByGroup(verifiedGroup.id)
+                                    activeChainOrDetourAffected = fullRes.activeChainOrDetourAffected
+                                    profileIdRemap = fullRes.profileIdRemap
                                 }
-                                if (prevSelectedEntity != null && !prevSelectedWasInThisGroup) {
-                                    val cfg = decodeConfig(prevSelectedEntity)
-                                    val refs = buildList {
-                                        addAll(cfg.chainHops)
-                                        if (cfg.detourRef.isNotBlank()) add(cfg.detourRef)
-                                    }
-                                    activeChainOrDetourAffected = refs.any { ref ->
-                                        val pid = ref.trim().takeIf { it.startsWith("node:") }
-                                            ?.removePrefix("node:")?.toLongOrNull()
-                                        pid != null && pid in oldGroupIdSet
-                                    }
-                                }
-                                validateSubscriptionCandidate(currentGroup.id, profileIdRemap, activeChainOrDetourAffected)
-                                beforeCommit()
-                                profileIdRemap
                             }
-                            publishOverrideRemap(profileIdRemap)
+                            if (!appliedFullConfig) {
+                                require(fetched.parsed.isNotEmpty()) { "No valid proxy nodes found in subscription" }
+                                val existingGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
+                                if (existingGroupProfiles.isNotEmpty() &&
+                                    importedNodesEqual(existingGroupProfiles, fetched.parsed, ::decodeConfigOrNull)
+                                ) {
+                                    beforeCommit()
+                                    assertGroupUnchanged()
+                                    nodesReplaced = false
+                                    insertedCount = existingGroupProfiles.size
+                                    updatedProfiles = existingGroupProfiles
+                                    profileIdRemap = existingGroupProfiles.associate { it.id to it.id }
+                                } else {
+                                    nodesReplaced = true
+                                    replaceSubscriptionProfiles {
+                                        beforeCommit()
+                                        assertGroupUnchanged()
+                                        beforeChange()
+                                        val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
+                                        val oldIds = oldGroupProfiles.mapTo(HashSet()) { it.id }
+                                        oldGroupIdSet = oldIds
+                                        if (oldGroupProfiles.isNotEmpty()) {
+                                            db.trafficStatsDao().backfillNodeMetadataFromProfiles()
+                                        }
+                                        db.profileDao().deleteByGroup(currentGroup.id)
+                                        insertedCount = appendNodes(fetched.parsed, currentGroup.id).size
+                                        updatedProfiles = db.profileDao().getByGroup(currentGroup.id)
+                                        val profileIdMap = buildProfileIdRemap(oldGroupProfiles, updatedProfiles)
+                                        profileIdRemap = profileIdMap
+                                        if (profileIdMap.isNotEmpty()) {
+                                            remapNodeReferencesLocked(profileIdMap)
+                                        }
+                                        if (prevSelectedEntity != null && !prevSelectedWasInThisGroup) {
+                                            val cfg = decodeConfig(prevSelectedEntity)
+                                            val refs = buildList {
+                                                addAll(cfg.chainHops)
+                                                if (cfg.detourRef.isNotBlank()) add(cfg.detourRef)
+                                            }
+                                            activeChainOrDetourAffected = refs.any { ref ->
+                                                val pid = ref.trim().takeIf { it.startsWith("node:") }
+                                                    ?.removePrefix("node:")?.toLongOrNull()
+                                                pid != null && pid in oldIds
+                                            }
+                                        }
+                                        validateSubscriptionCandidate(currentGroup.id, profileIdRemap, activeChainOrDetourAffected)
+                                        beforeCommit()
+                                        val allLiveIds = db.profileDao().getAll().mapTo(HashSet()) { it.id }
+                                        val updatedIds = updatedProfiles.mapTo(HashSet()) { it.id }
+                                        ProfileReplacementResult(
+                                            remap = profileIdMap,
+                                            deletedProfileIds = oldIds - profileIdMap.keys,
+                                            confirmedKeepingIds = allLiveIds - updatedIds,
+                                            reservedNewIds = allLiveIds,
+                                            metadataByOldId = oldGroupProfiles.associate { it.id to (it.name to it.protocol) },
+                                        )
+                                    }
+                                    publishOverrideRemap(profileIdRemap)
+                                }
+                            }
                         }
 
                         val matchedRemembered = prevRememberedId?.let { profileIdRemap[it] }
@@ -1326,7 +1609,9 @@ class HacBoxRepository(
                             null
                         }
 
-                        if (matchedSelected != null || matchedRemembered != null) {
+                        if ((nodesReplaced || fullConfigArtifactsChanged || curSettings.selectedProfileId <= 0L) &&
+                            (matchedSelected != null || matchedRemembered != null)
+                        ) {
                             settings.update { cur ->
                                 val updatedMap = cur.lastProfileByGroup.toMutableMap()
                                 val newRememberedId = matchedSelected?.id ?: matchedRemembered?.id
@@ -1340,11 +1625,13 @@ class HacBoxRepository(
                                 )
                             }
                         }
-                        val postRefreshSettings = settings.current()
-                        repairDanglingNodePolicySelections(
-                            fallbackProfileId = postRefreshSettings.selectedProfileId,
-                            activeGroupId = postRefreshSettings.selectedGroupId,
-                        )
+                        if (nodesReplaced || fullConfigArtifactsChanged) {
+                            val postRefreshSettings = settings.current()
+                            repairDanglingNodePolicySelections(
+                                fallbackProfileId = postRefreshSettings.selectedProfileId,
+                                activeGroupId = postRefreshSettings.selectedGroupId,
+                            )
+                        }
 
                         // Re-read latest row right before updating so concurrent edits to name/autoUpdate/URL are never lost
                         val latestGroup = db.groupDao().getById(currentGroup.id) ?: currentGroup
@@ -1358,14 +1645,21 @@ class HacBoxRepository(
                                 lastUpdatedMs = System.currentTimeMillis(),
                             ),
                         )
-                        val activeChanged = activeChainOrDetourAffected || (
-                            prevSelectedWasInThisGroup && (
-                                appliedFullConfig ||
-                                    matchedSelected == null ||
-                                    matchedSelected.name != prevSelectedName ||
-                                    matchedSelected.configJson != prevSelectedConfigJson
-                                )
-                            )
+                        val activeChanged = shouldReloadAfterSubscriptionRefresh(
+                            settings = curSettings,
+                            refreshedGroupId = currentGroup.id,
+                            activeGroupId = preRemapScope.activeGroupId,
+                            nodesReplaced = nodesReplaced,
+                            fullConfigArtifactsChanged = fullConfigArtifactsChanged,
+                            activeChainOrDetourAffected = activeChainOrDetourAffected,
+                            prevSelectedWasInThisGroup = prevSelectedWasInThisGroup,
+                            prevSelectedEntity = prevSelectedEntity,
+                            matchedSelected = matchedSelected,
+                            oldGroupIdSet = oldGroupIdSet,
+                            activePolicyGroups = preRemapScope.activePolicyGroups,
+                            activeRoutingRules = preRemapScope.activeRoutingRules,
+                            activeFinalOutbound = preRemapScope.activeFinalOutbound,
+                        )
                         RefreshOutcome(
                             nodeCount = insertedCount,
                             activeOutboundChanged = activeChanged,
@@ -1425,6 +1719,32 @@ class HacBoxRepository(
         }
         groupsToDelete.forEach { lastAutoUpdateAttemptMs.remove(it.id) }
         return needsReload
+    }
+
+    data class PolicyGroupReorderResult(
+        val changed: Boolean,
+        val primaryChanged: Boolean,
+    )
+
+    suspend fun reorderPolicyGroups(
+        originGroupId: Long,
+        orderedIds: List<Long>,
+    ): PolicyGroupReorderResult = withContext(Dispatchers.IO) {
+        val scopeOrigin = originGroupId.coerceAtLeast(0L)
+        if (orderedIds.isEmpty()) return@withContext PolicyGroupReorderResult(false, false)
+        db.withTransaction {
+            val current = db.policyGroupDao().getByOriginGroup(scopeOrigin)
+            val plan = computePolicyGroupReorderPlan(current.map { it.id }, orderedIds)
+                ?: return@withTransaction PolicyGroupReorderResult(false, false)
+            val (finalOrder, primaryChanged) = plan
+            finalOrder.forEachIndexed { idx, id ->
+                db.policyGroupDao().updateOrder(id, idx)
+            }
+            PolicyGroupReorderResult(
+                changed = true,
+                primaryChanged = primaryChanged,
+            )
+        }
     }
 
     suspend fun reorderGroups(orderedIds: List<Long>) = withContext(Dispatchers.IO) {
@@ -1524,17 +1844,22 @@ class HacBoxRepository(
     suspend fun clearGroupLatencies(groupId: Long) =
         db.profileDao().clearLatencyByGroup(groupId)
 
-    suspend fun removeFailedInGroup(groupId: Long, testing: () -> Set<Long>): Boolean = removeNodes {
-        deleteFailedRows(groupId, testing())
+    suspend fun removeFailedInGroup(groupId: Long, testing: () -> Set<Long>): Boolean {
+        var keepId = -1L
+        return removeNodes(
+            beforeChange = { cur -> keepId = cur.selectedProfileId },
+        ) {
+            deleteFailedRows(groupId, testing(), keepId = keepId)
+        }
     }
 
-    internal suspend fun deleteFailedRows(groupId: Long, active: Set<Long>) {
+    internal suspend fun deleteFailedRows(groupId: Long, active: Set<Long>, keepId: Long = -1L) {
         if (active.isNotEmpty()) {
-            if (db.profileDao().getByGroup(groupId).any { it.latencyMs == 0 && it.id in active }) {
+            if (db.profileDao().getByGroup(groupId).any { it.latencyMs == 0 && it.id != keepId && it.id in active }) {
                 throw NodeRemovalBlocked.Retesting()
             }
         }
-        db.profileDao().deleteFailedInGroup(groupId)
+        db.profileDao().deleteFailedInGroup(groupId, keepId)
     }
 
     data class BatchExportResult(
@@ -1886,6 +2211,7 @@ class HacBoxRepository(
                 } else {
                     emptyList()
                 }
+                val smartDedupSigs = smartModeDedupSignatures(cur.smartMode, targetProfiles)
                 val buckets = LinkedHashMap<Triple<Long, String, String>, MutableList<ProxyProfileEntity>>()
                 for (entity in targetProfiles) {
                     val cfg = decodedConfigs[entity.id] ?: continue
@@ -1893,8 +2219,10 @@ class HacBoxRepository(
                     val dynSig = if (entity.id in protectedOverrideIds) {
                         "__override_protected_${entity.id}"
                     } else {
-                        nativeDynSigs?.get(entity.id)
+                        val baseSig = nativeDynSigs?.get(entity.id)
                             ?: dynamicFilterSignatureForProfile(entity, cfg, fallbackDynGroups)
+                        val smartSig = smartDedupSigs[entity.id].orEmpty()
+                        if (smartSig.isEmpty()) baseSig else "$baseSig$smartSig"
                     }
                     buckets.getOrPut(Triple(entity.groupId, fp, dynSig)) { mutableListOf() }.add(entity)
                 }
@@ -1930,10 +2258,22 @@ class HacBoxRepository(
 
                 remapped = map
                 removed = toDelete.size
+                db.trafficStatsDao().backfillNodeMetadataFromProfiles()
                 toDelete.forEach { db.profileDao().delete(it) }
                 db.trafficStatsDao().remapNodeHistory(map)
 
                 // Remap references in policy groups
+                val activeSubId = db.profileDao().getById(cur.selectedProfileId)?.groupId?.takeIf { it > 0L }
+                    ?: cur.selectedGroupId
+                val activePolicyOrigin = effectiveOriginGroupIdForSub(activeSubId)
+                val isDirectMode = cur.outboundMode == OutboundMode.DIRECT
+                val isRuleMode = cur.outboundMode == OutboundMode.RULE
+                val activeRoutingScopeIds = if (!isDirectMode && isRuleMode) {
+                    effectiveRoutingForGroup(activeSubId, cur.policyGroupsEnabled, cur.activeRoutingProfileId)
+                        .first.mapTo(HashSet()) { it.id }
+                } else {
+                    emptySet()
+                }
                 for (pg in allPolicyGroupEntities) {
                     val (nextSel, selChanged) = remapNodeRefString(pg.selected, map)
                     val parsedRefs = runCatching {
@@ -1949,11 +2289,16 @@ class HacBoxRepository(
                     if (selChanged || refsChanged) {
                         val nextRefsJson = if (refsChanged) json.encodeToString(dedupRefs.toList()) else pg.memberRefsJson
                         db.policyGroupDao().update(pg.copy(selected = nextSel, memberRefsJson = nextRefsJson))
-                        needsReload = true
+                        if (!isDirectMode && cur.policyGroupsEnabled && pg.originGroupId == activePolicyOrigin && selChanged) {
+                            needsReload = true
+                        }
                     }
                 }
 
-                if (remapGroupFinalOutbounds(map)) needsReload = true
+                val remappedFinalGroupIds = remapGroupFinalOutbounds(map)
+                if (!isDirectMode && isRuleMode && activeSubId in remappedFinalGroupIds) {
+                    needsReload = true
+                }
 
                 // Remap references in routing rules
                 val allRules = db.routingRuleDao().getAll()
@@ -1961,14 +2306,22 @@ class HacBoxRepository(
                     val (nextOb, obChanged) = remapNodeRefString(rule.outbound, map)
                     if (obChanged) {
                         db.routingRuleDao().update(rule.copy(outbound = nextOb))
-                        needsReload = true
+                        if (rule.id in activeRoutingScopeIds) {
+                            needsReload = true
+                        }
                     }
                 }
 
                 // Remap detourRef / chainHops in surviving profiles (skipping any undecodable rows)
                 val remaining = db.profileDao().getAll()
+                val remainingConfigs = remaining.associate { it.id to decodeConfigOrNull(it) }
+                val activeClosureIds = if (!isDirectMode && cur.selectedProfileId > 0L) {
+                    collectTransitiveNodeRefs(listOf(cur.selectedProfileId)) { remainingConfigs[it] }.first
+                } else {
+                    emptySet()
+                }
                 for (prof in remaining) {
-                    val cfg = decodeConfigOrNull(prof) ?: continue
+                    val cfg = remainingConfigs[prof.id] ?: continue
                     val (nextDetour, detourChanged) = remapNodeRefString(cfg.detourRef, map)
                     var hopsChanged = false
                     val nextHops = if (cfg.chainHops.isEmpty()) {
@@ -1983,43 +2336,74 @@ class HacBoxRepository(
                     if (detourChanged || hopsChanged) {
                         val updatedCfg = cfg.copy(detourRef = nextDetour, chainHops = nextHops)
                         db.profileDao().update(prof.copy(configJson = encodeConfig(updatedCfg)))
-                        needsReload = true
+                        if (!isDirectMode && (
+                                prof.id in activeClosureIds ||
+                                    (cur.smartMode.active && prof.groupId == cur.smartMode.activeGroupId) ||
+                                    cur.policyGroupsEnabled
+                                )
+                        ) {
+                            needsReload = true
+                        }
                     }
                 }
 
                 val mappedSel = map[cur.selectedProfileId]
                 if (mappedSel != null) {
                     nextSelectedId = mappedSel
-                    needsReload = true
+                    if (!isDirectMode) needsReload = true
                 } else if (cur.selectedProfileId > 0L && db.profileDao().getById(cur.selectedProfileId) == null) {
                     val fallback = db.profileDao().getByGroup(groupId).firstOrNull()
                         ?: db.profileDao().getAll().firstOrNull()
                     nextSelectedId = fallback?.id ?: -1L
                     nextGroupId = fallback?.groupId ?: cur.selectedGroupId
-                    needsReload = true
+                    if (!isDirectMode) needsReload = true
                 }
 
                 val updatedLastByGroup = cur.lastProfileByGroup.mapValues { (_, pid) -> map[pid] ?: pid }
                 val updatedOverrideJson = remapOverrideJson(cur.overrideJson, map)
                 val overrideChanged = updatedOverrideJson != cur.overrideJson
-                if (overrideChanged) {
+                if (overrideChanged && !isDirectMode && cur.policyGroupsEnabled) {
                     needsReload = true
                 }
+                val nextSmartMode = resolvePostDedupSmartMode(
+                    curSmartMode = cur.smartMode,
+                    nextGroupId = nextGroupId,
+                    nextSelectedId = nextSelectedId,
+                    remainingProfiles = remaining,
+                )
                 val next = cur.copy(
+                    smartMode = nextSmartMode,
                     selectedProfileId = nextSelectedId,
                     selectedGroupId = nextGroupId,
                     lastProfileByGroup = updatedLastByGroup,
                     overrideJson = updatedOverrideJson,
                 )
-                repairDanglingNodePolicySelections(nextSelectedId, nextGroupId)
+                val repairedOrigins = repairDanglingNodePolicySelections(nextSelectedId, nextGroupId)
+                if (!isDirectMode && cur.policyGroupsEnabled && activePolicyOrigin in repairedOrigins) {
+                    needsReload = true
+                }
+                if (!isDirectMode && next.smartMode != cur.smartMode) {
+                    needsReload = true
+                }
                 checkChange(next, removed)
                 if (next != cur) publish(next)
             }
 
             if (remapped.isNotEmpty()) {
                 nodeTrafficIds.remap(remapped)
-                if (cur.policyGroupsEnabled) {
-                    needsReload = true
+                if (cur.outboundMode != OutboundMode.DIRECT && CoreBridge.isRunning()) {
+                    val generation = CoreBridge.getCoreInstanceGen()
+                    val liveGroups = CoreBridge.getOutboundGroups()
+                    val deletedLiveActive = liveGroups.any { g ->
+                        parseNodeRefId(g.selected) in remapped ||
+                            parseNodeRefId(g.resolved) in remapped ||
+                            g.chain.any { parseNodeRefId(it) in remapped } ||
+                            ((g.type == "urltest" || g.type == "fallback") && g.all.any { parseNodeRefId(it) in remapped }) ||
+                            (cur.externalController.enabled && g.type == "selector" && g.all.any { parseNodeRefId(it) in remapped })
+                    }
+                    val tags = liveGroups.smartTagsToRemove(remapped.keys)
+                    needsReload = needsReload || deletedLiveActive ||
+                        (tags.isNotEmpty() && (cur.externalController.enabled || !CoreBridge.removeSmartCandidates(generation, tags)))
                 }
             }
             DeduplicateResult(removed = removed, needsReload = needsReload)
@@ -2119,6 +2503,14 @@ class HacBoxRepository(
     fun observeHasAnyTrafficHistory() =
         db.trafficStatsDao().observeHasAnyHistory()
 
+    private data class ProfileReplacementResult(
+        val remap: Map<Long, Long>,
+        val deletedProfileIds: Set<Long> = emptySet(),
+        val confirmedKeepingIds: Set<Long> = emptySet(),
+        val reservedNewIds: Set<Long> = emptySet(),
+        val metadataByOldId: Map<Long, Pair<String, String>> = emptyMap(),
+    )
+
     // A monitor may flush the old core's last batch after the subscription
     // commits. Serialize the handoff without exposing redirects on rollback.
     internal suspend fun restoreAgentConfiguration(
@@ -2131,29 +2523,57 @@ class HacBoxRepository(
         }
         // Traffic samples can arrive between the commit and the deferred live reload.
         replaceSubscriptionProfiles {
-            val current = getAllProfiles().groupBy { it.groupId }
+            val currentAll = getAllProfiles()
+            val current = currentAll.groupBy { it.groupId }
             val ids = mutableMapOf<Long, Long>()
             restored.groupBy { it.groupId }.forEach { (group, nodes) ->
                 ids.putAll(buildProfileIdRemap(current[group].orEmpty(), nodes))
             }
-            restore()
-            ids
-        }
-    }
-
-    private suspend fun replaceSubscriptionProfiles(replace: suspend () -> Map<Long, Long>) {
-        nodeTrafficMutex.withLock {
-            val remap = db.withTransaction {
-                val ids = replace()
-                db.trafficStatsDao().remapNodeHistory(ids)
-                ids
+            if (currentAll.isNotEmpty()) {
+                db.trafficStatsDao().backfillNodeMetadataFromProfiles()
             }
-            nodeTrafficIds.remap(remap)
+            restore()
+            val afterIds = getAllProfiles().mapTo(HashSet()) { it.id }
+            val oldIds = currentAll.mapTo(HashSet()) { it.id }
+            val keeping = ids.filter { (o, n) -> o == n }.keys
+            ProfileReplacementResult(
+                remap = ids,
+                deletedProfileIds = oldIds - ids.keys,
+                confirmedKeepingIds = keeping,
+                reservedNewIds = afterIds,
+                metadataByOldId = currentAll.associate { it.id to (it.name to it.protocol) },
+            )
         }
     }
 
-    suspend fun beginTrafficSession(activeId: Long, compiledIds: Collection<Long>) {
-        nodeTrafficMutex.withLock { nodeTrafficIds.beginSession(activeId, compiledIds) }
+    private suspend fun replaceSubscriptionProfiles(replace: suspend () -> ProfileReplacementResult) {
+        nodeTrafficMutex.withLock {
+            val reconcile = db.withTransaction {
+                val res = replace()
+                db.trafficStatsDao().reconcileNodeHistory(
+                    remap = res.remap,
+                    deletedProfileIds = res.deletedProfileIds,
+                    confirmedKeepingIds = res.confirmedKeepingIds,
+                    reservedNewIds = res.reservedNewIds,
+                    metadataByOldId = res.metadataByOldId,
+                    minAllocatedTombstoneId = nodeTrafficIds.minTombstoneId(),
+                )
+            }
+            if (reconcile.isNotEmpty) {
+                nodeTrafficIds.remap(reconcile.redirects, reconcile.tombstoneMetadata)
+            }
+        }
+    }
+
+    suspend fun currentTrafficRemapEpoch(): Long =
+        nodeTrafficMutex.withLock { nodeTrafficIds.currentEpoch() }
+
+    suspend fun beginTrafficSession(
+        capturedEpoch: Long,
+        activeId: Long,
+        compiledIds: Collection<Long>,
+    ) {
+        nodeTrafficMutex.withLock { nodeTrafficIds.beginSession(capturedEpoch, activeId, compiledIds) }
     }
 
     suspend fun recordAppTrafficDeltas(deltas: List<com.hacrubin.hacbox.data.model.AppTrafficDelta>) {
@@ -2164,15 +2584,14 @@ class HacBoxRepository(
         val dailyCutoff = now.toLocalDate().minusDays(89).format(fmt)
         val hourlyCutoff = now.toLocalDate().minusDays(6).format(fmt)
         nodeTrafficMutex.withLock {
+            val (resolvedDeltas, tombstoneMeta) = resolveTrafficDeltasForBatch(deltas, nodeTrafficIds)
             db.trafficStatsDao().recordBatch(
                 dayKey = dayKey,
                 hour = now.hour,
-                deltas = deltas.map { d ->
-                    val current = nodeTrafficIds.resolve(d.profileId)
-                    if (current == d.profileId) d else d.copy(profileId = current)
-                },
+                deltas = resolvedDeltas,
                 dailyCutoffDayKey = dailyCutoff,
                 hourlyCutoffDayKey = hourlyCutoff,
+                tombstoneMetadata = tombstoneMeta,
             )
         }
     }
@@ -2428,13 +2847,13 @@ class HacBoxRepository(
         }
     }
 
-    private suspend fun remapGroupFinalOutbounds(profileIdMap: Map<Long, Long>): Boolean {
-        var changed = false
+    private suspend fun remapGroupFinalOutbounds(profileIdMap: Map<Long, Long>): Set<Long> {
+        val changed = LinkedHashSet<Long>()
         db.groupDao().getAll().forEach { group ->
             val next = remapNodeRef(group.finalOutbound, profileIdMap)
             if (next != group.finalOutbound) {
                 db.groupDao().update(group.copy(finalOutbound = next))
-                changed = true
+                changed.add(group.id)
             }
         }
         return changed
@@ -2522,10 +2941,13 @@ class HacBoxRepository(
         }
     }
 
-    suspend fun deletePolicyGroup(id: Long) = withContext(Dispatchers.IO) {
+    suspend fun deletePolicyGroup(id: Long): Boolean = withContext(Dispatchers.IO) {
         db.policyGroupDao().deleteById(id)
         if (db.policyGroupDao().count() == 0) {
             settings.update { it.copy(policyGroupsEnabled = false) }
+            true
+        } else {
+            false
         }
     }
 
@@ -2554,7 +2976,7 @@ class HacBoxRepository(
                     val updated = template.bindRule(rule)
                     if (updated != rule) rules.update(updated)
                 }
-                publish(live.copy(policyGroupsEnabled = true))
+                publish(live.copy(policyGroupsEnabled = true, smartMode = live.smartMode.deselect()))
             }
         }
     }
@@ -2597,6 +3019,7 @@ class HacBoxRepository(
         val finalSettingsBuilder: (
             insertedGroupIds: List<Long>,
             insertedProfileByGroup: Map<Long, List<Long>>,
+            insertedProfiles: List<ProxyProfileEntity>,
             nodeRec: com.hacrubin.hacbox.data.sync.PreservedNodeReconciliation?,
             groupRec: com.hacrubin.hacbox.data.sync.PreservedGroupReconciliation?,
         ) -> Pair<AppSettings, String?>,
@@ -2648,6 +3071,8 @@ class HacBoxRepository(
         val insertedProfiles: List<ProxyProfileEntity>,
         val nodeRec: com.hacrubin.hacbox.data.sync.PreservedNodeReconciliation?,
         val groupRec: com.hacrubin.hacbox.data.sync.PreservedGroupReconciliation?,
+        val trafficReconcile: com.hacrubin.hacbox.data.db.NodeTrafficReconcileResult =
+            com.hacrubin.hacbox.data.db.NodeTrafficReconcileResult(),
     )
 
     private suspend fun applySelectiveSyncRowsLocked(
@@ -2699,6 +3124,9 @@ class HacBoxRepository(
         if (groupsAndProfiles != null) {
             previousProfiles = db.profileDao().getAll()
             previousGroups = db.groupDao().getAll()
+            if (previousProfiles.isNotEmpty()) {
+                db.trafficStatsDao().backfillNodeMetadataFromProfiles()
+            }
             val (groups, profiles) = groupsAndProfiles
             db.groupDao().deleteAll()
             val effectiveGroups = if (groups.isEmpty()) {
@@ -2889,6 +3317,20 @@ class HacBoxRepository(
                 }
             }
         }
+        val trafficReconcile = if (nodeRec != null) {
+            val confirmedKeepingIds = nodeRec.confirmed.filter { (oldId, newId) -> oldId == newId }.keys
+            val oldMeta = previousProfiles.associate { it.id to (it.name to it.protocol) }
+            db.trafficStatsDao().reconcileNodeHistory(
+                remap = nodeRec.remap,
+                deletedProfileIds = nodeRec.staleIds,
+                confirmedKeepingIds = confirmedKeepingIds,
+                reservedNewIds = nodeRec.validNewIds,
+                metadataByOldId = oldMeta,
+                minAllocatedTombstoneId = nodeTrafficIds.minTombstoneId(),
+            )
+        } else {
+            com.hacrubin.hacbox.data.db.NodeTrafficReconcileResult()
+        }
         return SelectiveRowsWriteResult(
             previousGroups = previousGroups,
             previousProfiles = previousProfiles,
@@ -2898,6 +3340,7 @@ class HacBoxRepository(
             insertedProfiles = insertedProfiles,
             nodeRec = nodeRec,
             groupRec = groupRec,
+            trafficReconcile = trafficReconcile,
         )
     }
 
@@ -2913,21 +3356,24 @@ class HacBoxRepository(
         prepareInTransaction: suspend (SyncDbSnapshot) -> SyncTransactionPlan,
         beforeSqlCommit: suspend (SyncCommitResult, SyncDbSnapshot) -> Unit = { _, _ -> },
     ): SyncCommitResult = withContext(Dispatchers.IO) {
-        db.withTransaction {
-            val liveSnap = readSyncSnapshotLocked()
-            val plan = prepareInTransaction(liveSnap)
-            val outcome = plan.outcome
-            val writeRes = applySelectiveSyncRowsLocked(
-                groupsAndProfiles = outcome.groupsAndProfiles,
-                rules = outcome.rules,
-                globalRulesOnly = outcome.globalRulesOnly,
-                restoredSubRuleGroupIds = outcome.restoredSubRuleGroupIds,
-                groupMetadataUpgrades = outcome.groupMetadataUpgrades,
-                policyGroups = outcome.policyGroups?.map(::encodePolicyGroup),
-                globalPolicyGroupsOnly = outcome.globalPolicyGroupsOnly,
-                routingProfiles = outcome.routingProfiles,
-                customRuleSets = plan.customRuleSets,
-            )
+        nodeTrafficMutex.withLock {
+            var trafficReconcile = com.hacrubin.hacbox.data.db.NodeTrafficReconcileResult()
+            val committed = db.withTransaction {
+                val liveSnap = readSyncSnapshotLocked()
+                val plan = prepareInTransaction(liveSnap)
+                val outcome = plan.outcome
+                val writeRes = applySelectiveSyncRowsLocked(
+                    groupsAndProfiles = outcome.groupsAndProfiles,
+                    rules = outcome.rules,
+                    globalRulesOnly = outcome.globalRulesOnly,
+                    restoredSubRuleGroupIds = outcome.restoredSubRuleGroupIds,
+                    groupMetadataUpgrades = outcome.groupMetadataUpgrades,
+                    policyGroups = outcome.policyGroups?.map(::encodePolicyGroup),
+                    globalPolicyGroupsOnly = outcome.globalPolicyGroupsOnly,
+                    routingProfiles = outcome.routingProfiles,
+                    customRuleSets = plan.customRuleSets,
+                )
+                trafficReconcile = writeRes.trafficReconcile
             // P1-03: Persist authoritative Room transaction commit marker inside the SAME transaction.
             db.syncTxDao().upsert(
                 com.hacrubin.hacbox.data.db.SyncTxStateEntity(
@@ -2940,6 +3386,7 @@ class HacBoxRepository(
             val (finalSettings, conflictWarning) = plan.finalSettingsBuilder(
                 writeRes.insertedGroupIds,
                 writeRes.insertedProfileByGroup,
+                writeRes.insertedProfiles,
                 writeRes.nodeRec,
                 writeRes.groupRec,
             )
@@ -3020,6 +3467,11 @@ class HacBoxRepository(
                 ).getOrThrow()
             }
             result
+            }
+            if (trafficReconcile.isNotEmpty) {
+                nodeTrafficIds.remap(trafficReconcile.redirects, trafficReconcile.tombstoneMetadata)
+            }
+            committed
         }
     }
 
@@ -3039,16 +3491,36 @@ class HacBoxRepository(
         if (groupsAndProfiles == null && rules == null && policyGroups == null && routingProfiles == null && customRuleSets == null) {
             return@withContext
         }
-        val writeRes = db.withTransaction {
-            applySelectiveSyncRowsLocked(
-                groupsAndProfiles = groupsAndProfiles,
-                rules = rules,
-                globalRulesOnly = globalRulesOnly,
-                policyGroups = policyGroups,
-                globalPolicyGroupsOnly = globalPolicyGroupsOnly,
-                routingProfiles = routingProfiles,
-                customRuleSets = customRuleSets,
-            )
+        val writeRes = if (groupsAndProfiles != null) {
+            nodeTrafficMutex.withLock {
+                val res = db.withTransaction {
+                    applySelectiveSyncRowsLocked(
+                        groupsAndProfiles = groupsAndProfiles,
+                        rules = rules,
+                        globalRulesOnly = globalRulesOnly,
+                        policyGroups = policyGroups,
+                        globalPolicyGroupsOnly = globalPolicyGroupsOnly,
+                        routingProfiles = routingProfiles,
+                        customRuleSets = customRuleSets,
+                    )
+                }
+                if (res.trafficReconcile.isNotEmpty) {
+                    nodeTrafficIds.remap(res.trafficReconcile.redirects, res.trafficReconcile.tombstoneMetadata)
+                }
+                res
+            }
+        } else {
+            db.withTransaction {
+                applySelectiveSyncRowsLocked(
+                    groupsAndProfiles = null,
+                    rules = rules,
+                    globalRulesOnly = globalRulesOnly,
+                    policyGroups = policyGroups,
+                    globalPolicyGroupsOnly = globalPolicyGroupsOnly,
+                    routingProfiles = routingProfiles,
+                    customRuleSets = customRuleSets,
+                )
+            }
         }
         if (groupsAndProfiles != null) {
             val nodeRec = writeRes.nodeRec
@@ -3061,6 +3533,7 @@ class HacBoxRepository(
                         groupRec = groupRec,
                         insertedGroupIds = writeRes.insertedGroupIds,
                         insertedProfileByGroup = writeRes.insertedProfileByGroup,
+                        insertedProfiles = writeRes.insertedProfiles,
                     )
                     // P1-03: Remap confirmed override node refs and drop stale/deleted node IDs.
                     nextSelected.copy(
@@ -3827,6 +4300,7 @@ class HacBoxRepository(
             val dependent = active?.takeIf { it.groupId != groupId && (checkDependencies || current.policyGroupsEnabled) }
             return listOfNotNull(incoming, dependent).map { profile ->
                 current.copy(
+                    smartMode = if (profile.groupId == current.smartMode.activeGroupId) current.smartMode else current.smartMode.deselect(),
                     selectedProfileId = profile.id,
                     selectedGroupId = profile.groupId,
                     outboundMode = OutboundMode.RULE,
@@ -4238,6 +4712,214 @@ class HacBoxRepository(
                 }
             }
             return remap
+        }
+
+        internal fun importedNodesEqual(
+            existing: List<ProxyProfileEntity>,
+            incoming: List<ParsedProxy>,
+            decodeConfig: (ProxyProfileEntity) -> ProxyConfig?,
+        ): Boolean {
+            if (existing.size != incoming.size) return false
+            val existingIds = existing.map { it.id }
+            for (i in existing.indices) {
+                val cur = existing[i]
+                val inc = incoming[i]
+                val expectedCfg = runCatching {
+                    val ref = inc.localDetourRef(existingIds)
+                    if (ref.isNotEmpty()) inc.config.copy(detourRef = ref) else inc.config
+                }.getOrElse { return false }
+                if (cur.name != inc.name ||
+                    cur.protocol != expectedCfg.protocol.name ||
+                    cur.server != expectedCfg.server ||
+                    cur.serverPort != expectedCfg.serverPort
+                ) {
+                    return false
+                }
+                val curCfg = decodeConfig(cur) ?: return false
+                if (curCfg != expectedCfg) return false
+            }
+            return true
+        }
+
+        internal fun profilesContentEqual(
+            existing: List<ProxyProfileEntity>,
+            incoming: List<ProxyProfileEntity>,
+            decodeConfig: (ProxyProfileEntity) -> ProxyConfig?,
+        ): Boolean {
+            if (existing.size != incoming.size) return false
+            for (i in existing.indices) {
+                val a = existing[i]
+                val b = incoming[i]
+                if (a.name != b.name ||
+                    a.protocol != b.protocol ||
+                    a.server != b.server ||
+                    a.serverPort != b.serverPort
+                ) {
+                    return false
+                }
+                val cfgA = decodeConfig(a)
+                val cfgB = decodeConfig(b)
+                if (cfgA != null && cfgB != null) {
+                    if (cfgA != cfgB) return false
+                } else if (a.configJson != b.configJson) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        internal fun fullConfigArtifactsEqual(
+            existingPGs: List<com.hacrubin.hacbox.data.model.PolicyGroupDto>,
+            incomingPGs: List<com.hacrubin.hacbox.data.model.PolicyGroupDto>,
+            existingRules: List<RoutingRuleEntity>,
+            incomingRules: List<RoutingRuleEntity>,
+            existingHosts: String,
+            incomingHosts: String,
+            existingFinal: String,
+            incomingFinal: String,
+        ): Boolean {
+            if (existingHosts.trim() != incomingHosts.trim()) return false
+            if (existingFinal.trim() != incomingFinal.trim()) return false
+            if (existingPGs.size != incomingPGs.size || existingRules.size != incomingRules.size) return false
+            for (i in existingPGs.indices) {
+                val a = existingPGs[i]
+                val b = incomingPGs[i]
+                if (a.tag != b.tag ||
+                    a.type != b.type ||
+                    a.memberRefs != b.memberRefs ||
+                    a.sourceGroupIds != b.sourceGroupIds ||
+                    a.includeAllNodes != b.includeAllNodes ||
+                    a.includeRegex != b.includeRegex ||
+                    a.excludeRegex != b.excludeRegex ||
+                    a.url != b.url ||
+                    a.intervalSec != b.intervalSec ||
+                    a.toleranceMs != b.toleranceMs ||
+                    a.idleTimeoutSec != b.idleTimeoutSec ||
+                    a.interruptExistConnections != b.interruptExistConnections ||
+                    a.hidden != b.hidden
+                ) {
+                    return false
+                }
+            }
+            for (i in existingRules.indices) {
+                val a = existingRules[i].copy(id = 0L, orderIndex = 0, originGroupId = 0L, profileId = "")
+                val b = incomingRules[i].copy(id = 0L, orderIndex = 0, originGroupId = 0L, profileId = "")
+                if (a != b) return false
+            }
+            return true
+        }
+
+        internal data class RefreshReloadScopeSnapshot(
+            val activeGroupId: Long,
+            val activePolicyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto>,
+            val activeRoutingRules: List<RoutingRuleEntity>,
+            val activeFinalOutbound: String,
+        )
+
+        internal suspend fun <T> withPreRemapRefreshScope(
+            settings: AppSettings,
+            activeGroupId: Long,
+            readPolicyGroups: suspend (Long) -> List<com.hacrubin.hacbox.data.model.PolicyGroupDto>,
+            readRouting: suspend (Long) -> Pair<List<RoutingRuleEntity>, String>,
+            applyRefresh: suspend () -> T,
+        ): Pair<RefreshReloadScopeSnapshot, T> {
+            val activePolicyGroups = if (settings.outboundMode != OutboundMode.DIRECT && settings.policyGroupsEnabled) {
+                readPolicyGroups(activeGroupId)
+            } else {
+                emptyList()
+            }
+            val (activeRules, activeFinal) = if (settings.outboundMode == OutboundMode.RULE) {
+                readRouting(activeGroupId)
+            } else {
+                emptyList<RoutingRuleEntity>() to ""
+            }
+            val snapshot = RefreshReloadScopeSnapshot(
+                activeGroupId = activeGroupId,
+                activePolicyGroups = activePolicyGroups,
+                activeRoutingRules = activeRules,
+                activeFinalOutbound = activeFinal,
+            )
+            return snapshot to applyRefresh()
+        }
+
+        internal fun resolveTrafficDeltasForBatch(
+            deltas: List<com.hacrubin.hacbox.data.model.AppTrafficDelta>,
+            nodeTrafficIds: NodeTrafficIds,
+        ): Pair<List<com.hacrubin.hacbox.data.model.AppTrafficDelta>, Map<Long, Pair<String, String>>> {
+            val tombstoneMeta = LinkedHashMap<Long, Pair<String, String>>()
+            val resolved = deltas.map { d ->
+                val current = nodeTrafficIds.resolve(d.profileId)
+                if (current < 0L && current !in tombstoneMeta) {
+                    nodeTrafficIds.tombstoneMetadata(current)?.let { tombstoneMeta[current] = it }
+                }
+                if (current == d.profileId) d else d.copy(profileId = current)
+            }
+            return resolved to tombstoneMeta
+        }
+
+        internal fun shouldReloadAfterSubscriptionRefresh(
+            settings: AppSettings,
+            refreshedGroupId: Long,
+            activeGroupId: Long,
+            nodesReplaced: Boolean,
+            fullConfigArtifactsChanged: Boolean,
+            activeChainOrDetourAffected: Boolean,
+            prevSelectedWasInThisGroup: Boolean,
+            prevSelectedEntity: ProxyProfileEntity?,
+            matchedSelected: ProxyProfileEntity?,
+            oldGroupIdSet: Set<Long>,
+            activePolicyGroups: List<com.hacrubin.hacbox.data.model.PolicyGroupDto>,
+            activeRoutingRules: List<RoutingRuleEntity> = emptyList(),
+            activeFinalOutbound: String = "",
+        ): Boolean {
+            if (settings.outboundMode == OutboundMode.DIRECT) return false
+            if (!nodesReplaced && !fullConfigArtifactsChanged) return false
+            if (activeChainOrDetourAffected) return true
+            if (settings.smartMode.forGroup(refreshedGroupId, settings.policyGroupsEnabled) != null) return true
+            if (fullConfigArtifactsChanged && refreshedGroupId == activeGroupId) return true
+
+            if (nodesReplaced && settings.outboundMode == OutboundMode.RULE && oldGroupIdSet.isNotEmpty()) {
+                val finalId = parseNodeRefId(activeFinalOutbound)
+                if (finalId != null && finalId in oldGroupIdSet) return true
+                if (activeRoutingRules.any { r ->
+                        r.enabled && parseNodeRefId(r.outbound)?.let { it in oldGroupIdSet } == true
+                    }
+                ) {
+                    return true
+                }
+            }
+
+            if (settings.policyGroupsEnabled) {
+                if (refreshedGroupId == activeGroupId) return true
+                val touchesPolicyScope = activePolicyGroups.any { pg ->
+                    (pg.includeAllNodes && pg.sourceGroupIds.isEmpty()) ||
+                        refreshedGroupId in pg.sourceGroupIds ||
+                        (-1L in pg.sourceGroupIds && refreshedGroupId == activeGroupId) ||
+                        (nodesReplaced && oldGroupIdSet.isNotEmpty() && (
+                            parseNodeRefId(pg.selected)?.let { it in oldGroupIdSet } == true ||
+                                pg.memberRefs.any { ref -> parseNodeRefId(ref)?.let { it in oldGroupIdSet } == true }
+                            ))
+                }
+                if (touchesPolicyScope) return true
+                if (nodesReplaced && oldGroupIdSet.isNotEmpty() && settings.overrideJson.isNotBlank()) {
+                    var overrideTouched = false
+                    forEachOverrideNode(settings.overrideJson) { id ->
+                        if (id in oldGroupIdSet) overrideTouched = true
+                    }
+                    if (overrideTouched) return true
+                    if (unparseableOverrideProtectedNodeIds(settings.overrideJson).any { it in oldGroupIdSet }) {
+                        return true
+                    }
+                }
+            }
+
+            if (prevSelectedWasInThisGroup) {
+                if (matchedSelected == null) return true
+                if (nodesReplaced && matchedSelected.id != prevSelectedEntity?.id) return true
+                if (settings.externalController.enabled && matchedSelected.name != prevSelectedEntity?.name) return true
+                if (matchedSelected.configJson != prevSelectedEntity?.configJson) return true
+            }
+            return false
         }
     }
 }

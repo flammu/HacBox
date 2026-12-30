@@ -209,6 +209,14 @@ pub fn resolve_egress_route(snap: &StateSnapshot, wanted_group: &str) -> EgressR
 
     let active_leaf = if !use_proxy {
         "direct".to_string()
+    } else if let Some(smart) = runtime_groups
+        .iter()
+        .find(|g| g.group_type == "smart" && g.tag == "proxy")
+    {
+        format!(
+            "smart:{}:{}",
+            snap.settings.smart_mode.active_group_id, smart.resolved
+        )
     } else if let Some(g) = matched_runtime {
         format!("{}->{}", g.selected, g.resolved)
     } else if !target_group_tag.is_empty() {
@@ -1338,11 +1346,19 @@ impl RuntimeController {
             let guard = self.latest_snapshot.lock().unwrap();
             guard.as_ref().is_some_and(|prev| {
                 prev.status.state == CoreState::Running
-                    && !prev.settings.outbound_mode.eq_ignore_ascii_case("DIRECT")
+                    && !prev
+                        .settings
+                        .outbound_mode
+                        .trim()
+                        .eq_ignore_ascii_case("DIRECT")
             })
         };
-        let now_proxy_ready =
-            running && !snap.settings.outbound_mode.eq_ignore_ascii_case("DIRECT");
+        let now_proxy_ready = running
+            && !snap
+                .settings
+                .outbound_mode
+                .trim()
+                .eq_ignore_ascii_case("DIRECT");
 
         *self.latest_snapshot.lock().unwrap() = Some(snap.clone());
         self.tray.update_from_core(&snap);
@@ -1510,6 +1526,27 @@ impl RuntimeController {
                             self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
                         }
                     });
+            }
+            CoreEvent::RuntimeGroups(groups) => {
+                let snap = {
+                    let mut guard = self.latest_snapshot.lock().unwrap();
+                    let Some(snap) = guard.as_mut() else { return };
+                    if snap.status.state != CoreState::Running || !snap.settings.smart_mode.active {
+                        return;
+                    }
+                    snap.runtime_groups = Some(groups.clone());
+                    snap.clone()
+                };
+                self.tray.update_from_core(&snap);
+                let trigger = self.egress_core.lock().unwrap().on_snapshot(&snap);
+                if let Some(trig) = trigger {
+                    self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
+                }
+                self.app_handle.update(move |st, _| {
+                    if st.is_running() && st.smart_active() {
+                        st.set_runtime_groups(groups);
+                    }
+                });
             }
             CoreEvent::Stats(stats) => {
                 // Always update bound `LiveText` handles (Sidebar speed + Tools Hub active
@@ -1999,6 +2036,14 @@ impl RuntimeController {
             }
 
             // Nodes & Groups
+            AppCommand::SelectSmart(group_id) => match self.core.smart_select(group_id) {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => self.toast(ToastTone::Error, e.to_string()),
+            },
+            AppCommand::SmartAction { reset } => match self.core.smart_action(reset) {
+                Ok(snap) => self.publish_snapshot(snap),
+                Err(e) => self.toast(ToastTone::Error, e.to_string()),
+            },
             AppCommand::SelectNode(id) => match self.core.profile_select(id) {
                 Ok(snap) => self.publish_snapshot(snap),
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
@@ -5367,6 +5412,26 @@ mod tests {
             is_direct,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn smart_changes_the_exit_cache_identity() {
+        let mut snap = make_snap(CoreState::Running, "RULE", false, 1);
+        let ordinary = resolve_egress_route(&snap, "");
+        snap.settings.smart_mode.active = true;
+        snap.settings.smart_mode.active_group_id = 42;
+        snap.runtime_groups = Some(vec![OutboundGroupSnapshot {
+            group_type: "smart".into(),
+            tag: "proxy".into(),
+            resolved: "node_1".into(),
+            ..Default::default()
+        }]);
+        let first = resolve_egress_route(&snap, "");
+        assert_ne!(ordinary.route_sig, first.route_sig);
+        snap.runtime_groups.as_mut().unwrap()[0].resolved = "node_2".into();
+        assert_ne!(resolve_egress_route(&snap, "").route_sig, first.route_sig);
+        let legacy: AppSettings = serde_json::from_str(r#"{"smartMode":null}"#).unwrap();
+        assert_eq!(legacy.smart_mode, Default::default());
     }
 
     #[test]

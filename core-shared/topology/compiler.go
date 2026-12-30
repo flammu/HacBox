@@ -212,16 +212,17 @@ type PolicyGroupInput struct {
 // CompileRequest carries all inputs needed to compile outbounds, WireGuard endpoints,
 // per-node DNS resolvers, policy groups, chain expansions, and routing rule outbound mappings.
 type CompileRequest struct {
-	ActiveProfileID      int64              `json:"activeProfileId"`
-	ActiveGroupID        int64              `json:"activeGroupId"`
-	Profiles             []ProfileInput     `json:"profiles"`
-	PolicyGroups         []PolicyGroupInput `json:"policyGroups,omitempty"`
-	AllPolicyGroups      []PolicyGroupInput `json:"allPolicyGroups,omitempty"`
-	PolicyGroupsEnabled  bool               `json:"policyGroupsEnabled"`
-	RuleOutbounds        []string           `json:"ruleOutbounds,omitempty"`
-	ServerDomainStrategy string             `json:"serverDomainStrategy,omitempty"`
-	DefaultUrlTestUrl    string             `json:"defaultUrlTestUrl,omitempty"`
-	OutboundMode         string             `json:"outboundMode"` // RULE | GLOBAL | DIRECT
+	Smart                *SmartCompileConfig `json:"smart,omitempty"`
+	ActiveProfileID      int64               `json:"activeProfileId"`
+	ActiveGroupID        int64               `json:"activeGroupId"`
+	Profiles             []ProfileInput      `json:"profiles"`
+	PolicyGroups         []PolicyGroupInput  `json:"policyGroups,omitempty"`
+	AllPolicyGroups      []PolicyGroupInput  `json:"allPolicyGroups,omitempty"`
+	PolicyGroupsEnabled  bool                `json:"policyGroupsEnabled"`
+	RuleOutbounds        []string            `json:"ruleOutbounds,omitempty"`
+	ServerDomainStrategy string              `json:"serverDomainStrategy,omitempty"`
+	DefaultUrlTestUrl    string              `json:"defaultUrlTestUrl,omitempty"`
+	OutboundMode         string              `json:"outboundMode"` // RULE | GLOBAL | DIRECT
 }
 
 // CompileResult is the unified output consumed identically by libcore (Android) and core-daemon (Desktop).
@@ -475,13 +476,24 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 	st := newCompilerState(req)
 	multi := req.PolicyGroupsEnabled && len(st.orderedGroups) > 0
 	if !multi {
-		active, ok := st.profilesByID[req.ActiveProfileID]
-		if !ok {
-			return nil, fmt.Errorf("active profile %d not found", req.ActiveProfileID)
-		}
-		// Compile active profile directly under canonical tag "proxy" for 100% single-node parity.
-		if err := st.compileProfileAsTag(active, "proxy", "", nil); err != nil {
-			return nil, err
+		smart := !req.PolicyGroupsEnabled && req.Smart != nil && req.Smart.Enabled
+		var active ProfileInput
+		if smart {
+			if req.ActiveGroupID <= 0 || req.Smart.ActiveGroupID > 0 && req.Smart.ActiveGroupID != req.ActiveGroupID {
+				return nil, fmt.Errorf("smart: invalid active group")
+			}
+			if err := st.compileSmart(*req.Smart); err != nil {
+				return nil, err
+			}
+		} else {
+			var ok bool
+			active, ok = st.profilesByID[req.ActiveProfileID]
+			if !ok {
+				return nil, fmt.Errorf("active profile %d not found", req.ActiveProfileID)
+			}
+			if err := st.compileProfileAsTag(active, "proxy", "", nil); err != nil {
+				return nil, err
+			}
 		}
 		// Also emit any explicit node:<id> targets referenced by enabled routing rules!
 		for _, rawOb := range req.RuleOutbounds {
@@ -497,7 +509,7 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 				continue
 			}
 			if pid, isNodeRef := parseNodeRef(target); isNodeRef {
-				if pid == active.ID {
+				if !smart && pid == active.ID {
 					res.RuleOutboundMap[rawOb] = "proxy"
 				} else if p, exists := st.profilesByID[pid]; exists && !isCustomProtocol(p) {
 					tag, err := st.compileProfileCanonical(p, nil)
@@ -1757,6 +1769,11 @@ func (st *compilerState) compileProfileAsTag(
 		} else {
 			ep = BuildOpenVPNEndpoint(p.Config, outTag, detourTag)
 		}
+		if cfg := st.req.Smart; cfg != nil && cfg.Enabled && !st.req.PolicyGroupsEnabled {
+			if err := validateSmartEndpoint(p.Config, ep); err != nil {
+				return err
+			}
+		}
 		if dnsTag != "" && detourTag == "" {
 			if st.req.ServerDomainStrategy != "" {
 				ep["domain_resolver"] = map[string]any{
@@ -1778,6 +1795,16 @@ func (st *compilerState) compileProfileAsTag(
 			}
 		}
 		ob := BuildProxyOutbound(p.Config, proto, outTag, dnsTag, st.req.ServerDomainStrategy, detourTag)
+		if cfg := st.req.Smart; cfg != nil && cfg.Enabled && !st.req.PolicyGroupsEnabled {
+			// Check the emitted endpoint: SSH and MASQUE supply defaults,
+			// Hysteria can discover its peer or use a list of hopping ports,
+			// and Mieru can use a port_range instead of server_port.
+			port, _ := ob["server_port"].(int)
+			invalidAddress := strings.TrimSpace(p.Config.Server) == "" || ob["server_ports"] == nil && ob["port_range"] == nil && (port < 1 || port > 65535)
+			if ob["type"] == "direct" || detourTag == "" && ob["realm"] == nil && invalidAddress {
+				return fmt.Errorf("smart: invalid proxy node %d", p.ID)
+			}
+		}
 		st.outbounds = append(st.outbounds, ob)
 	}
 	st.emittedTags[outTag] = true

@@ -109,11 +109,18 @@ object BatteryOptimizationHelper {
         if (xiaomiDevice) {
             add(LaunchTarget.XIAOMI_POWERKEEPER)
         }
-        if (!currentlyIgnored) {
+        if (currentlyIgnored) {
+            // Android provides no public API to revoke battery exemption. Launch the system
+            // Battery Optimization / App Battery Usage list first (works on ColorOS V17 where
+            // App Info Power management only toggles OEM background freeze and does not revoke
+            // Doze whitelist, as well as AOSP/Pixel/OneUI), with App Info as fallback.
+            add(LaunchTarget.OPTIMIZATION_LIST)
+            add(LaunchTarget.APP_DETAILS)
+        } else {
             add(LaunchTarget.REQUEST_EXEMPTION_DIALOG)
+            add(LaunchTarget.OPTIMIZATION_LIST)
+            add(LaunchTarget.APP_DETAILS)
         }
-        add(LaunchTarget.OPTIMIZATION_LIST)
-        add(LaunchTarget.APP_DETAILS)
     }
 
     @SuppressLint("BatteryLife")

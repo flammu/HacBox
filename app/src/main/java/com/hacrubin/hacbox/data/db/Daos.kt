@@ -103,8 +103,8 @@ interface ProxyProfileDao {
     @Query("UPDATE proxy_profiles SET latencyMs = -1 WHERE groupId = :groupId")
     suspend fun clearLatencyByGroup(groupId: Long)
 
-    @Query("DELETE FROM proxy_profiles WHERE groupId = :groupId AND latencyMs = 0")
-    suspend fun deleteFailedInGroup(groupId: Long)
+    @Query("DELETE FROM proxy_profiles WHERE groupId = :groupId AND latencyMs = 0 AND id != :keepId")
+    suspend fun deleteFailedInGroup(groupId: Long, keepId: Long = -1L)
 
     @Query("UPDATE proxy_profiles SET uplinkBytes = uplinkBytes + :up, downlinkBytes = downlinkBytes + :down WHERE id = :id")
     suspend fun addTraffic(id: Long, up: Long, down: Long)
@@ -218,16 +218,193 @@ interface PolicyGroupDao {
     suspend fun count(): Int
 }
 
+data class NodeProfileMetadataRow(
+    val id: Long,
+    val name: String,
+    val protocol: String,
+)
+
+internal data class NodeTrafficReconcilePlan(
+    val deleteProfileIds: Set<Long>,
+    val rewrittenRows: List<NodeTrafficDailyEntity>,
+    val redirects: Map<Long, Long>,
+    val tombstoneMetadata: Map<Long, Pair<String, String>> = emptyMap(),
+)
+
+data class NodeTrafficReconcileResult(
+    val redirects: Map<Long, Long> = emptyMap(),
+    val tombstoneMetadata: Map<Long, Pair<String, String>> = emptyMap(),
+) {
+    val isNotEmpty: Boolean
+        get() = redirects.isNotEmpty() || tombstoneMetadata.isNotEmpty()
+}
+
+internal fun planNodeTrafficReconciliation(
+    positiveRows: List<NodeTrafficDailyEntity>,
+    minExistingProfileId: Long,
+    remap: Map<Long, Long>,
+    deletedProfileIds: Set<Long>,
+    confirmedKeepingIds: Set<Long>,
+    reservedNewIds: Set<Long>,
+    metadataByOldId: Map<Long, Pair<String, String>> = emptyMap(),
+): NodeTrafficReconcilePlan {
+    val cleanRemap = remap.filter { (old, new) -> old > 0L && new > 0L && old != new }
+    val occupiedTargets = HashSet<Long>(reservedNewIds.size + cleanRemap.size).apply {
+        addAll(reservedNewIds)
+        addAll(cleanRemap.values)
+    }
+    var nextTombstone = minOf(0L, minExistingProfileId) - 1L
+    val tombstoneByOldId = LinkedHashMap<Long, Long>()
+    val positiveIdsPresent = positiveRows.asSequence()
+        .map { it.profileId }
+        .filter { it > 0L }
+        .distinct()
+        .sorted()
+        .toList()
+
+    val targetByOldId = LinkedHashMap<Long, Long>()
+    for (pid in positiveIdsPresent) {
+        when {
+            pid in cleanRemap -> targetByOldId[pid] = cleanRemap.getValue(pid)
+            pid in confirmedKeepingIds -> Unit
+            pid in deletedProfileIds -> {
+                val tomb = tombstoneByOldId.getOrPut(pid) { nextTombstone-- }
+                targetByOldId[pid] = tomb
+            }
+            pid in occupiedTargets -> {
+                // Legacy pre-fix orphan whose positive ID collides with a newly synced or remapped ID.
+                val tomb = tombstoneByOldId.getOrPut(pid) { nextTombstone-- }
+                targetByOldId[pid] = tomb
+            }
+        }
+    }
+
+    // Allocate negative tombstone redirects for ALL deleted profiles even when no persisted
+    // node_traffic_daily row exists yet (<60s / <1 MiB), so late final-flush deltas land on
+    // a dedicated negative tombstone with preserved metadata without writing 0-byte rows.
+    for (pid in deletedProfileIds.asSequence().filter { it > 0L }.sorted()) {
+        if (pid !in cleanRemap && pid !in confirmedKeepingIds && pid !in tombstoneByOldId) {
+            tombstoneByOldId[pid] = nextTombstone--
+        }
+    }
+
+    val rowMetaByOldId = HashMap<Long, Pair<String, String>>()
+    if (tombstoneByOldId.isNotEmpty() && positiveRows.isNotEmpty()) {
+        for (row in positiveRows.sortedBy { it.dayKey }) {
+            if (row.profileId !in tombstoneByOldId) continue
+            val prev = rowMetaByOldId[row.profileId]
+            val name = row.profileName.ifBlank { prev?.first.orEmpty() }
+            val proto = row.protocol.ifBlank { prev?.second.orEmpty() }
+            if (name.isNotBlank() || proto.isNotBlank()) {
+                rowMetaByOldId[row.profileId] = name to proto
+            }
+        }
+    }
+
+    val tombstoneMetadata = LinkedHashMap<Long, Pair<String, String>>(tombstoneByOldId.size)
+    for ((oldId, tombId) in tombstoneByOldId) {
+        val primary = metadataByOldId[oldId]
+        val fromRows = rowMetaByOldId[oldId]
+        val resolvedName = primary?.first.orEmpty().ifBlank { fromRows?.first.orEmpty() }
+        val resolvedProtocol = primary?.second.orEmpty().ifBlank { fromRows?.second.orEmpty() }
+        if (resolvedName.isNotBlank() || resolvedProtocol.isNotBlank()) {
+            tombstoneMetadata[tombId] = resolvedName to resolvedProtocol
+        }
+    }
+
+    val redirects = LinkedHashMap<Long, Long>(cleanRemap.size + tombstoneByOldId.size).apply {
+        putAll(cleanRemap)
+        putAll(tombstoneByOldId)
+    }
+
+    if (targetByOldId.isEmpty()) {
+        return NodeTrafficReconcilePlan(
+            deleteProfileIds = emptySet(),
+            rewrittenRows = emptyList(),
+            redirects = redirects,
+            tombstoneMetadata = tombstoneMetadata,
+        )
+    }
+
+    val rewritten = ArrayList<NodeTrafficDailyEntity>(positiveRows.size)
+    for (row in positiveRows) {
+        val targetId = targetByOldId[row.profileId] ?: continue
+        val fallbackMeta = metadataByOldId[row.profileId]
+        val resolvedName = row.profileName.ifBlank { fallbackMeta?.first.orEmpty() }
+        val resolvedProtocol = row.protocol.ifBlank { fallbackMeta?.second.orEmpty() }
+        rewritten += NodeTrafficDailyEntity(
+            dayKey = row.dayKey,
+            profileId = targetId,
+            uplinkBytes = row.uplinkBytes,
+            downlinkBytes = row.downlinkBytes,
+            profileName = resolvedName,
+            protocol = resolvedProtocol,
+        )
+    }
+
+    return NodeTrafficReconcilePlan(
+        deleteProfileIds = targetByOldId.keys,
+        rewrittenRows = rewritten,
+        redirects = redirects,
+        tombstoneMetadata = tombstoneMetadata,
+    )
+}
+
 @Dao
 interface TrafficStatsDao {
     @Query("SELECT * FROM node_traffic_daily WHERE dayKey >= :sinceDayKey ORDER BY dayKey ASC")
     fun observeNodesSince(sinceDayKey: String): Flow<List<NodeTrafficDailyEntity>>
 
+    @Query("SELECT id, name, protocol FROM proxy_profiles WHERE id IN (:ids)")
+    suspend fun getProfileMetadataByIds(ids: List<Long>): List<NodeProfileMetadataRow>
+
+    @Query("SELECT * FROM node_traffic_daily WHERE profileId > 0")
+    suspend fun getAllPositiveNodeHistory(): List<NodeTrafficDailyEntity>
+
+    @Query("SELECT COALESCE(MIN(profileId), 0) FROM node_traffic_daily")
+    suspend fun getMinNodeProfileId(): Long
+
     @Query(
-        "UPDATE node_traffic_daily SET uplinkBytes = uplinkBytes + :up, downlinkBytes = downlinkBytes + :down " +
+        "UPDATE node_traffic_daily SET " +
+            "profileName = COALESCE(NULLIF((SELECT p.name FROM proxy_profiles p WHERE p.id = node_traffic_daily.profileId), ''), profileName), " +
+            "protocol = COALESCE(NULLIF((SELECT p.protocol FROM proxy_profiles p WHERE p.id = node_traffic_daily.profileId), ''), protocol) " +
+            "WHERE profileId > 0 AND EXISTS (SELECT 1 FROM proxy_profiles p WHERE p.id = node_traffic_daily.profileId)",
+    )
+    suspend fun backfillNodeMetadataFromProfiles()
+
+    @Query(
+        "UPDATE node_traffic_daily SET " +
+            "uplinkBytes = uplinkBytes + :up, " +
+            "downlinkBytes = downlinkBytes + :down, " +
+            "profileName = CASE WHEN :profileName != '' THEN :profileName ELSE profileName END, " +
+            "protocol = CASE WHEN :protocol != '' THEN :protocol ELSE protocol END " +
             "WHERE dayKey = :dayKey AND profileId = :profileId",
     )
-    suspend fun addNodeIfExists(dayKey: String, profileId: Long, up: Long, down: Long): Int
+    suspend fun addNodeIfExists(
+        dayKey: String,
+        profileId: Long,
+        up: Long,
+        down: Long,
+        profileName: String = "",
+        protocol: String = "",
+    ): Int
+
+    @Query(
+        "UPDATE node_traffic_daily SET " +
+            "uplinkBytes = uplinkBytes + :up, " +
+            "downlinkBytes = downlinkBytes + :down, " +
+            "profileName = CASE WHEN profileName = '' AND :profileName != '' THEN :profileName ELSE profileName END, " +
+            "protocol = CASE WHEN protocol = '' AND :protocol != '' THEN :protocol ELSE protocol END " +
+            "WHERE dayKey = :dayKey AND profileId = :profileId",
+    )
+    suspend fun mergeNodeIfExists(
+        dayKey: String,
+        profileId: Long,
+        up: Long,
+        down: Long,
+        profileName: String = "",
+        protocol: String = "",
+    ): Int
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertNodeIgnore(entity: NodeTrafficDailyEntity): Long
@@ -238,8 +415,48 @@ interface TrafficStatsDao {
     @Query("DELETE FROM node_traffic_daily WHERE profileId IN (:ids)")
     suspend fun deleteNodeHistory(ids: List<Long>)
 
-    // Called inside the profile replacement transaction. Only matched local
-    // IDs move, so removed nodes keep their history without inheriting a name.
+    // Called inside profile replacement / dedup / CloudSync transactions.
+    // Remaps surviving nodes, archives deleted or colliding positive IDs onto unique
+    // negative tombstones preserving their (profileName, protocol) snapshots, and returns
+    // the full oldId -> newOrTombstoneId redirect map for NodeTrafficIds.
+    suspend fun reconcileNodeHistory(
+        remap: Map<Long, Long>,
+        deletedProfileIds: Set<Long> = emptySet(),
+        confirmedKeepingIds: Set<Long> = emptySet(),
+        reservedNewIds: Set<Long> = emptySet(),
+        metadataByOldId: Map<Long, Pair<String, String>> = emptyMap(),
+        minAllocatedTombstoneId: Long = 0L,
+    ): NodeTrafficReconcileResult {
+        val positiveRows = getAllPositiveNodeHistory()
+        val minId = minOf(getMinNodeProfileId(), minAllocatedTombstoneId)
+        val plan = planNodeTrafficReconciliation(
+            positiveRows = positiveRows,
+            minExistingProfileId = minId,
+            remap = remap,
+            deletedProfileIds = deletedProfileIds,
+            confirmedKeepingIds = confirmedKeepingIds,
+            reservedNewIds = reservedNewIds,
+            metadataByOldId = metadataByOldId,
+        )
+        if (plan.deleteProfileIds.isNotEmpty()) {
+            plan.deleteProfileIds.toList().chunked(900).forEach { deleteNodeHistory(it) }
+            plan.rewrittenRows.forEach { row ->
+                mergeNodeTraffic(
+                    dayKey = row.dayKey,
+                    profileId = row.profileId,
+                    up = row.uplinkBytes,
+                    down = row.downlinkBytes,
+                    profileName = row.profileName,
+                    protocol = row.protocol,
+                )
+            }
+        }
+        return NodeTrafficReconcileResult(
+            redirects = plan.redirects,
+            tombstoneMetadata = plan.tombstoneMetadata,
+        )
+    }
+
     suspend fun remapNodeHistory(remap: Map<Long, Long>) {
         val moved = remap.filter { (old, new) -> old > 0L && new > 0L && old != new }
         val chunks = moved.keys.chunked(900)
@@ -247,14 +464,46 @@ interface TrafficStatsDao {
         if (rows.isEmpty()) return
         chunks.forEach { deleteNodeHistory(it) }
         rows.forEach { row ->
-            addNodeTraffic(row.dayKey, moved.getValue(row.profileId), row.uplinkBytes, row.downlinkBytes)
+            mergeNodeTraffic(
+                dayKey = row.dayKey,
+                profileId = moved.getValue(row.profileId),
+                up = row.uplinkBytes,
+                down = row.downlinkBytes,
+                profileName = row.profileName,
+                protocol = row.protocol,
+            )
         }
     }
 
-    suspend fun addNodeTraffic(dayKey: String, profileId: Long, up: Long, down: Long) {
-        if (addNodeIfExists(dayKey, profileId, up, down) == 0) {
-            val inserted = insertNodeIgnore(NodeTrafficDailyEntity(dayKey, profileId, up, down))
-            if (inserted == -1L) addNodeIfExists(dayKey, profileId, up, down)
+    suspend fun addNodeTraffic(
+        dayKey: String,
+        profileId: Long,
+        up: Long,
+        down: Long,
+        profileName: String = "",
+        protocol: String = "",
+    ) {
+        if (addNodeIfExists(dayKey, profileId, up, down, profileName, protocol) == 0) {
+            val inserted = insertNodeIgnore(
+                NodeTrafficDailyEntity(dayKey, profileId, up, down, profileName, protocol),
+            )
+            if (inserted == -1L) addNodeIfExists(dayKey, profileId, up, down, profileName, protocol)
+        }
+    }
+
+    suspend fun mergeNodeTraffic(
+        dayKey: String,
+        profileId: Long,
+        up: Long,
+        down: Long,
+        profileName: String = "",
+        protocol: String = "",
+    ) {
+        if (mergeNodeIfExists(dayKey, profileId, up, down, profileName, protocol) == 0) {
+            val inserted = insertNodeIgnore(
+                NodeTrafficDailyEntity(dayKey, profileId, up, down, profileName, protocol),
+            )
+            if (inserted == -1L) mergeNodeIfExists(dayKey, profileId, up, down, profileName, protocol)
         }
     }
 
@@ -322,11 +571,24 @@ interface TrafficStatsDao {
         deltas: List<com.hacrubin.hacbox.data.model.AppTrafficDelta>,
         dailyCutoffDayKey: String,
         hourlyCutoffDayKey: String,
+        tombstoneMetadata: Map<Long, Pair<String, String>> = emptyMap(),
     ) {
         var hourPu = 0L
         var hourPd = 0L
         var hourDu = 0L
         var hourDd = 0L
+        val positiveProfileIds = deltas.asSequence()
+            .filter { it.profileId > 0L && (it.proxyUp > 0L || it.proxyDown > 0L) }
+            .map { it.profileId }
+            .distinct()
+            .toList()
+        val metaById = if (positiveProfileIds.isEmpty()) {
+            emptyMap()
+        } else {
+            positiveProfileIds.chunked(900)
+                .flatMap { getProfileMetadataByIds(it) }
+                .associateBy { it.id }
+        }
         for (d in deltas) {
             val pu = d.proxyUp.coerceAtLeast(0L)
             val pd = d.proxyDown.coerceAtLeast(0L)
@@ -341,8 +603,23 @@ interface TrafficStatsDao {
                 }
             }
             // Use the same deltas and transaction as the app and hourly totals.
-            if (d.profileId > 0L && (pu > 0L || pd > 0L)) {
-                addNodeTraffic(dayKey, d.profileId, pu, pd)
+            // Accept negative tombstone IDs redirected from recently deleted nodes so late
+            // in-flight samples never recreate orphaned positive #<id> rows.
+            if (d.profileId != 0L && (pu > 0L || pd > 0L)) {
+                val (profileName, protocol) = if (d.profileId > 0L) {
+                    val meta = metaById[d.profileId]
+                    meta?.name.orEmpty() to meta?.protocol.orEmpty()
+                } else {
+                    tombstoneMetadata[d.profileId] ?: ("" to "")
+                }
+                addNodeTraffic(
+                    dayKey = dayKey,
+                    profileId = d.profileId,
+                    up = pu,
+                    down = pd,
+                    profileName = profileName,
+                    protocol = protocol,
+                )
             }
             hourPu += pu
             hourPd += pd

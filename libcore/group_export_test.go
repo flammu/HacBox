@@ -140,3 +140,26 @@ func TestShadowTLSMobileImportRefreshAndProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestSmartCandidateIDsMobileBridge(t *testing.T) {
+	const nodes = `[
+        {"id":10,"protocol":"HTTP","name":"US one"},
+        {"id":2,"protocol":"SOCKS5","name":"US 剩余流量"},
+        {"id":3,"protocol":"SHADOWTLS","name":"US transport"},
+        {"id":4,"protocol":"CUSTOM","name":"US custom"},
+        {"id":5,"protocol":"SOCKS5","name":"US exclude"},
+        {"id":6,"protocol":"HTTP","name":"HK"},
+        {"id":7,"protocol":"SHADOWSOCKS","name":"US two"}
+    ]`
+	ids, err := SmartCandidateIDsJSON(`{"excludeInfoNodes":true,"includeRegex":"^US","excludeRegex":"exclude"}`, nodes)
+	if err != nil || ids != "[10,7]" {
+		t.Fatalf("unexpected candidate order or filter: %q %v", ids, err)
+	}
+	if _, err := SmartCandidateIDsJSON(`{"includeRegex":"["}`, "[]"); err == nil {
+		t.Fatal("invalid regex accepted without a running core")
+	}
+	ids, err = SmartCandidateIDsJSON(`{"includeRegex":"^unmatched"}`, nodes)
+	if err != nil || ids != "[]" {
+		t.Fatalf("empty result must be a JSON array: %q %v", ids, err)
+	}
+}

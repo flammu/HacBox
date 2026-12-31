@@ -68,6 +68,7 @@ import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
@@ -130,6 +131,10 @@ fun PolicyGroupReorderScreen(
             orderedGroups.map { it.id } != groups.map { it.id }
         }
     }
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasChanges && !saving,
+        onConfirmDiscard = onBack,
+    )
 
     fun typeLabel(type: String): String = when (type.lowercase()) {
         "urltest" -> if (isEnglish) "Auto" else "自动"
@@ -487,7 +492,7 @@ fun PolicyGroupReorderScreen(
             title = strings.reorderPolicyGroups,
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(

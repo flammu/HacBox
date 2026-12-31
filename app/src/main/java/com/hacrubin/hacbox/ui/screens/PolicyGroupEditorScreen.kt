@@ -81,6 +81,7 @@ import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismMotion
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
@@ -157,15 +158,19 @@ fun PolicyGroupEditorScreen(
     val isEnglish = isEnglishLanguage(settings.language)
     val stripEmojis = settings.stripGroupEmojis
 
+    val initialType = remember(initial) { initial.type.ifBlank { "selector" } }
+    val initialSourceMode = remember(initial) { policySourceMode(initial) }
+    val initialSourceIds = remember(initial) { initial.sourceGroupIds.filter { it > 0L || it == -1L }.distinct() }
+    val initialMemberRefs = remember(initial) { canonicalPolicyMembers(initial.memberRefs) }
     var tag by remember(initial) { mutableStateOf(initial.tag) }
-    var type by remember(initial) { mutableStateOf(initial.type.ifBlank { "selector" }) }
-    var sourceMode by remember(initial) { mutableStateOf(policySourceMode(initial)) }
+    var type by remember(initial) { mutableStateOf(initialType) }
+    var sourceMode by remember(initial) { mutableStateOf(initialSourceMode) }
     var sourceModeTouched by remember(initial) { mutableStateOf(initial.id != 0L) }
     val selectedSourceIds = remember(initial) {
-        mutableStateListOf<Long>().apply { addAll(initial.sourceGroupIds.filter { it > 0L || it == -1L }.distinct()) }
+        mutableStateListOf<Long>().apply { addAll(initialSourceIds) }
     }
     val selectedMemberRefs = remember(initial) {
-        mutableStateListOf<String>().apply { addAll(canonicalPolicyMembers(initial.memberRefs)) }
+        mutableStateListOf<String>().apply { addAll(initialMemberRefs) }
     }
     val scopedPolicyGroups = remember(allPolicyGroups, initial.originGroupId) {
         allPolicyGroups.filter { it.originGroupId == initial.originGroupId }
@@ -177,25 +182,28 @@ fun PolicyGroupEditorScreen(
     }
     // A Room emission during editing must not turn an unseen binding into an explicit removal.
     val editorRules = remember(initial) { scopedRules }
+    val initialRuleIds = remember(initial) {
+        editorRules.filter { it.outbound.boundToPolicy(initial.tag.trim(), isPrimaryGroup) }.mapTo(linkedSetOf()) { it.id }
+    }
     val selectedRuleIds = remember(initial) {
-        mutableStateListOf<Long>().apply {
-            addAll(editorRules.filter { it.outbound.boundToPolicy(initial.tag.trim(), isPrimaryGroup) }.map { it.id })
+        mutableStateListOf<Long>().apply { addAll(initialRuleIds) }
+    }
+    val initialExcludeRegex = remember(initial) {
+        if (initial.id == 0L && initial.excludeRegex.isBlank()) {
+            POLICY_DEFAULT_INFO_EXCLUDE_REGEX
+        } else {
+            initial.excludeRegex
         }
     }
+    val initialIntervalSec = remember(initial) { (if (initial.intervalSec > 0) initial.intervalSec else 600).toString() }
+    val initialToleranceMs = remember(initial) { (if (initial.toleranceMs > 0) initial.toleranceMs else 50).toString() }
+    val initialIdleTimeoutSec = remember(initial) { (if (initial.idleTimeoutSec > 0) initial.idleTimeoutSec else 1800).toString() }
     var includeRegex by remember(initial) { mutableStateOf(initial.includeRegex) }
-    var excludeRegex by remember(initial) {
-        mutableStateOf(
-            if (initial.id == 0L && initial.excludeRegex.isBlank()) {
-                POLICY_DEFAULT_INFO_EXCLUDE_REGEX
-            } else {
-                initial.excludeRegex
-            },
-        )
-    }
+    var excludeRegex by remember(initial) { mutableStateOf(initialExcludeRegex) }
     var url by remember(initial) { mutableStateOf(initial.url) }
-    var intervalSec by remember(initial) { mutableStateOf((if (initial.intervalSec > 0) initial.intervalSec else 600).toString()) }
-    var toleranceMs by remember(initial) { mutableStateOf((if (initial.toleranceMs > 0) initial.toleranceMs else 50).toString()) }
-    var idleTimeoutSec by remember(initial) { mutableStateOf((if (initial.idleTimeoutSec > 0) initial.idleTimeoutSec else 1800).toString()) }
+    var intervalSec by remember(initial) { mutableStateOf(initialIntervalSec) }
+    var toleranceMs by remember(initial) { mutableStateOf(initialToleranceMs) }
+    var idleTimeoutSec by remember(initial) { mutableStateOf(initialIdleTimeoutSec) }
     var interruptExist by remember(initial) { mutableStateOf(initial.interruptExistConnections) }
 
     var typeMenuOpen by remember { mutableStateOf(false) }
@@ -207,6 +215,25 @@ fun PolicyGroupEditorScreen(
     var nodePickerOpen by remember { mutableStateOf(false) }
     var nodeFilter by remember { mutableStateOf("") }
     var advancedOpen by remember { mutableStateOf(false) }
+
+    val hasUnsavedChanges = tag.trim() != initial.tag.trim() ||
+        type != initialType ||
+        sourceMode != initialSourceMode ||
+        selectedSourceIds.toList() != initialSourceIds ||
+        selectedMemberRefs.toList() != initialMemberRefs ||
+        selectedRuleIds.toSet() != initialRuleIds ||
+        includeRegex != initial.includeRegex ||
+        excludeRegex != initialExcludeRegex ||
+        url.trim() != initial.url.trim() ||
+        intervalSec.trim() != initialIntervalSec ||
+        toleranceMs.trim() != initialToleranceMs ||
+        idleTimeoutSec.trim() != initialIdleTimeoutSec ||
+        interruptExist != initial.interruptExistConnections
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = subsPickerOpen || outboundsPickerOpen || memberOrderOpen || rulesPickerOpen || nodePickerOpen,
+    )
 
     val otherGroups = remember(scopedPolicyGroups, initial.id, initial.tag) {
         scopedPolicyGroups.filter { it.id != initial.id && it.tag != initial.tag }
@@ -653,7 +680,7 @@ fun PolicyGroupEditorScreen(
             },
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(

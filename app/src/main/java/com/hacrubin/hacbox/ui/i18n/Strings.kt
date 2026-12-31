@@ -89,6 +89,10 @@ interface HacBoxStrings {
     // Common
     val save: String
     val cancel: String
+    val unsavedChangesTitle: String
+    val unsavedChangesHint: String
+    val unsavedChangesDiscard: String
+    val unsavedChangesKeepEditing: String
     val close: String
     val delete: String
     val edit: String
@@ -1071,6 +1075,10 @@ object StringsZhCn : HacBoxStrings {
     override val tabTools = "工具"
     override val save = "保存"
     override val cancel = "取消"
+    override val unsavedChangesTitle = "放弃未保存的修改？"
+    override val unsavedChangesHint = "当前修改尚未保存，返回后将不会生效。"
+    override val unsavedChangesDiscard = "放弃"
+    override val unsavedChangesKeepEditing = "继续编辑"
     override val close = "关闭"
     override val delete = "删除"
     override val edit = "编辑"
@@ -1975,6 +1983,10 @@ object StringsZhTw : HacBoxStrings {
     override val tabTools = "工具"
     override val save = "儲存"
     override val cancel = "取消"
+    override val unsavedChangesTitle = "放棄未儲存的修改？"
+    override val unsavedChangesHint = "目前修改尚未儲存，返回後將不會生效。"
+    override val unsavedChangesDiscard = "放棄"
+    override val unsavedChangesKeepEditing = "繼續編輯"
     override val close = "關閉"
     override val delete = "刪除"
     override val edit = "編輯"
@@ -2879,6 +2891,10 @@ object StringsEn : HacBoxStrings {
     override val tabTools = "Tools"
     override val save = "Save"
     override val cancel = "Cancel"
+    override val unsavedChangesTitle = "Discard unsaved changes?"
+    override val unsavedChangesHint = "Your edits haven't been saved yet."
+    override val unsavedChangesDiscard = "Discard"
+    override val unsavedChangesKeepEditing = "Keep editing"
     override val close = "Close"
     override val delete = "Delete"
     override val edit = "Edit"

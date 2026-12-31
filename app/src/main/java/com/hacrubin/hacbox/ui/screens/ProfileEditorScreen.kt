@@ -56,6 +56,7 @@ import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
@@ -417,6 +418,17 @@ fun ProfileEditorScreen(
         chainHops = emptyList(),
     )
     }
+
+    val baselineConfig = remember { assembleConfig() }
+    val baselinePortText = remember { initialConfig.serverPort.toString() }
+    val hasUnsavedChanges = name.trim() != initialName.trim() ||
+        serverPort != baselinePortText ||
+        assembleConfig() != baselineConfig
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = detourPickerOpen || previewJson != null,
+    )
 
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -1271,7 +1283,7 @@ fun ProfileEditorScreen(
             title = if (initialId == 0L) strings.newNodeTitle else strings.editNodeTitle,
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(

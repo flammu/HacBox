@@ -82,6 +82,7 @@ import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
@@ -154,8 +155,10 @@ fun RuleEditorScreen(
     val initialDisplayName = remember(initial.id, initial.name, strings) {
         if (initial.id > 0L) strings.presetRuleDisplayName(initial.name) else initial.name
     }
+    val initialOutbound = remember(initial) { initial.outbound.ifBlank { "direct" } }
+    val initialNetwork = remember(initial) { initial.network.trim().lowercase() }
     var name by remember(initial) { mutableStateOf(initialDisplayName) }
-    var outbound by remember(initial) { mutableStateOf(initial.outbound.ifBlank { "direct" }) }
+    var outbound by remember(initial) { mutableStateOf(initialOutbound) }
     var ruleSets by remember(initial) { mutableStateOf(initial.ruleSets) }
     var packages by remember(initial) { mutableStateOf(initial.packages) }
     var domainSuffixes by remember(initial) { mutableStateOf(initial.domainSuffixes) }
@@ -163,13 +166,30 @@ fun RuleEditorScreen(
     var domainKeywords by remember(initial) { mutableStateOf(initial.domainKeywords) }
     var ipCidrs by remember(initial) { mutableStateOf(initial.ipCidrs) }
     var ports by remember(initial) { mutableStateOf(initial.ports) }
-    var network by remember(initial) { mutableStateOf(initial.network.trim().lowercase()) }
+    var network by remember(initial) { mutableStateOf(initialNetwork) }
     var enabled by remember(initial) { mutableStateOf(initial.enabled) }
 
     var outboundMenuOpen by remember { mutableStateOf(false) }
     var networkMenuOpen by remember { mutableStateOf(false) }
     var ruleSetPickerOpen by remember { mutableStateOf(false) }
     var appPickerOpen by remember { mutableStateOf(false) }
+
+    val hasUnsavedChanges = name.trim() != initialDisplayName.trim() ||
+        outbound != initialOutbound ||
+        ruleSets.trim() != initial.ruleSets.trim() ||
+        packages.trim() != initial.packages.trim() ||
+        domainSuffixes.trim() != initial.domainSuffixes.trim() ||
+        domains.trim() != initial.domains.trim() ||
+        domainKeywords.trim() != initial.domainKeywords.trim() ||
+        ipCidrs.trim() != initial.ipCidrs.trim() ||
+        ports.trim() != initial.ports.trim() ||
+        network != initialNetwork ||
+        enabled != initial.enabled
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = ruleSetPickerOpen || appPickerOpen,
+    )
 
     val selectedPackageList = remember(packages) {
         SingBoxConfigBuilder.splitTokens(packages).distinct()
@@ -759,7 +779,7 @@ fun RuleEditorScreen(
             title = if (initial.id == 0L) strings.newRoutingRule else strings.editRoutingRule,
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(

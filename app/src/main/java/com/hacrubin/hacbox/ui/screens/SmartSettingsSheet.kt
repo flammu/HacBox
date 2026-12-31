@@ -73,6 +73,7 @@ import com.hacrubin.hacbox.ui.components.PrismOverscrollStyle
 import com.hacrubin.hacbox.ui.components.PrismPopoverMenu
 import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
@@ -354,16 +355,24 @@ fun SmartSettingsScreen(
     val view = LocalView.current
     val primary = MaterialTheme.colorScheme.primary
 
-    var draftEnabled by remember(initial, targetGroupId) { mutableStateOf(initial.enabled) }
-    var draft by remember(initial, targetGroupId) {
+    val initialDraft = remember(initial, targetGroupId) {
         val base = initial.effectiveGroupConfig(targetGroupId)
-        mutableStateOf(if (base.probeIntervalSec < 60) base.copy(probeIntervalSec = 60) else base)
+        if (base.probeIntervalSec < 60) base.copy(probeIntervalSec = 60) else base
     }
+    var draftEnabled by remember(initial, targetGroupId) { mutableStateOf(initial.enabled) }
+    var draft by remember(initial, targetGroupId) { mutableStateOf(initialDraft) }
     var strategyMenuOpen by remember { mutableStateOf(false) }
     var activeEditor by remember { mutableStateOf<SmartFieldEditor?>(null) }
     var showExcludedPicker by remember { mutableStateOf(false) }
     var probingNow by remember { mutableStateOf(false) }
     var resettingNow by remember { mutableStateOf(false) }
+
+    val hasUnsavedChanges = draftEnabled != initial.enabled || draft != initialDraft
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = activeEditor != null || showExcludedPicker,
+    )
 
     val canSave = !draftEnabled || (
         draft.probeIntervalSec >= 60 &&
@@ -678,7 +687,7 @@ fun SmartSettingsScreen(
             title = s.smartModeTitle,
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(

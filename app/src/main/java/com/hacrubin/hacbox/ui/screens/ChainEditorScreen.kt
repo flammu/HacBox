@@ -69,6 +69,7 @@ import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDialogActionMode
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.ProtocolBadge
@@ -112,15 +113,15 @@ fun ChainEditorScreen(
     val stripEmojis = settings.stripGroupEmojis
 
     var name by remember { mutableStateOf(initialName) }
-    var slots by remember {
+    val initialSlots = remember {
         val cleaned = initialHops.map { it.trim() }.filter { it.isNotEmpty() }
-        val init = when {
+        when {
             cleaned.size >= 2 -> cleaned
             cleaned.size == 1 -> listOf(cleaned[0], "")
             else -> listOf("", "")
         }
-        mutableStateOf(init)
     }
+    var slots by remember { mutableStateOf(initialSlots) }
 
     // pickingSlotIndex >= 0 edits that slot; insertingRelay = true inserts before exit ONLY on selection.
     var pickingSlotIndex by remember { mutableIntStateOf(-1) }
@@ -128,6 +129,13 @@ fun ChainEditorScreen(
     var pickerSearch by remember { mutableStateOf("") }
     var pickerScope by remember { mutableStateOf("all") }
     var errorText by remember { mutableStateOf<String?>(null) }
+
+    val hasUnsavedChanges = name.trim() != initialName.trim() || slots != initialSlots
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = insertingRelay || pickingSlotIndex in slots.indices,
+    )
 
     val profileById = remember(allProfiles) { allProfiles.associateBy { it.id } }
     val selectableNodes = remember(allProfiles, initialId) {
@@ -401,7 +409,7 @@ fun ChainEditorScreen(
             title = if (isEnglish) "Chain Proxy" else "链式代理",
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(

@@ -3,6 +3,7 @@ package com.hacrubin.hacbox.ui.components
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.View
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -73,6 +74,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -122,6 +124,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.ExperimentalHazeApi
 import dev.chrisbanes.haze.HazeInputScale
@@ -2444,6 +2447,73 @@ fun PrismConfirmDialog(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+internal enum class UnsavedBackAction {
+    DISMISS_IMMEDIATELY,
+    SHOW_CONFIRM_DIALOG,
+    IGNORE_OVERLAY_ACTIVE,
+}
+
+internal fun decideUnsavedBackAction(
+    hasUnsavedChanges: Boolean,
+    blockedByOverlay: Boolean = false,
+): UnsavedBackAction = when {
+    blockedByOverlay -> UnsavedBackAction.IGNORE_OVERLAY_ACTIVE
+    hasUnsavedChanges -> UnsavedBackAction.SHOW_CONFIRM_DIALOG
+    else -> UnsavedBackAction.DISMISS_IMMEDIATELY
+}
+
+/**
+ * Guards both TopBar back navigation and Android system Back gestures on explicit-save editors.
+ * Presents the calm, primary-accent [PrismConfirmDialog] (never jarring red destructive buttons)
+ * only when [hasUnsavedChanges] is true and no child overlay is active.
+ */
+@Composable
+fun rememberUnsavedChangesBackHandler(
+    hasUnsavedChanges: Boolean,
+    onConfirmDiscard: () -> Unit,
+    blockedByOverlay: Boolean = false,
+): () -> Unit {
+    val strings = LocalStrings.current
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    val latestHasUnsaved by rememberUpdatedState(hasUnsavedChanges)
+    val latestBlocked by rememberUpdatedState(blockedByOverlay)
+    val latestOnDiscard by rememberUpdatedState(onConfirmDiscard)
+
+    LaunchedEffect(hasUnsavedChanges) {
+        if (!hasUnsavedChanges) {
+            showDiscardDialog = false
+        }
+    }
+
+    BackHandler(enabled = hasUnsavedChanges && !showDiscardDialog && !blockedByOverlay) {
+        showDiscardDialog = true
+    }
+
+    if (showDiscardDialog) {
+        PrismConfirmDialog(
+            title = strings.unsavedChangesTitle,
+            hint = strings.unsavedChangesHint,
+            confirmText = strings.unsavedChangesDiscard,
+            cancelText = strings.unsavedChangesKeepEditing,
+            onConfirm = {
+                showDiscardDialog = false
+                latestOnDiscard()
+            },
+            onDismiss = { showDiscardDialog = false },
+        )
+    }
+
+    return remember {
+        {
+            when (decideUnsavedBackAction(latestHasUnsaved, latestBlocked)) {
+                UnsavedBackAction.DISMISS_IMMEDIATELY -> latestOnDiscard()
+                UnsavedBackAction.SHOW_CONFIRM_DIALOG -> showDiscardDialog = true
+                UnsavedBackAction.IGNORE_OVERLAY_ACTIVE -> Unit
             }
         }
     }

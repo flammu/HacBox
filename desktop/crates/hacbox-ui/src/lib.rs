@@ -2549,30 +2549,26 @@ mod tests {
 
             if s.open {
                 let mut items = vec![
-                    PrismMenuItem::new("item-1", ZH_CN.save_policy_yaml, |_: &mut PopState| {})
+                    PrismMenuItem::new("item-1", EN.save_policy_yaml, |_: &mut PopState| {})
                         .glyph(HacGlyph::Export),
-                    PrismMenuItem::new("item-2", ZH_CN.save_nodes_txt, |_: &mut PopState| {})
+                    PrismMenuItem::new("item-2", EN.save_nodes_txt, |_: &mut PopState| {})
                         .glyph(HacGlyph::Export),
-                    PrismMenuItem::new("item-3", ZH_CN.hide_timed_out_nodes, |_: &mut PopState| {})
+                    PrismMenuItem::new("item-3", EN.hide_timed_out_nodes, |_: &mut PopState| {})
                         .glyph(HacGlyph::EyeOff)
                         .divider_before(true),
-                    PrismMenuItem::new("item-4", "净化组名 Emoji", |_: &mut PopState| {})
+                    PrismMenuItem::new("item-4", "Strip Group Emoji", |_: &mut PopState| {})
                         .glyph(HacGlyph::Filter)
                         .selected(true),
-                    PrismMenuItem::new("item-5", ZH_CN.deduplicate_nodes, |_: &mut PopState| {})
+                    PrismMenuItem::new("item-5", EN.deduplicate_nodes, |_: &mut PopState| {})
                         .glyph(HacGlyph::Deduplicate)
                         .divider_before(true),
-                    PrismMenuItem::new("item-6", ZH_CN.clear_test_results, |_: &mut PopState| {})
+                    PrismMenuItem::new("item-6", EN.clear_test_results, |_: &mut PopState| {})
                         .glyph(HacGlyph::Sync),
-                    PrismMenuItem::new(
-                        "item-7",
-                        ZH_CN.delete_timed_out_nodes,
-                        |_: &mut PopState| {},
-                    )
-                    .glyph(HacGlyph::Delete)
-                    .danger(true)
-                    .divider_before(true),
-                    PrismMenuItem::new("item-8", "恢复默认模板", |_: &mut PopState| {})
+                    PrismMenuItem::new("item-7", EN.delete_timed_out_nodes, |_: &mut PopState| {})
+                        .glyph(HacGlyph::Delete)
+                        .danger(true)
+                        .divider_before(true),
+                    PrismMenuItem::new("item-8", "Restore Default Template", |_: &mut PopState| {})
                         .glyph(HacGlyph::Reset)
                         .divider_before(true),
                 ];

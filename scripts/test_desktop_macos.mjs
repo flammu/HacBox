@@ -92,6 +92,7 @@ async function checkCore() {
     await assert.rejects(call('privilege/install'), /isolated/)
     await assert.rejects(call('privilege/uninstall'), /isolated/)
     await assert.rejects(call('apps/syncLocalTool', {id: 'npm_pnpm', enable: true}), /isolated/)
+    await assert.rejects(call('apps/migrateLocalTools', {targetDir: data}), /isolated/)
     const settings = {
       systemProxyEnabled: false, autoConnect: false, startMinimized: true, outboundMode: 'DIRECT', mixedPort,
       agentControl: {enabled: true, permission: 'readonly'}

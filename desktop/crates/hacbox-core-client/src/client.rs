@@ -159,6 +159,33 @@ struct ActiveTransport {
     child: Option<Child>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RunningModes {
+    tun: bool,
+    transparent: bool,
+    system: bool,
+}
+
+impl RunningModes {
+    fn capture(snap: &StateSnapshot) -> Option<Self> {
+        (snap.status.state == crate::models::CoreState::Running).then_some(Self {
+            tun: snap.settings.tun_enabled || snap.status.tun_active,
+            transparent: snap.settings.win_bridge_enabled || snap.status.win_bridge_active,
+            system: snap.settings.system_proxy_enabled || snap.status.system_proxy_active,
+        })
+    }
+
+    // A replacement macOS core may have dropped a preset after its signature
+    // changed. A manually started session can still resume with AutoConnect off.
+    fn can_restore(self, snap: &StateSnapshot) -> bool {
+        self.tun == snap.settings.tun_enabled
+            && self.transparent == snap.settings.win_bridge_enabled
+            && self.system == snap.settings.system_proxy_enabled
+            && (!self.tun || snap.privilege.tun_ready)
+            && (!self.transparent || snap.privilege.win_bridge_available)
+    }
+}
+
 struct InnerState {
     transport: Option<ActiveTransport>,
     mode: CoreTransportMode,
@@ -168,7 +195,8 @@ struct InnerState {
     stale_service_skipped: bool,
     background: Option<BackgroundOwner>,
     privilege_changed: bool,
-    resume_after_upgrade: bool,
+    resume_after_upgrade: Option<RunningModes>,
+    upgrade_resume_blocked: bool,
     has_connected_once: bool,
     desired_log_stream: bool,
     log_stream_seq: u64,
@@ -200,7 +228,8 @@ impl InnerState {
             stale_service_skipped: false,
             background: None,
             privilege_changed: false,
-            resume_after_upgrade: false,
+            resume_after_upgrade: None,
+            upgrade_resume_blocked: false,
             has_connected_once: false,
             desired_log_stream: false,
             log_stream_seq: 0,
@@ -262,6 +291,10 @@ impl CoreClient {
 
     pub fn is_stale_service_skipped(&self) -> bool {
         self.state.lock().unwrap().stale_service_skipped
+    }
+
+    pub fn upgrade_resume_blocked(&self) -> bool {
+        self.state.lock().unwrap().upgrade_resume_blocked
     }
 
     pub fn on_event(&self, listener: Arc<dyn Fn(CoreEvent) + Send + Sync>) {
@@ -352,6 +385,7 @@ impl CoreClient {
         {
             let mut st = self.state.lock().unwrap();
             st.stale_service_skipped = false;
+            st.upgrade_resume_blocked = false;
             st.background = None;
         }
 
@@ -369,20 +403,29 @@ impl CoreClient {
         let (resume, is_reconnect, desired_log, mode) = {
             let mut st = self.state.lock().unwrap();
             st.privilege_changed = false;
-            let resume = std::mem::take(&mut st.resume_after_upgrade);
+            let resume = st.resume_after_upgrade.take();
             let is_reconnect = st.has_connected_once;
             st.has_connected_once = true;
             (resume, is_reconnect, st.desired_log_stream, st.mode)
         };
 
-        if resume
-            && let Ok(snap) =
-                self.send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 10_000)
+        if let Some(previous) = resume
             && !self.state.lock().unwrap().shutting_down
             && !self.is_stale_service_skipped()
-            && snap.status.state == crate::models::CoreState::Stopped
         {
-            let _ = self.send_raw_call::<Value>(rpc_method::CORE_START, json!({}), 15_000);
+            let next =
+                self.send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 10_000);
+            if self.config.platform == PlatformKind::MacOS
+                && !next.as_ref().is_ok_and(|snap| previous.can_restore(snap))
+            {
+                // Also gate the desktop's independent startup auto-connect path.
+                self.state.lock().unwrap().upgrade_resume_blocked = true;
+            } else if let Ok(snap) = next
+                && snap.status.state == crate::models::CoreState::Stopped
+                && !self.state.lock().unwrap().shutting_down
+            {
+                let _ = self.send_raw_call::<Value>(rpc_method::CORE_START, json!({}), 15_000);
+            }
         }
 
         if desired_log {
@@ -583,11 +626,13 @@ impl CoreClient {
                     "Replacement core unavailable".into(),
                 ));
             }
-            let resume = !priv_changed
-                && self
-                    .send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 5_000)
-                    .map(|s| s.status.state == crate::models::CoreState::Running)
-                    .unwrap_or(false);
+            let resume = if priv_changed {
+                None
+            } else {
+                self.send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 5_000)
+                    .ok()
+                    .and_then(|snap| RunningModes::capture(&snap))
+            };
             self.exit_background(bg_owner)?;
             self.state.lock().unwrap().resume_after_upgrade = resume;
             return Ok(false);
@@ -1793,6 +1838,20 @@ impl CoreClient {
         )
     }
 
+    pub fn apps_migrate_local_tools(self: &Arc<Self>, target: &Path) -> CoreResult<()> {
+        let accepted: bool = self.call(
+            rpc_method::APPS_MIGRATE_LOCAL_TOOLS,
+            json!({ "targetDir": target }),
+            None,
+        )?;
+        if !accepted {
+            return Err(CoreClientError::Transport(
+                "Core declined developer tool proxy migration".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn privilege_status(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
         self.call(rpc_method::PRIVILEGE_STATUS, json!({}), None)
     }
@@ -2048,6 +2107,35 @@ pub fn decode_backup_export_envelope(val: &Value) -> CoreResult<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn mac_upgrade_preserves_running_modes_even_for_manual_connections() {
+        let mut previous = StateSnapshot::default();
+        assert!(RunningModes::capture(&previous).is_none());
+        previous.status.state = crate::models::CoreState::Running;
+        let mut next = StateSnapshot::default();
+        next.settings.auto_connect = false;
+        assert!(RunningModes::capture(&previous).unwrap().can_restore(&next));
+
+        previous.status.tun_active = true;
+        let tun = RunningModes::capture(&previous).unwrap();
+        assert!(!tun.can_restore(&next));
+        next.settings.tun_enabled = true;
+        assert!(!tun.can_restore(&next));
+        next.privilege.tun_ready = true;
+        assert!(tun.can_restore(&next));
+
+        previous.status.tun_active = false;
+        previous.settings.win_bridge_enabled = true;
+        previous.settings.system_proxy_enabled = true;
+        let combined = RunningModes::capture(&previous).unwrap();
+        next.settings = previous.settings;
+        assert!(!combined.can_restore(&next));
+        next.privilege.win_bridge_available = true;
+        assert!(combined.can_restore(&next));
+        next.settings.system_proxy_enabled = false;
+        assert!(!combined.can_restore(&next));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -89,6 +89,30 @@ fn with_migration_stop(
     result
 }
 
+/// Publish the selected profile before moving its tool markers. A failed
+/// pointer write leaves the tools alone. A failed transfer restores the pointer.
+fn switch_data_dir(
+    default_dir: &std::path::Path,
+    target: &std::path::Path,
+    transfer_tools: impl FnOnce() -> hacbox_platform::PlatformResult<()>,
+) -> hacbox_platform::PlatformResult<()> {
+    use hacbox_platform::{
+        PlatformError, paths_equal, read_custom_data_dir, write_custom_data_dir,
+    };
+    let previous = read_custom_data_dir(default_dir);
+    let next = (!paths_equal(target, default_dir)).then_some(target);
+    write_custom_data_dir(default_dir, next)?;
+    if let Err(err) = transfer_tools() {
+        if let Err(rollback) = write_custom_data_dir(default_dir, previous.as_deref()) {
+            return Err(PlatformError::Other(format!(
+                "{err}. Could not restore the previous data directory: {rollback}"
+            )));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Resolves `PlatformServices` applying optional `--data-dir` CLI override (highest precedence)
 /// or persisted `data-dir.json` custom data directory bootstrap pointer.
 pub fn resolve_runtime_services(launch: &LaunchOptions) -> PlatformServices {
@@ -932,13 +956,13 @@ fn snapshot_can_start_core(snap: &StateSnapshot) -> bool {
 pub(crate) fn should_startup_autoconnect(
     isolated_run: bool,
     snap: &StateSnapshot,
-    stale_service_skipped: bool,
+    resume_blocked: bool,
 ) -> bool {
     !isolated_run
         && snap.settings.auto_connect
         && snap.status.state == CoreState::Stopped
         && snapshot_can_start_core(snap)
-        && !stale_service_skipped
+        && !resume_blocked
 }
 
 impl RuntimeController {
@@ -1014,6 +1038,7 @@ impl RuntimeController {
         let mut upd_cfg = DesktopUpdaterConfig::from_app_paths(
             crate::resolved_app_version(),
             &paths,
+            launch.is_isolated_test_run(),
             get_proxy_port,
             applier,
         );
@@ -1226,10 +1251,14 @@ impl RuntimeController {
         match self.core.connect() {
             Ok(mode) => {
                 let stale_service_skipped = self.core.is_stale_service_skipped();
+                let upgrade_blocked = self.core.upgrade_resume_blocked();
                 self.app_handle.update(move |st, _| {
                     st.core_connected = true;
                     st.core_mode = mode;
                     st.core_error = None;
+                    if upgrade_blocked {
+                        st.push_toast(ToastTone::Warning, st.strings().macos_resume_blocked);
+                    }
                 });
                 if let Ok(priv_status) = self.core.privilege_status() {
                     self.app_handle
@@ -1242,7 +1271,7 @@ impl RuntimeController {
                             should_startup_autoconnect(
                                 self.isolated_run,
                                 &snap,
-                                stale_service_skipped,
+                                stale_service_skipped || upgrade_blocked,
                             ) && !self.startup_autoconnect_done.swap(true, Ordering::AcqRel);
                         if self.publish_if_current(snap, false) && should_auto_connect {
                             let _ = self.bus.send(AppCommand::Connect);
@@ -1570,6 +1599,7 @@ impl RuntimeController {
             }
             CoreEvent::CoreReconnected { mode } => {
                 let this = Arc::clone(self);
+                let upgrade_blocked = self.core.upgrade_resume_blocked();
                 let stale_service_skipped = self.core.is_stale_service_skipped()
                     && self.service_recovery.lock().unwrap().resume.is_none();
                 let isolated_run = self.isolated_run;
@@ -1579,6 +1609,9 @@ impl RuntimeController {
                         st.core_connected = true;
                         st.core_mode = mode;
                         st.core_error = None;
+                        if upgrade_blocked {
+                            st.push_toast(ToastTone::Warning, st.strings().macos_resume_blocked);
+                        }
                         if mode == CoreTransportMode::Service {
                             st.pending_stale_service_prompt = None;
                         } else if !isolated_run
@@ -3742,11 +3775,17 @@ impl RuntimeController {
                                     tailscale_choice,
                                 )?;
                             }
-                            let custom = !hacbox_platform::paths_equal(&target, &default_dir);
-                            hacbox_platform::write_custom_data_dir(
-                                &default_dir,
-                                custom.then_some(target.as_path()),
-                            )
+                            switch_data_dir(&default_dir, &target, || {
+                                if copy
+                                    && !self.isolated_run
+                                    && PlatformKind::current() == PlatformKind::MacOS
+                                {
+                                    self.core
+                                        .apps_migrate_local_tools(&target)
+                                        .map_err(|e| PlatformError::Other(e.to_string()))?;
+                                }
+                                Ok(())
+                            })
                         },
                         || {
                             // A stop RPC can fail after the core has already stopped.
@@ -4954,6 +4993,37 @@ mod macos;
 mod tests {
     use super::*;
     use hacbox_core_client::{AppSettings, OutboundGroupSnapshot};
+
+    #[test]
+    fn tool_migration_and_profile_switch_roll_back_together() {
+        use hacbox_platform::{PlatformError, read_custom_data_dir, write_custom_data_dir};
+        let root = std::env::temp_dir().join(format!(
+            "hacbox-migration-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old = root.join("old");
+        let new = root.join("new");
+        for previous in [None, Some(old.as_path())] {
+            write_custom_data_dir(&root, previous).unwrap();
+            let target = if previous.is_none() { &new } else { &root };
+            let result = switch_data_dir(&root, target, || {
+                assert_ne!(read_custom_data_dir(&root).as_deref(), previous);
+                Err(PlatformError::Other("tool config changed".into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(read_custom_data_dir(&root).as_deref(), previous);
+        }
+        switch_data_dir(&root, &new, || Ok(())).unwrap();
+        assert_eq!(read_custom_data_dir(&root), Some(new));
+        let file = root.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(switch_data_dir(&file, &old, || panic!("pointer write failed")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn migration_recovers_only_an_interrupted_connection() {

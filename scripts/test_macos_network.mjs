@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createSocket } from 'node:dgram'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, get } from 'node:http'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -82,6 +82,35 @@ async function checkDatagram(mixedPort, call) {
   }
 }
 
+function openCore(profileDir) {
+  const core = spawn(binary, ['--stdio', '--data-dir', profileDir, '--ruleset-dir', rules], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: { HOME: data, PATH: '/usr/bin:/bin', TMPDIR: tmpdir() }
+  })
+  const closed = once(core, 'close')
+  const timer = setTimeout(() => core.kill('SIGKILL'), 90000)
+  const lines = createInterface({ input: core.stdout })[Symbol.asyncIterator]()
+  let id = 0
+  async function call(method, params = {}) {
+    core.stdin.write(JSON.stringify({jsonrpc: '2.0', id: ++id, method, params}) + '\n')
+    for (;;) {
+      const {value, done} = await lines.next()
+      assert.ok(!done, 'core exited during ' + method)
+      const response = JSON.parse(value)
+      if (response.id !== id) continue
+      if (response.error) throw Error(method + ' failed with ' + response.error.message)
+      return response.result
+    }
+  }
+  async function close() {
+    core.stdin.end()
+    const [code] = await closed
+    clearTimeout(timer)
+    assert.equal(code, 0)
+  }
+  return {call, close}
+}
+
 async function check() {
   const port = await listen(origin)
   const relayPort = await listen(relay)
@@ -114,25 +143,10 @@ async function check() {
     writeFileSync(path, original, {mode: 0o600})
     return {id, original, read: () => readFileSync(path, 'utf8')}
   })
-  const core = spawn(binary, ['--stdio', '--data-dir', data, '--ruleset-dir', rules], {
-    stdio: ['pipe', 'pipe', 'inherit'],
-    env: { HOME: data, PATH: '/usr/bin:/bin', TMPDIR: tmpdir() }
-  })
-  const closed = once(core, 'close')
-  const timer = setTimeout(() => core.kill('SIGKILL'), 90000)
-  const lines = createInterface({ input: core.stdout })[Symbol.asyncIterator]()
-  let id = 0
-  async function call(method, params = {}) {
-    core.stdin.write(JSON.stringify({jsonrpc: '2.0', id: ++id, method, params}) + '\n')
-    for (;;) {
-      const {value, done} = await lines.next()
-      assert.ok(!done, 'core exited during ' + method)
-      const response = JSON.parse(value)
-      if (response.id !== id) continue
-      if (response.error) throw Error(method + ' failed with ' + response.error.message)
-      return response.result
-    }
-  }
+  const source = join(data, 'source')
+  mkdirSync(source)
+  let session = openCore(source)
+  const call = (...args) => session.call(...args)
   async function update(settings) {
     const saved = await call('settings/update', {settings, fields: Object.keys(settings)})
     for (const field of ['systemProxyEnabled', 'tunEnabled', 'winBridgeEnabled', 'allowLan']) {
@@ -226,7 +240,7 @@ async function check() {
       assert.deepEqual(actual, expected, name + ' failed for curl HTTP, curl SOCKS5, Node HTTP')
       if (name === 'node') await checkDatagram(mixedPort, call)
       assert.equal((await call('core/stop')).status.state, 'STOPPED')
-      assert.equal(existsSync(join(data, 'macos-proxy.json')), false)
+      assert.equal(existsSync(join(source, 'macos-proxy.json')), false)
       assert.equal(existsSync(join(data, 'Library', 'Application Support', 'HacBox', 'macos-proxy.json')), false)
       await call('rule/delete', {ruleId})
       console.log('macOS routing', name, actual.join(', '))
@@ -245,6 +259,21 @@ async function check() {
       assert.equal(read(), original, 'resynced an unmanaged config for ' + id)
       assert.equal((await sync(id, true)).syncTarget, 'http://127.0.0.1:' + mixedPort, id)
     }
+    // An explicit migration hands over ownership without rewriting tool values.
+    const targetDir = join(data, 'migrated profile')
+    mkdirSync(targetDir)
+    copyFileSync(join(source, 'hacbox-state.json'), join(targetDir, 'hacbox-state.json'))
+    assert.equal(await call('apps/migrateLocalTools', {targetDir}), true)
+    const old = await call('apps/bundles', {scope: 'tun'})
+    for (const {id} of tools) assert.equal(old.find(b => b.id === id)?.syncActive, false, id)
+    await session.close()
+    session = openCore(targetDir)
+    const moved = await call('apps/bundles', {scope: 'tun'})
+    for (const {id} of tools) {
+      const tool = moved.find(b => b.id === id)
+      assert.equal(tool?.syncActive, true, id)
+      assert.equal(tool.syncTarget, 'http://127.0.0.1:' + mixedPort, id)
+    }
     // Two fast changes must converge on the most recently committed port.
     await update({mixedPort: port})
     await update({mixedPort: relayPort})
@@ -256,12 +285,9 @@ async function check() {
       assert.equal((await sync(id, false)).syncActive, false, id)
       assert.equal(read(), original, 'did not restore ' + id)
     }
-    console.log('macOS bundle detection and isolated Git, npm, pip and Cargo restoration passed')
+    console.log('macOS bundle detection and Git, npm, pip and Cargo migration and restoration passed')
   } finally {
-    core.stdin.end()
-    const [code] = await closed
-    clearTimeout(timer)
-    assert.equal(code, 0)
+    await session.close()
   }
 }
 

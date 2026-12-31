@@ -138,6 +138,64 @@ func TestSystemProxyToggleRollsBackOnDriverFailure(t *testing.T) {
 	}
 }
 
+func TestDisconnectPreservesListenerUntilProxyRestored(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		released bool
+		shutdown bool
+	}{
+		{name: "cancel then retry"},
+		{name: "error after release", released: true},
+		{name: "forced shutdown", shutdown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newIsolatedRPCServer(t)
+			s.stopCh = make(chan struct{})
+			if tc.shutdown {
+				close(s.stopCh)
+			}
+			active, calls := true, 0
+			s.sysProxy = &sysProxyDriver{
+				isActive: func() bool { return active },
+				disable: func(string) error {
+					calls++
+					if calls == 1 {
+						active = !tc.released
+						return fmt.Errorf("restore failed")
+					}
+					active = false
+					return nil
+				},
+			}
+			if err := s.engine.Start(`{"outbounds":[{"type":"direct","tag":"direct"}]}`); err != nil {
+				t.Fatal(err)
+			}
+			defer s.engine.Stop()
+			s.state, s.activeSysProxy, s.tunActive = model.StateRunning, true, true
+			gen := s.runtimeGen
+			if _, err := s.dispatch("core/stop", nil); err == nil || !strings.Contains(err.Error(), "restore failed") {
+				t.Fatalf("missing proxy restoration error: %v", err)
+			}
+			if calls != 1 {
+				t.Fatalf("unexpected restoration attempts: %d", calls)
+			}
+			if !tc.released && !tc.shutdown {
+				st := s.stateSnapshot().Status
+				if st.State != model.StateRunning || !st.SystemProxyActive || !st.TunActive ||
+					!s.engine.IsRunning() || s.runtimeGen != gen {
+					t.Fatal("denied restoration invalidated the running core")
+				}
+				if _, err := s.dispatch("core/stop", nil); err != nil || calls != 2 || active {
+					t.Fatalf("retry did not release the proxy: %v", err)
+				}
+			}
+			if s.state != model.StateStopped || s.engine.IsRunning() || s.tunActive {
+				t.Fatal("core did not finish stopping")
+			}
+		})
+	}
+}
+
 func TestReclaimSystemProxyReappliesWhenAlreadyEnabled(t *testing.T) {
 	s := newIsolatedRPCServer(t)
 	var enableCalls int

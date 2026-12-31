@@ -50,6 +50,13 @@ type Store struct {
 	disk           atomic.Pointer[stateVersion]
 	data           persistedData
 	onMutate       func()
+	// An isolated macOS desktop can open the normal profile. Keep its
+	// unavailable presets out of runtime settings but preserve them on disk.
+	isolatedModes *networkModes
+}
+
+type networkModes struct {
+	tun, transparent bool
 }
 
 type StoreSnapshot struct {
@@ -197,11 +204,17 @@ func OpenWithNetworkCheck(dataDir string, authorized func(model.AppSettings) boo
 		}
 		// Old desktop installs and imported states may request privileged
 		// interception. Never auto-connect with reduced coverage on macOS.
-		if runtime.GOOS == "darwin" && (d.Settings.TunEnabled || d.Settings.WinBridgeEnabled) &&
-			(authorized == nil || !authorized(d.Settings)) {
-			d.Settings.TunEnabled = false
-			d.Settings.WinBridgeEnabled = false
-			d.Settings.AutoConnect = false
+		if runtime.GOOS == "darwin" && (d.Settings.TunEnabled || d.Settings.WinBridgeEnabled) {
+			switch {
+			case os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1":
+				// Isolated desktops already skip startup auto-connect. Leave the
+				// user's normal preference visible and editable in Settings.
+				s.isolatedModes = &networkModes{tun: d.Settings.TunEnabled, transparent: d.Settings.WinBridgeEnabled}
+				d.Settings.TunEnabled, d.Settings.WinBridgeEnabled = false, false
+			case authorized == nil || !authorized(d.Settings):
+				d.Settings.TunEnabled, d.Settings.WinBridgeEnabled = false, false
+				d.Settings.AutoConnect = false
+			}
 		}
 		s.data = d
 		s.normalizeLocked()
@@ -725,7 +738,12 @@ func (s *Store) saveLocked() error {
 	if s.staged {
 		return nil
 	}
-	raw, err := json.MarshalIndent(s.data, "", "  ")
+	data := s.data
+	if modes := s.isolatedModes; modes != nil {
+		data.Settings.TunEnabled = modes.tun
+		data.Settings.WinBridgeEnabled = modes.transparent
+	}
+	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return err
 	}

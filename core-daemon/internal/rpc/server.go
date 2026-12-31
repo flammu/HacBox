@@ -2708,6 +2708,28 @@ func (s *Server) stopCoreLocked() error {
 		s.winBridgeRecovering ||
 		s.winBridgeFailed
 	s.cancelBackgroundProxy()
+	// Restoring network preferences can require interactive approval. Do it
+	// before invalidating the running generation or releasing the TUN/bridge.
+	wasRunning := s.state == model.StateRunning
+	if s.state != model.StateStopped {
+		s.state = model.StateStopping
+		s.broadcastStatus(s.commitStatusLocked())
+	}
+	var proxyErr error
+	if s.manageSysProxyInCore() {
+		driver := s.sysProxyOps()
+		proxyErr = driver.disable(s.userSID)
+		if proxyErr != nil && wasRunning && driver.isActive() {
+			select {
+			case <-s.stopCh:
+				// Shutdown must finish. Keep the driver's recovery journal.
+			default:
+				s.state = model.StateRunning
+				s.broadcastStatus(s.commitStatusLocked())
+				return fmt.Errorf("system proxy is still active, keeping the local listener running. Retry disconnect: %w", proxyErr)
+			}
+		}
+	}
 	s.stopGen++
 	s.runtimeGen++
 	s.clearPendingAppScanCatchup()
@@ -2734,21 +2756,10 @@ func (s *Server) stopCoreLocked() error {
 		s.activeSysProxy = false
 		s.activeSysProxyTarget = ""
 		s.activeSysProxyBypass = nil
-		var err error
-		if s.manageSysProxyInCore() {
-			err = s.sysProxyOps().disable(s.userSID)
-		}
 		if hadPendingRecovery {
 			s.broadcastStatus(s.commitStatusLocked())
 		}
-		return err
-	}
-	s.state = model.StateStopping
-	s.broadcastStatus(s.commitStatusLocked())
-
-	var proxyErr error
-	if s.manageSysProxyInCore() {
-		proxyErr = s.sysProxyOps().disable(s.userSID)
+		return proxyErr
 	}
 	_ = s.settleTrafficSnapshot(time.Now(), true, true)
 	err := errors.Join(proxyErr, s.stopAgentRuntimeLocked())
@@ -5625,6 +5636,23 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			return nil, err
 		}
 		return appbundle.ListBundles(s.dataDir, s.enabledBundlesForScope(settings, p.Scope), installed), nil
+
+	case "apps/migrateLocalTools":
+		if runtime.GOOS != "darwin" || sender == nil || !sender.authed || sender.isAgent || isolatedMacDesktop() {
+			return nil, errors.New("tool migration requires a non-isolated macOS desktop")
+		}
+		var p struct {
+			TargetDir string `json:"targetDir"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		s.localToolMu.Lock()
+		defer s.localToolMu.Unlock()
+		if err := appbundle.MigrateLocalTools(s.dataDir, p.TargetDir); err != nil {
+			return nil, err
+		}
+		return true, nil
 
 	case "apps/syncLocalTool":
 		var p struct {

@@ -125,6 +125,83 @@ func TestMacToolSyncNewConfigs(t *testing.T) {
 	}
 }
 
+func TestMacToolSyncMigrationTransfersOnlyOwnedMarkers(t *testing.T) {
+	home, src := toolHome(t)
+	dst := t.TempDir()
+	files := []struct{ id, path, raw string }{
+		{"git", ".gitconfig", "[http]\nproxy = http://previous.invalid\n"},
+		{"npm_pnpm", ".npmrc", "registry=https://example.org\r\n"},
+		{"python_uv", ".config/pip/pip.conf", "[global]\n  proxy = http://previous.invalid\n"},
+		{"cargo_go", ".cargo/config.toml", "[http]\ntimeout = 45\n"},
+	}
+	for _, f := range files {
+		writeUserConfig(t, filepath.Join(home, f.path), f.raw)
+		if err := ApplyLocalToolSync(f.id, src, true, 2080); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := InspectLocalToolSync("git", dst); active {
+		t.Fatal("a file copy alone acquired the source profile's tools")
+	}
+	if err := MigrateLocalTools(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	ResyncActiveLocalTools(dst, 3090)
+	ResyncActiveLocalTools(src, 4090)
+	for _, f := range files {
+		if active, _ := InspectLocalToolSync(f.id, src); active {
+			t.Fatalf("%s still owned by source", f.id)
+		}
+		if active, target := InspectLocalToolSync(f.id, dst); !active || target != toolURL(3090) {
+			t.Fatalf("%s did not follow destination port: %v %q", f.id, active, target)
+		}
+		if err := ApplyLocalToolSync(f.id, dst, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		if readUserConfig(t, filepath.Join(home, f.path)) != f.raw {
+			t.Fatalf("%s failed to restore original configuration", f.id)
+		}
+	}
+}
+
+func TestMacToolSyncMigrationRollsBackAndRespectsOtherProfiles(t *testing.T) {
+	home, src := toolHome(t)
+	dst, other := t.TempDir(), t.TempDir()
+	for id, profile := range map[string]string{"git": src, "npm_pnpm": other, "cargo_go": src} {
+		if err := ApplyLocalToolSync(id, profile, true, 2080); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := filepath.Join(home, ".gitconfig")
+	npm := filepath.Join(home, ".npmrc")
+	cargo := filepath.Join(home, ".cargo/config.toml")
+	beforeGit, beforeNPM := readUserConfig(t, git), readUserConfig(t, npm)
+	// Cargo is migrated last. Its failed write must undo the Git change.
+	if err := os.Chmod(cargo, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateLocalTools(src, dst); err == nil || readUserConfig(t, git) != beforeGit {
+		t.Fatal("failed migration left Git pointing to the destination profile")
+	}
+	if err := os.Chmod(cargo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HACBOX_ISOLATED_DESKTOP", "1")
+	if err := MigrateLocalTools(src, dst); err == nil || readUserConfig(t, git) != beforeGit {
+		t.Fatal("isolated desktop transferred proxy ownership")
+	}
+	t.Setenv("HACBOX_ISOLATED_DESKTOP", "")
+	if err := MigrateLocalTools(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if readUserConfig(t, npm) != beforeNPM {
+		t.Fatal("migration changed another profile's config")
+	}
+}
+
 func TestMacToolSyncHonorsOverrides(t *testing.T) {
 	home, data := toolHome(t)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
@@ -207,13 +284,24 @@ func TestMacToolSyncRejectsUnsafePaths(t *testing.T) {
 			t.Errorf("accepted unsafe configuration for %s", id)
 		}
 	}
-	if readUserConfig(t, outside) != "original" {
-		t.Fatal("modified an external file")
-	}
 	for _, port := range []int{0, 65536, -1} {
 		if err := ApplyLocalToolSync("python_uv", data, true, port); err == nil {
 			t.Errorf("accepted invalid port %d", port)
 		}
+	}
+	// An unrelated tool outside HOME must not block moving a supported one.
+	if err := ApplyLocalToolSync("python_uv", data, true, 2080); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	if err := MigrateLocalTools(data, dst); err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := InspectLocalToolSync("python_uv", dst); !active {
+		t.Fatal("external configuration blocked migration of pip")
+	}
+	if readUserConfig(t, outside) != "original" {
+		t.Fatal("modified an external file")
 	}
 }
 
@@ -296,6 +384,10 @@ func TestMacToolSyncAmbiguousKeysAreLeftAlone(t *testing.T) {
 		{"git", ".gitconfig", "[http]\nproxy = one\nproxy = two\n"},
 		{"python_uv", ".config/pip/pip.conf", "[global]\nproxy = http://old.invalid\n    extra\n"},
 		{"cargo_go", ".cargo/config.toml", "http.proxy = \"http://other.invalid\"\n"},
+		{"cargo_go", ".cargo/config.toml", "http . timeout = 45\n[build]\njobs = 2\n"},
+		{"cargo_go", ".cargo/config.toml", "\"http\".timeout = 45\n"},
+		{"cargo_go", ".cargo/config.toml", "'http' = { timeout = 45 }\n"},
+		{"cargo_go", ".cargo/config.toml", "note = '''\n[http]\n'''\n"},
 		{"npm_pnpm", ".npmrc", "proxy=http://old.invalid\nregistry=test\r\n"},
 	} {
 		path := filepath.Join(home, tc.path)

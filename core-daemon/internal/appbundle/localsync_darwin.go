@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
+	"github.com/pelletier/go-toml/v2"
 )
 
 type toolField struct {
@@ -123,15 +124,27 @@ func ApplyLocalToolSync(id, dataDir string, enable bool, port int) error {
 	return err
 }
 
+var macToolIDs = [...]string{"git", "npm_pnpm", "python_uv", "cargo_go"}
+
 func ResyncActiveLocalTools(dataDir string, port int) {
 	if port <= 0 || port > 65535 || os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
 		return
 	}
-	for _, id := range []string{"git", "npm_pnpm", "python_uv", "cargo_go"} {
+	for _, id := range macToolIDs {
 		if active, _ := InspectLocalToolSync(id, dataDir); active {
 			_, _ = syncMacTool(id, dataDir, updateTool, port)
 		}
 	}
+}
+
+// The four files are per user. Serialize migration, manual sync and port
+// changes across profiles and processes using the same lock.
+func lockMacTools(root *os.Root) (*os.File, error) {
+	const cache = "Library/Caches/HacBox"
+	if err := root.MkdirAll(cache, 0700); err != nil {
+		return nil, err
+	}
+	return userfile.LockWait(filepath.Join(root.Name(), cache, "local-tools.lock"), true, 2*time.Second)
 }
 
 func syncMacTool(id, dataDir string, action toolAction, port int) (int, error) {
@@ -151,13 +164,7 @@ func syncMacTool(id, dataDir string, action toolAction, port int) (int, error) {
 		if err := os.MkdirAll(dataDir, 0700); err != nil {
 			return 0, err
 		}
-		// The four files are per user, so separate HacBox profiles and CLI
-		// processes must serialize edits on the same per-user lock.
-		const cache = "Library/Caches/HacBox"
-		if err := root.MkdirAll(cache, 0700); err != nil {
-			return 0, err
-		}
-		lock, err := userfile.LockWait(filepath.Join(home, cache, "local-tools.lock"), true, 2*time.Second)
+		lock, err := lockMacTools(root)
 		if err != nil {
 			return 0, err
 		}
@@ -175,6 +182,18 @@ func syncMacTool(id, dataDir string, action toolAction, port int) (int, error) {
 	if err != nil || action == inspectTool || bytes.Equal(before, after) {
 		return active, err
 	}
+	if id == "cargo_go" && !remove {
+		// Validate the exact bytes we will publish. Dotted and quoted keys can
+		// already define http, and a section-like line can be inside a string.
+		var config map[string]any
+		if toml.Unmarshal(after, &config) != nil {
+			return 0, errors.New("cannot safely edit Cargo TOML, configuration left unchanged")
+		}
+		http, _ := config["http"].(map[string]any)
+		if action != disableTool && http["proxy"] != toolURL(port) {
+			return 0, errors.New("cannot locate Cargo http.proxy, configuration left unchanged")
+		}
+	}
 	if mode == 0 {
 		if err = root.MkdirAll(filepath.Dir(tool.path), 0700); err != nil {
 			return 0, err
@@ -182,6 +201,86 @@ func syncMacTool(id, dataDir string, action toolAction, port int) (int, error) {
 	}
 	return active, writeToolConfig(root, tool.path, mode, before, after, remove)
 }
+
+// MigrateLocalTools transfers only this profile's markers. A directory copied
+// outside the desktop migration flow must never acquire another profile's tools.
+func MigrateLocalTools(from, to string) error {
+	if os.Getenv("HACBOX_ISOLATED_DESKTOP") == "1" {
+		return errors.New("local tool sync is disabled in an isolated desktop")
+	}
+	if info, err := os.Stat(to); !filepath.IsAbs(to) || err != nil || !info.IsDir() {
+		return errors.New("invalid tool migration destination")
+	}
+	home := ResolveUserHome(from)
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	lock, err := lockMacTools(root)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
+	type change struct {
+		path          string
+		mode          os.FileMode
+		before, after []byte
+	}
+	var changes []change
+	for _, id := range macToolIDs {
+		src, err := macToolConfig(id, from, home)
+		if err != nil {
+			// An override outside the home is never eligible for tool sync.
+			continue
+		}
+		before, mode, err := readToolConfig(root, src.path)
+		if errors.Is(err, errUnsupportedToolFile) {
+			continue
+		}
+		if err != nil {
+			// Sync cannot own a tool in a directory that isn't accessible
+			// within HOME, for example a symlink to an external Cargo home.
+			if parent, err := root.Stat(filepath.Dir(src.path)); err != nil || !parent.IsDir() {
+				continue
+			}
+			return fmt.Errorf("check %s proxy ownership: %w", id, err)
+		}
+		if !bytes.Contains(before, []byte(src.marker)) {
+			continue
+		}
+		dst, err := macToolConfig(id, to, home)
+		if err != nil {
+			return err
+		}
+		lines := strings.Split(string(before), "\n")
+		for i, line := range lines {
+			body := strings.TrimLeft(line, " \t")
+			if rest, ok := strings.CutPrefix(body, src.marker); ok {
+				// Preserve indentation, replaced values, user edits and CRLF.
+				lines[i] = line[:len(line)-len(body)] + dst.marker + rest
+			}
+		}
+		after := []byte(strings.Join(lines, "\n"))
+		if !bytes.Equal(before, after) {
+			changes = append(changes, change{src.path, mode, before, after})
+		}
+	}
+	for i, c := range changes {
+		if err := writeToolConfig(root, c.path, c.mode, c.before, c.after, false); err != nil {
+			// The same compare-before-replace guard protects concurrent edits
+			// during rollback. Never force a stale backup over the user's work.
+			for _, prev := range slices.Backward(changes[:i]) {
+				err = errors.Join(err, writeToolConfig(root, prev.path, prev.mode, prev.after, prev.before, false))
+			}
+			return fmt.Errorf("migrate tool proxies: %w", err)
+		}
+	}
+	return nil
+}
+
+var errUnsupportedToolFile = errors.New("expected a private regular tool configuration file owned by the desktop user")
 
 func readToolConfig(root *os.Root, name string) ([]byte, os.FileMode, error) {
 	info, err := root.Lstat(name)
@@ -191,11 +290,11 @@ func readToolConfig(root *os.Root, name string) ([]byte, os.FileMode, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0200 == 0 || info.Size() > 4<<20 {
-		return nil, 0, errors.New("expected a writable regular tool configuration file")
+	if !info.Mode().IsRegular() || info.Mode().Perm() == 0 || info.Size() > 4<<20 {
+		return nil, 0, errUnsupportedToolFile
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Geteuid() || stat.Nlink != 1 {
-		return nil, 0, errors.New("tool configuration must belong to the desktop user and cannot be shared")
+		return nil, 0, errUnsupportedToolFile
 	}
 	data, err := root.ReadFile(name)
 	return data, info.Mode().Perm(), err
@@ -204,6 +303,9 @@ func readToolConfig(root *os.Root, name string) ([]byte, os.FileMode, error) {
 // Publish one complete file for all keys. Rooted operations also reject
 // intermediate symlinks that would direct writes outside the user's home.
 func writeToolConfig(root *os.Root, path string, mode os.FileMode, before, after []byte, remove bool) error {
+	if mode != 0 && mode.Perm()&0200 == 0 {
+		return errors.New("tool configuration file is read-only")
+	}
 	checkUnchanged := func() error {
 		current, currentMode, err := readToolConfig(root, path)
 		if err != nil {
@@ -366,14 +468,6 @@ func (f toolField) install(lines []string, prefix string, created bool, port int
 				header = i
 			}
 			continue
-		}
-		// An inline or dotted TOML table cannot be reopened with [http].
-		if f.quoted && section == "" {
-			k, _, _ := strings.Cut(line, "=")
-			k = strings.TrimSpace(k)
-			if k == "http" || strings.HasPrefix(k, "http.") {
-				return nil, errors.New("inline Cargo http configuration cannot be safely edited")
-			}
 		}
 		if f.section == "global" && f.inSection(section) {
 			text := strings.TrimSpace(line)

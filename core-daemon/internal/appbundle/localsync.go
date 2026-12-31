@@ -103,6 +103,10 @@ func ApplyLocalToolSync(toolID, dataDir string, enable bool, port int) error {
 	}
 }
 
+func MigrateLocalTools(_, _ string) error {
+	return fmt.Errorf("tool proxy migration is only available on macOS")
+}
+
 // ResyncActiveLocalTools updates any synced CLI tools that currently point at 127.0.0.1:*
 // whenever HacBox's mixed proxy port changes.
 func ResyncActiveLocalTools(dataDir string, newPort int) {

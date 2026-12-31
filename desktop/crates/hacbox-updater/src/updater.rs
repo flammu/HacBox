@@ -37,6 +37,9 @@ pub struct DesktopUpdaterConfig {
     pub preferred_update_asset_keys: Vec<String>,
     pub updates_dir: PathBuf,
     pub data_dir: PathBuf,
+    /// On macOS the presence of --data-dir selects an isolated desktop, even
+    /// when it names the normal profile.
+    pub explicit_data_dir: bool,
     pub executable_path: PathBuf,
     pub core_binary_path: PathBuf,
     pub is_packaged: bool,
@@ -55,6 +58,7 @@ impl DesktopUpdaterConfig {
     pub fn from_app_paths(
         current_version: impl Into<String>,
         paths: &AppPaths,
+        explicit_data_dir: bool,
         get_proxy_port: ProxyPortFn,
         applier: Option<Arc<dyn UpdateApplier>>,
     ) -> Self {
@@ -64,6 +68,7 @@ impl DesktopUpdaterConfig {
             preferred_update_asset_keys: Vec::new(),
             updates_dir: paths.updates_dir.clone(),
             data_dir: paths.data_dir.clone(),
+            explicit_data_dir,
             executable_path: paths.executable_path.clone(),
             core_binary_path: paths.core_binary_path.clone(),
             is_packaged: paths.is_packaged,
@@ -82,6 +87,24 @@ impl DesktopUpdaterConfig {
             on_state_change: None,
             on_quit_for_update: None,
         }
+    }
+
+    fn relaunch_args(&self) -> Vec<String> {
+        let include_dir = if self.target == DesktopTarget::MacOsArm64 {
+            self.explicit_data_dir
+        } else {
+            let default_dir = hacbox_platform::default_os_data_dir();
+            let configured_dir =
+                hacbox_platform::read_custom_data_dir(&default_dir).unwrap_or(default_dir);
+            !hacbox_platform::paths_equal(&self.data_dir, &configured_dir)
+        };
+        let mut args = Vec::new();
+        if include_dir && !self.data_dir.as_os_str().is_empty() {
+            args.push("--data-dir".into());
+            args.push(self.data_dir.to_string_lossy().into_owned());
+        }
+        args.push("--show".into());
+        args
     }
 }
 
@@ -1377,20 +1400,6 @@ impl DesktopUpdater {
             return Err(msg);
         };
 
-        let mut relaunch_args = vec!["--show".to_string()];
-        let default_dir = hacbox_platform::default_os_data_dir();
-        let configured_dir =
-            hacbox_platform::read_custom_data_dir(&default_dir).unwrap_or(default_dir);
-        if !self.config.data_dir.as_os_str().is_empty()
-            && !hacbox_platform::paths_equal(&self.config.data_dir, &configured_dir)
-        {
-            relaunch_args = vec![
-                "--data-dir".to_string(),
-                self.config.data_dir.to_string_lossy().into_owned(),
-                "--show".to_string(),
-            ];
-        }
-
         let req = UpdateApplyRequest {
             package_path: pkg_path,
             sha256: expected_sha,
@@ -1400,7 +1409,7 @@ impl DesktopUpdater {
             executable_path: self.config.executable_path.clone(),
             core_binary_path: self.config.core_binary_path.clone(),
             current_pid: std::process::id(),
-            relaunch_args,
+            relaunch_args: self.config.relaunch_args(),
         };
 
         match applier.apply_update(&req) {
@@ -1761,6 +1770,7 @@ mod tests {
             preferred_update_asset_keys: Vec::new(),
             updates_dir: dir.join("updates"),
             data_dir: dir.to_path_buf(),
+            explicit_data_dir: false,
             executable_path: dir.join("HacBox.exe"),
             core_binary_path: dir.join("hacbox-core.exe"),
             is_packaged: true,
@@ -1777,6 +1787,20 @@ mod tests {
             applier: None,
             on_state_change: None,
             on_quit_for_update: None,
+        }
+    }
+
+    #[test]
+    fn mac_update_keeps_explicit_data_dir_even_for_the_default_profile() {
+        let default = hacbox_platform::default_os_data_dir();
+        for dir in [default.clone(), default.join("Separate Profile")] {
+            let mut cfg = base_cfg(&dir, DesktopTarget::MacOsArm64, None, String::new());
+            assert_eq!(cfg.relaunch_args(), ["--show"]);
+            cfg.explicit_data_dir = true;
+            assert_eq!(
+                cfg.relaunch_args(),
+                ["--data-dir", dir.to_str().unwrap(), "--show"]
+            );
         }
     }
 

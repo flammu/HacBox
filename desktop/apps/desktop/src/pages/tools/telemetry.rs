@@ -9,20 +9,25 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hacbox_core_client::{ActiveConnection, AppTrafficRankItem, CoreLogEntry, PerAppEntry};
+use hacbox_core_client::{
+    ActiveConnection, AppTrafficRankItem, CoreLogEntry, PerAppEntry, normalize_core_log_level,
+};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     ResolvedLocale, SegmentOption, StatusTone, ToastTone, TrafficStackedBarChartSpec,
     TrafficStackedBarEntry, UiStrings, app_icon_tile, empty_state, flag_text_inline, format_bytes,
-    format_timestamp_hms, hac_icon, hairline_divider, hairline_divider_inset, prism_card,
-    prism_embedded_header, prism_group_label, prism_grouped_card, prism_pill_button,
-    prism_popover_menu, prism_segmented_control, prism_sticky_page_for, prism_toolbar,
-    prism_top_icon_button, search_pill, status_badge, status_dot, tiny_tag_pill,
-    traffic_split_bar_minimal, traffic_stacked_bar_chart,
+    format_duration_ms, format_speed, format_timestamp_hms, hac_icon, hairline_divider,
+    hairline_divider_inset, prism_card, prism_embedded_header, prism_group_label,
+    prism_grouped_card, prism_modal_form_group, prism_pill_button, prism_popover_menu,
+    prism_segmented_control, prism_sticky_page_for, prism_toolbar, prism_top_icon_button,
+    search_pill, status_badge, status_dot, tiny_tag_pill, traffic_split_bar_minimal,
+    traffic_stacked_bar_chart,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
-use crate::app_state::{ConfirmDialogState, HacAppState, QuickRouteDraft};
+use crate::app_state::{
+    ConfirmDialogState, ConnectionDetailState, HacAppState, QuickRouteDraft, current_unix_ms,
+};
 use crate::commands::AppCommand;
 use crate::pages::tool_pages::show_embedded_detail_header;
 
@@ -43,13 +48,673 @@ fn connection_matches(c: &ActiveConnection, filter: usize, query: &str) -> bool 
         || [
             &c.domain,
             &c.destination,
+            &c.origin_destination,
+            &c.source,
             &c.process_name,
             &c.process,
             &c.outbound,
+            &c.inbound,
             &c.rule,
         ]
         .iter()
         .any(|value| value.to_lowercase().contains(query))
+        || c.chains
+            .iter()
+            .any(|hop| hop.to_lowercase().contains(query))
+}
+
+fn format_connection_chains(conn: &ActiveConnection, s: &'static UiStrings) -> String {
+    let base = if !conn.chains.is_empty() {
+        conn.chains
+            .iter()
+            .map(|h| h.trim())
+            .filter(|h| !h.is_empty())
+            .collect::<Vec<_>>()
+            .join(" → ")
+    } else if !conn.outbound.trim().is_empty() {
+        conn.outbound.trim().to_string()
+    } else if conn.is_direct {
+        s.outbound_direct.to_string()
+    } else {
+        "--".to_string()
+    };
+    let ob_type = conn.outbound_type.trim();
+    if ob_type.is_empty() || base == "--" {
+        return base;
+    }
+    let leaf = conn
+        .chains
+        .last()
+        .map(String::as_str)
+        .unwrap_or(conn.outbound.as_str())
+        .trim();
+    if !leaf.is_empty() && leaf.eq_ignore_ascii_case(ob_type) {
+        base
+    } else {
+        format!("{base} [{}]", ob_type.to_ascii_uppercase())
+    }
+}
+
+fn format_connection_net_proto(conn: &ActiveConnection) -> String {
+    let net = conn.network.trim().to_ascii_uppercase();
+    let proto = conn.protocol.trim().to_ascii_uppercase();
+    match (net.is_empty(), proto.is_empty()) {
+        (false, false) => format!("{net} / {proto}"),
+        (false, true) => net,
+        (true, false) => proto,
+        (true, true) => "--".to_string(),
+    }
+}
+
+fn format_connection_summary(
+    detail: &ConnectionDetailState,
+    s: &'static UiStrings,
+    now_ms: i64,
+) -> String {
+    let conn = &detail.snapshot;
+    let chains = format_connection_chains(conn, s);
+    let net_proto = format_connection_net_proto(conn);
+    let started = if conn.start_time_ms > 0 {
+        format_timestamp_hms(conn.start_time_ms)
+    } else {
+        "--".to_string()
+    };
+    let duration = if conn.start_time_ms > 0 {
+        let end = detail.closed_at_ms.unwrap_or(now_ms);
+        format_duration_ms(end.saturating_sub(conn.start_time_ms).max(0) as u64)
+    } else {
+        "--".to_string()
+    };
+    let mut lines = vec![
+        format!("{}: {chains}", s.conn_field_chains),
+        format!(
+            "{}: {}",
+            s.conn_field_rule,
+            if conn.rule.trim().is_empty() {
+                "--"
+            } else {
+                conn.rule.trim()
+            }
+        ),
+        format!(
+            "{}: {}",
+            s.conn_field_inbound,
+            if conn.inbound.trim().is_empty() {
+                "--"
+            } else {
+                conn.inbound.trim()
+            }
+        ),
+        format!("{}: {net_proto}", s.conn_field_net_proto),
+        format!(
+            "{}: {}",
+            s.conn_field_host,
+            if conn.domain.trim().is_empty() {
+                "--"
+            } else {
+                conn.domain.trim()
+            }
+        ),
+        format!(
+            "{}: {}",
+            s.conn_field_destination,
+            if conn.destination.trim().is_empty() {
+                "--"
+            } else {
+                conn.destination.trim()
+            }
+        ),
+    ];
+    if !conn.origin_destination.trim().is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            s.conn_field_origin_dest,
+            conn.origin_destination.trim()
+        ));
+    }
+    lines.push(format!(
+        "{}: {}",
+        s.conn_field_source,
+        if conn.source.trim().is_empty() {
+            "--"
+        } else {
+            conn.source.trim()
+        }
+    ));
+    let proc_name = if conn.process_name.trim().is_empty() {
+        s.unknown_process
+    } else {
+        conn.process_name.trim()
+    };
+    lines.push(format!("{}: {proc_name}", s.conn_col_process));
+    if !conn.process.trim().is_empty() {
+        lines.push(format!("{}: {}", s.conn_field_path, conn.process.trim()));
+    }
+    if conn.pid > 0 {
+        lines.push(format!("PID: {}", conn.pid));
+    }
+    if conn.uid >= 0 {
+        lines.push(format!("UID: {}", conn.uid));
+    }
+    lines.push(format!("{}: {started}", s.conn_field_started));
+    lines.push(format!("{}: {duration}", s.conn_col_duration));
+    lines.push(format!(
+        "{}: {}",
+        s.traffic_download_label,
+        format_bytes(conn.download.max(0) as u64)
+    ));
+    lines.push(format!(
+        "{}: {}",
+        s.traffic_upload_label,
+        format_bytes(conn.upload.max(0) as u64)
+    ));
+    lines.join("\n")
+}
+
+fn conn_add_app_label(state: &HacAppState, s: &'static UiStrings) -> Option<&'static str> {
+    let use_winbridge = state.bridge_supported()
+        && state.settings.win_bridge_enabled
+        && !state.settings.tun_enabled;
+    let use_tun_per_app = state.settings.tun_enabled && state.settings.per_app_enabled;
+    if use_winbridge {
+        Some(s.conn_add_winbridge)
+    } else if use_tun_per_app {
+        Some(if state.settings.per_app_bypass_mode {
+            s.conn_add_bypass
+        } else {
+            s.conn_add_app_proxy
+        })
+    } else {
+        None
+    }
+}
+
+fn detail_copy_row(
+    theme: &HacTheme,
+    key: impl Into<String>,
+    label: &str,
+    value: String,
+    mono: bool,
+    copy_payload: Option<String>,
+    trailing_badge: Option<El>,
+) -> El {
+    let t = &theme.tokens;
+    let key_str = key.into();
+    let can_copy = copy_payload
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "--");
+
+    let mut value_el = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .justify_end()
+        .center_y()
+        .gap(6.0)
+        .child(
+            text(value.clone())
+                .font(if mono {
+                    theme.ty.mono_sm
+                } else {
+                    theme.ty.caption_medium
+                })
+                .color(if value == "--" { t.text_faint } else { t.text })
+                .wrap()
+                .shrink(),
+        );
+    if let Some(badge) = trailing_badge {
+        value_el = value_el.child(badge);
+    }
+
+    let base = row()
+        .key(key_str)
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(12.0)
+        .items_start()
+        .justify_between()
+        .child(
+            text(label.to_owned())
+                .font(theme.ty.caption)
+                .color(t.text_muted)
+                .single_line()
+                .shrink_by(0.0),
+        )
+        .child(value_el);
+
+    if can_copy && let Some(payload) = copy_payload {
+        base.role("button")
+            .label(format!("{label} {value}"))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(t.hover)
+            .press_fill(t.pressed)
+            .on_press(move |st: &mut HacAppState, tx: &mut Tx| {
+                st.copy_text_with_toast(tx, payload.clone());
+            })
+    } else {
+        base
+    }
+}
+
+pub(super) fn view_connection_detail_modal(
+    state: &HacAppState,
+    detail: &ConnectionDetailState,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let t = &theme.tokens;
+    let conn = &detail.snapshot;
+    let now_ms = current_unix_ms();
+    let target = if !conn.domain.trim().is_empty() {
+        conn.domain.as_str()
+    } else if !conn.destination.trim().is_empty() {
+        conn.destination.as_str()
+    } else {
+        conn.id.as_str()
+    };
+
+    let status_pill = if detail.closed {
+        status_badge(theme, s.conn_status_closed, StatusTone::Neutral)
+            .key("conn-detail-status-closed")
+    } else {
+        status_badge(theme, s.conn_status_active, StatusTone::Success)
+            .key("conn-detail-status-active")
+    };
+
+    let header_strip = row()
+        .key("conn-detail-header-strip")
+        .w_full()
+        .px(4.0)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text(target.to_owned())
+                .font(theme.ty.mono_sm)
+                .color(t.text)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(status_pill);
+
+    // 1. Route section
+    let chains_val = format_connection_chains(conn, s);
+    let rule_val = if conn.rule.trim().is_empty() {
+        "--".to_string()
+    } else {
+        conn.rule.trim().to_string()
+    };
+    let inbound_val = if conn.inbound.trim().is_empty() {
+        "--".to_string()
+    } else {
+        conn.inbound.trim().to_string()
+    };
+    let net_proto_val = format_connection_net_proto(conn);
+    let fake_ip_badge = conn
+        .fake_ip
+        .then(|| tiny_tag_pill(theme, "FakeIP", Some(t.amber)).key("conn-detail-fakeip-badge"));
+    let route_section = col()
+        .key("conn-detail-sec-route")
+        .w_full()
+        .gap(2.0)
+        .child(prism_group_label(theme, s.conn_sec_route))
+        .child(prism_modal_form_group(
+            theme,
+            vec![
+                detail_copy_row(
+                    theme,
+                    "conn-detail-chains",
+                    s.conn_field_chains,
+                    chains_val.clone(),
+                    false,
+                    Some(chains_val),
+                    None,
+                ),
+                detail_copy_row(
+                    theme,
+                    "conn-detail-rule",
+                    s.conn_field_rule,
+                    rule_val.clone(),
+                    true,
+                    Some(rule_val),
+                    None,
+                ),
+                detail_copy_row(
+                    theme,
+                    "conn-detail-inbound",
+                    s.conn_field_inbound,
+                    inbound_val.clone(),
+                    true,
+                    Some(inbound_val),
+                    None,
+                ),
+                detail_copy_row(
+                    theme,
+                    "conn-detail-net-proto",
+                    s.conn_field_net_proto,
+                    net_proto_val.clone(),
+                    true,
+                    Some(net_proto_val),
+                    fake_ip_badge,
+                ),
+            ],
+        ));
+
+    // 2. Endpoints section
+    let host_val = if conn.domain.trim().is_empty() {
+        "--".to_string()
+    } else {
+        conn.domain.trim().to_string()
+    };
+    let dest_val = if conn.destination.trim().is_empty() {
+        "--".to_string()
+    } else {
+        conn.destination.trim().to_string()
+    };
+    let src_val = if conn.source.trim().is_empty() {
+        "--".to_string()
+    } else {
+        conn.source.trim().to_string()
+    };
+    let mut endpoint_rows = vec![
+        detail_copy_row(
+            theme,
+            "conn-detail-host",
+            s.conn_field_host,
+            host_val.clone(),
+            true,
+            Some(host_val),
+            None,
+        ),
+        detail_copy_row(
+            theme,
+            "conn-detail-dest",
+            s.conn_field_destination,
+            dest_val.clone(),
+            true,
+            Some(dest_val),
+            None,
+        ),
+    ];
+    if !conn.origin_destination.trim().is_empty() {
+        let orig = conn.origin_destination.trim().to_string();
+        endpoint_rows.push(detail_copy_row(
+            theme,
+            "conn-detail-origin-dest",
+            s.conn_field_origin_dest,
+            orig.clone(),
+            true,
+            Some(orig),
+            None,
+        ));
+    }
+    endpoint_rows.push(detail_copy_row(
+        theme,
+        "conn-detail-source",
+        s.conn_field_source,
+        src_val.clone(),
+        true,
+        Some(src_val),
+        None,
+    ));
+    let endpoints_section = col()
+        .key("conn-detail-sec-endpoints")
+        .w_full()
+        .gap(2.0)
+        .child(prism_group_label(theme, s.conn_sec_endpoints))
+        .child(prism_modal_form_group(theme, endpoint_rows));
+
+    // 3. Process section
+    let proc_display = if conn.process_name.trim().is_empty() {
+        s.unknown_process.to_string()
+    } else {
+        conn.process_name.trim().to_string()
+    };
+    let proc_copy =
+        (!conn.process_name.trim().is_empty()).then(|| conn.process_name.trim().to_string());
+    let path_val = if conn.process.trim().is_empty() {
+        "--".to_string()
+    } else {
+        conn.process.trim().to_string()
+    };
+    let mut proc_rows = vec![
+        detail_copy_row(
+            theme,
+            "conn-detail-proc",
+            s.conn_col_process,
+            proc_display,
+            false,
+            proc_copy,
+            None,
+        ),
+        detail_copy_row(
+            theme,
+            "conn-detail-path",
+            s.conn_field_path,
+            path_val.clone(),
+            true,
+            Some(path_val),
+            None,
+        ),
+    ];
+    if conn.pid > 0 {
+        let pid_str = conn.pid.to_string();
+        proc_rows.push(detail_copy_row(
+            theme,
+            "conn-detail-pid",
+            "PID",
+            pid_str.clone(),
+            true,
+            Some(pid_str),
+            None,
+        ));
+    }
+    if conn.uid >= 0 {
+        let uid_str = conn.uid.to_string();
+        proc_rows.push(detail_copy_row(
+            theme,
+            "conn-detail-uid",
+            "UID",
+            uid_str.clone(),
+            true,
+            Some(uid_str),
+            None,
+        ));
+    }
+    let process_section = col()
+        .key("conn-detail-sec-process")
+        .w_full()
+        .gap(2.0)
+        .child(prism_group_label(theme, s.conn_sec_process))
+        .child(prism_modal_form_group(theme, proc_rows));
+
+    // 4. Traffic & Timing section
+    let started_val = if conn.start_time_ms > 0 {
+        format_timestamp_hms(conn.start_time_ms)
+    } else {
+        "--".to_string()
+    };
+    let duration_val = if conn.start_time_ms > 0 {
+        let end = detail.closed_at_ms.unwrap_or(now_ms);
+        format_duration_ms(end.saturating_sub(conn.start_time_ms).max(0) as u64)
+    } else {
+        "--".to_string()
+    };
+    let down_bytes = format_bytes(conn.download.max(0) as u64);
+    let up_bytes = format_bytes(conn.upload.max(0) as u64);
+    let down_val = if detail.closed {
+        down_bytes
+    } else {
+        format!("{down_bytes}  ↓ {}", format_speed(detail.down_rate))
+    };
+    let up_val = if detail.closed {
+        up_bytes
+    } else {
+        format!("{up_bytes}  ↑ {}", format_speed(detail.up_rate))
+    };
+    let traffic_section = col()
+        .key("conn-detail-sec-traffic")
+        .w_full()
+        .gap(2.0)
+        .child(prism_group_label(theme, s.conn_sec_traffic))
+        .child(prism_modal_form_group(
+            theme,
+            vec![
+                detail_copy_row(
+                    theme,
+                    "conn-detail-started",
+                    s.conn_field_started,
+                    started_val,
+                    true,
+                    None,
+                    None,
+                ),
+                detail_copy_row(
+                    theme,
+                    "conn-detail-duration",
+                    s.conn_col_duration,
+                    duration_val,
+                    true,
+                    None,
+                    None,
+                ),
+                detail_copy_row(
+                    theme,
+                    "conn-detail-download",
+                    s.traffic_download_label,
+                    down_val,
+                    true,
+                    None,
+                    None,
+                ),
+                detail_copy_row(
+                    theme,
+                    "conn-detail-upload",
+                    s.traffic_upload_label,
+                    up_val,
+                    true,
+                    None,
+                    None,
+                ),
+            ],
+        ));
+
+    let body = vec![
+        header_strip,
+        route_section,
+        endpoints_section,
+        process_section,
+        traffic_section,
+    ];
+
+    // Footer actions
+    let mut footer_btns: Vec<El> = Vec::new();
+    let is_direct = conn.is_direct || conn.outbound.trim().eq_ignore_ascii_case("DIRECT");
+    let host = quick_route_host(&conn.domain);
+    let proc_for_route = conn.process_name.trim();
+    let proc_for_route = if proc_for_route.contains([',', ';', '\r', '\n']) {
+        ""
+    } else {
+        proc_for_route
+    };
+    if state.settings.outbound_mode.eq_ignore_ascii_case("RULE")
+        && (!host.is_empty() || !proc_for_route.is_empty())
+    {
+        let domain = host.clone();
+        let p_name = proc_for_route.to_owned();
+        let group_id = state.active_outbound_group_id();
+        footer_btns.push(prism_pill_button(
+            theme,
+            "conn-detail-quick-route",
+            s.conn_route_via_btn,
+            Some(HacGlyph::Route),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Sm,
+            false,
+            move |st: &mut HacAppState| {
+                let mode_by_domain = !domain.is_empty();
+                st.open_quick_route(QuickRouteDraft {
+                    process_name: p_name.clone(),
+                    domain: domain.clone(),
+                    mode_by_domain,
+                    outbound: if is_direct { "proxy" } else { "direct" }.to_string(),
+                    group_id,
+                    saving: false,
+                });
+            },
+        ));
+    }
+
+    if let Some(label) = conn_add_app_label(state, s)
+        && (!conn.process.trim().is_empty() || !conn.process_name.trim().is_empty())
+    {
+        let conn_clone = conn.clone();
+        footer_btns.push(prism_pill_button(
+            theme,
+            "conn-detail-add-app",
+            label,
+            Some(HacGlyph::Add),
+            PrismButtonVariant::Secondary,
+            PrismButtonSize::Sm,
+            false,
+            move |st: &mut HacAppState| quick_add_connection_app(st, &conn_clone),
+        ));
+    }
+
+    let summary = format_connection_summary(detail, s, now_ms);
+    footer_btns.push(prism_pill_button(
+        theme,
+        "conn-detail-copy-summary",
+        s.conn_copy_summary,
+        Some(HacGlyph::Copy),
+        PrismButtonVariant::Secondary,
+        PrismButtonSize::Sm,
+        false,
+        move |st: &mut HacAppState, tx: &mut Tx| {
+            st.copy_text_with_toast(tx, summary.clone());
+        },
+    ));
+
+    let conn_id = detail.id.clone();
+    footer_btns.push(prism_pill_button(
+        theme,
+        "conn-detail-close-conn",
+        s.conn_close_tip,
+        Some(HacGlyph::Close),
+        PrismButtonVariant::Danger,
+        PrismButtonSize::Sm,
+        detail.closed,
+        move |st: &mut HacAppState| {
+            st.dispatch(AppCommand::CloseConnection(conn_id.clone()));
+        },
+    ));
+
+    let footer = vec![
+        row()
+            .key("conn-detail-footer-wrap")
+            .w_full()
+            .flex_wrap()
+            .justify_end()
+            .center_y()
+            .gap(8.0)
+            .children(footer_btns),
+    ];
+
+    super::modals::prism_modal_sheet(
+        theme,
+        "modal-connection-detail",
+        s.conn_detail_title,
+        None,
+        560.0,
+        Some(640.0),
+        body,
+        footer,
+        layer,
+    );
 }
 
 fn quick_add_connection_app(st: &mut HacAppState, conn: &ActiveConnection) {
@@ -893,21 +1558,7 @@ pub fn view_connections(
         ))],
     );
 
-    let use_winbridge = state.bridge_supported()
-        && state.settings.win_bridge_enabled
-        && !state.settings.tun_enabled;
-    let use_tun_per_app = state.settings.tun_enabled && state.settings.per_app_enabled;
-    let add_app_label = if use_winbridge {
-        Some(s.conn_add_winbridge)
-    } else if use_tun_per_app {
-        Some(if state.settings.per_app_bypass_mode {
-            s.conn_add_bypass
-        } else {
-            s.conn_add_app_proxy
-        })
-    } else {
-        None
-    };
+    let add_app_label = conn_add_app_label(state, s);
 
     let list_el = if filtered.is_empty() {
         prism_card(
@@ -978,11 +1629,26 @@ pub fn view_connections(
             if !conn.rule.trim().is_empty() {
                 meta_parts.push(format!("{}{}", s.rule_prefix, conn.rule));
             }
-            meta_parts.push(format!(
-                "↓ {}  ↑ {}",
-                format_bytes(conn.download.max(0) as u64),
-                format_bytes(conn.upload.max(0) as u64)
-            ));
+            let rate = state
+                .connection_rates
+                .get(&conn.id)
+                .copied()
+                .unwrap_or_default();
+            if rate.down_rate > 0 || rate.up_rate > 0 {
+                meta_parts.push(format!(
+                    "↓ {} ({})  ↑ {} ({})",
+                    format_bytes(conn.download.max(0) as u64),
+                    format_speed(rate.down_rate),
+                    format_bytes(conn.upload.max(0) as u64),
+                    format_speed(rate.up_rate)
+                ));
+            } else {
+                meta_parts.push(format!(
+                    "↓ {}  ↑ {}",
+                    format_bytes(conn.download.max(0) as u64),
+                    format_bytes(conn.upload.max(0) as u64)
+                ));
+            }
             let line2 = text(meta_parts.join("  "))
                 .font(theme.ty.caption)
                 .color(t.text_muted)
@@ -1074,23 +1740,35 @@ pub fn view_connections(
                 .child(hac_icon(HacGlyph::Close, 13.0, t.red, false));
             action_row = action_row.child(close_btn);
 
+            let conn_for_detail = (*conn).clone();
+            let detail_trigger = col()
+                .key(format!("conn-row-{key}"))
+                .role("button")
+                .label(target.to_owned())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .px(16.0)
+                .py(13.0)
+                .gap(4.0)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
+                .on_press(move |st: &mut HacAppState| {
+                    st.open_connection_detail(&conn_for_detail);
+                })
+                .child(line1)
+                .child(line2);
+
             rows.push(
                 row()
                     .w_full()
-                    .px(16.0)
-                    .py(13.0)
-                    .gap(12.0)
+                    .pr(16.0)
+                    .gap(8.0)
                     .center_y()
                     .justify_between()
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(4.0)
-                            .child(line1)
-                            .child(line2),
-                    )
+                    .child(detail_trigger)
                     .child(action_row),
             );
         }
@@ -1295,7 +1973,36 @@ pub fn view_logs(
         ))],
     );
 
-    let list_card = if filtered.is_empty() {
+    let core_log_disabled =
+        normalize_core_log_level(state.settings.core_log_level.as_deref()) == "disabled";
+
+    let list_card = if core_log_disabled {
+        prism_card(
+            theme,
+            vec![empty_state(
+                theme,
+                s.logs_disabled_title,
+                "",
+                Some(prism_pill_button(
+                    theme,
+                    "logs-enable-logging-btn",
+                    s.logs_enable_btn,
+                    Some(HacGlyph::Play),
+                    PrismButtonVariant::Primary,
+                    PrismButtonSize::Md,
+                    false,
+                    |st: &mut HacAppState| {
+                        st.settings.core_log_level = Some("info".to_string());
+                        st.dispatch(AppCommand::SaveSettings {
+                            settings: Box::new(st.settings.clone()),
+                            fields: vec!["coreLogLevel".into()],
+                            reload_if_running: true,
+                        });
+                    },
+                )),
+            )],
+        )
+    } else if filtered.is_empty() {
         prism_card(theme, vec![empty_state(theme, s.no_log_output, "", None)])
     } else {
         let mut rows = Vec::with_capacity(filtered.len());
@@ -1475,5 +2182,163 @@ fn node_traffic_display_fallback_handles_live_snapshot_legacy_and_tombstone() {
         assert!(!label.contains("#-1"));
         assert!(!label.contains('·'));
         assert!(proto.is_none());
+    }
+}
+
+#[test]
+fn connection_rates_and_detail_modal_live_update_and_freeze_on_close() {
+    use crate::app_state::{ActiveModal, LaunchOptions};
+    use crate::commands::CommandBus;
+    use hacbox_ui::{PaletteId, ResolvedAppearance, ResolvedLocale, strings_for};
+    use rune::{Env, Runtime};
+    use std::sync::mpsc;
+
+    let (tx, _rx) = mpsc::channel();
+    let mut state = HacAppState::new(
+        CommandBus::new(tx),
+        LaunchOptions::default(),
+        "0.3.2".into(),
+        String::new(),
+    );
+    state.settings.language = "en".into();
+    state.settings.outbound_mode = "RULE".into();
+
+    let c1 = ActiveConnection {
+        id: "c-42".into(),
+        network: "tcp".into(),
+        source: "192.0.2.5:51234".into(),
+        destination: "198.51.100.8:443".into(),
+        domain: "api.example".into(),
+        protocol: "tls".into(),
+        outbound: "HK-01".into(),
+        rule: "domain_suffix=example".into(),
+        process: "C:\\Apps\\Browser.exe".into(),
+        process_name: "Browser.exe".into(),
+        start_time_ms: 1_000_000,
+        upload: 1000,
+        download: 4000,
+        inbound: "tun/tun-in".into(),
+        chains: vec!["Proxy".into(), "HK-01".into()],
+        outbound_type: "vless".into(),
+        origin_destination: "198.18.0.2:443".into(),
+        fake_ip: true,
+        uid: 1000,
+        pid: 4321,
+        is_direct: false,
+    };
+
+    state.apply_connections(vec![c1.clone()], 1_005_000);
+    state.open_connection_detail(&c1);
+    assert!(matches!(state.modal, ActiveModal::ConnectionDetail(_)));
+
+    // 1 second later, bytes increase -> per-connection rate computed and modal updates live.
+    let mut c1_next = c1.clone();
+    c1_next.upload = 3000;
+    c1_next.download = 14000;
+    state.apply_connections(vec![c1_next], 1_006_000);
+    let rate = state.connection_rates.get("c-42").copied().unwrap();
+    assert_eq!(rate.up_rate, 2000);
+    assert_eq!(rate.down_rate, 10000);
+    match &state.modal {
+        ActiveModal::ConnectionDetail(d) => {
+            assert!(!d.closed);
+            assert_eq!(d.up_rate, 2000);
+            assert_eq!(d.down_rate, 10000);
+            assert_eq!(d.snapshot.download, 14000);
+        }
+        other => panic!("expected ConnectionDetail, got {other:?}"),
+    }
+
+    // Connection disappears from snapshot -> modal stays open, frozen with Closed badge.
+    state.apply_connections(vec![], 1_007_500);
+    match &state.modal {
+        ActiveModal::ConnectionDetail(d) => {
+            assert!(d.closed);
+            assert_eq!(d.closed_at_ms, Some(1_007_500));
+            assert_eq!(d.up_rate, 0);
+            assert_eq!(d.down_rate, 0);
+            assert_eq!(d.snapshot.download, 14000);
+        }
+        other => panic!("expected frozen ConnectionDetail, got {other:?}"),
+    }
+
+    fn render_detail(st: &HacAppState, _cx: &mut Cx<HacAppState>) -> El {
+        let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        let s = strings_for(ResolvedLocale::En);
+        let mut layer = Vec::new();
+        if let ActiveModal::ConnectionDetail(ref d) = st.modal {
+            view_connection_detail_modal(st, d, &theme, s, &mut layer);
+        }
+        rune_kit::root(col().key("conn-detail-test-root").w_full().h_full(), layer)
+    }
+
+    let mut rt = Runtime::new(state, render_detail, (900.0, 760.0), Env::new(false, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    assert!(rt.key_warnings().unwrap().is_empty());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "Proxy → HK-01 [VLESS]"));
+    assert!(texts.iter().any(|t| t == "FakeIP"));
+    assert!(texts.iter().any(|t| t == "198.18.0.2:443"));
+    assert!(texts.iter().any(|t| t == "4321"));
+    assert!(texts.iter().any(|t| t == "1000"));
+    assert!(texts.iter().any(|t| t == "Closed"));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains('·') || t.contains('•') || t.contains('・')),
+        "connection detail must contain zero middle dots: {texts:?}"
+    );
+}
+
+#[test]
+fn logs_view_renders_disabled_empty_state_with_one_click_enable() {
+    use crate::app_state::LaunchOptions;
+    use crate::commands::CommandBus;
+    use hacbox_ui::{PaletteId, ResolvedAppearance, ResolvedLocale, strings_for};
+    use rune::{Env, Runtime};
+    use std::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel();
+    let mut state = HacAppState::new(
+        CommandBus::new(tx),
+        LaunchOptions::default(),
+        "0.3.2".into(),
+        String::new(),
+    );
+    state.settings.language = "en".into();
+    state.settings.core_log_level = Some("disabled".into());
+
+    fn render_logs(st: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+        let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        let s = strings_for(ResolvedLocale::En);
+        let mut layer = Vec::new();
+        let body = view_logs(st, &theme, s, cx, &mut layer);
+        rune_kit::root(
+            col().key("logs-test-root").w_full().h_full().child(body),
+            layer,
+        )
+    }
+
+    let mut rt = Runtime::new(state, render_logs, (840.0, 520.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let (x, y) = rt
+        .find("logs-enable-logging-btn")
+        .expect("disabled logs must render Enable Logging CTA");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.05);
+    assert_eq!(rt.state.settings.core_log_level.as_deref(), Some("info"));
+    match rx.try_recv().expect("must dispatch SaveSettings") {
+        AppCommand::SaveSettings {
+            settings,
+            fields,
+            reload_if_running,
+        } => {
+            assert_eq!(settings.core_log_level.as_deref(), Some("info"));
+            assert_eq!(fields, vec!["coreLogLevel".to_string()]);
+            assert!(reload_if_running);
+        }
+        other => panic!("unexpected command: {other:?}"),
     }
 }

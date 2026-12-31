@@ -658,10 +658,12 @@ object CloudSyncEngine {
         } catch (_: LinkageError) {
             val includeRe = if (mode.includeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.includeRegex) ?: return false
             val excludeRe = if (mode.excludeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.excludeRegex) ?: return false
+            val manualExcludes = mode.excludedNodeNames.mapNotNullTo(HashSet()) { it.trim().takeIf(String::isNotEmpty) }
             candidates.any { p ->
                 !p.protocol.equals("CUSTOM", ignoreCase = true) &&
                     !p.protocol.equals("SHADOWTLS", ignoreCase = true) &&
                     (!mode.excludeInfoNodes || !smartInfoExcludeRegex.containsMatchIn(p.name)) &&
+                    p.name.trim() !in manualExcludes &&
                     (includeRe == null || includeRe.containsMatchIn(p.name)) &&
                     (excludeRe == null || !excludeRe.containsMatchIn(p.name))
             }
@@ -715,9 +717,10 @@ object CloudSyncEngine {
             val targetGid = if (mappedPid in insertedProfileByGroup[mappedGid].orEmpty()) mappedGid else actualGid
             nextLastByGroup[targetGid] = mappedPid
         }
+        val remappedSmart = cur.smartMode.remapGroups(groupRec::remapOriginGroupId)
         return cur.copy(
-            smartMode = if (cur.smartMode.active) {
-                val mapped = groupRec.remapOriginGroupId(cur.smartMode.activeGroupId)
+            smartMode = if (remappedSmart.active) {
+                val mapped = groupRec.remapOriginGroupId(remappedSmart.activeGroupId)
                 val mappedProfiles = if (mapped != null && mapped > 0L) {
                     insertedProfiles.filter { it.id > 0L && it.groupId == mapped }
                 } else {
@@ -725,9 +728,9 @@ object CloudSyncEngine {
                 }
                 if (mapped == null || mapped <= 0L || mapped !in insertedGroupIds || mapped != nextGroupId ||
                     nextProfileId !in insertedProfileByGroup[mapped].orEmpty() ||
-                    !hasEligibleSmartCandidate(cur.smartMode, mappedProfiles)) cur.smartMode.deselect()
-                else cur.smartMode.copy(activeGroupId = mapped)
-            } else cur.smartMode,
+                    !hasEligibleSmartCandidate(remappedSmart.effectiveForGroup(mapped), mappedProfiles)) remappedSmart.deselect()
+                else remappedSmart.copy(activeGroupId = mapped)
+            } else remappedSmart,
             selectedGroupId = nextGroupId,
             selectedProfileId = nextProfileId,
             lastProfileByGroup = nextLastByGroup,

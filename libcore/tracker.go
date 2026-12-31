@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,16 +31,23 @@ type trackedConnection struct {
 	profileID    int64
 	id           string
 	network      string
+	inbound      string
 	source       string
 	destination  string
 	sourceAddr   M.Socksaddr
 	destAddr     M.Socksaddr
+	originDest   M.Socksaddr
+	fakeIP       bool
 	domain       string
 	protocol     string
 	outbound     string
+	outboundType string
+	chains       []string
 	isDirect     bool
 	rule         string
 	process      string
+	uid          int32
+	pid          uint32
 	srcAddr      netip.AddrPort
 	origDstAddr  netip.AddrPort
 	remoteFamily atomic.Int32 // 0=unknown, 4=IPv4, 6=IPv6 (set from actual outbound socket)
@@ -103,19 +111,26 @@ func normalizeRootDomain(raw string) string {
 }
 
 type ConnectionSnapshot struct {
-	ID          string `json:"id"`
-	Network     string `json:"network"`
-	Source      string `json:"source"`
-	Destination string `json:"destination"`
-	Domain      string `json:"domain"`
-	Protocol    string `json:"protocol"`
-	IsDirect    bool   `json:"isDirect"`
-	Outbound    string `json:"outbound"`
-	Rule        string `json:"rule"`
-	Process     string `json:"process"`
-	StartTimeMs int64  `json:"startTimeMs"`
-	Upload      int64  `json:"upload"`
-	Download    int64  `json:"download"`
+	ID                string   `json:"id"`
+	Network           string   `json:"network"`
+	Source            string   `json:"source"`
+	Destination       string   `json:"destination"`
+	Domain            string   `json:"domain"`
+	Protocol          string   `json:"protocol"`
+	IsDirect          bool     `json:"isDirect"`
+	Outbound          string   `json:"outbound"`
+	Rule              string   `json:"rule"`
+	Process           string   `json:"process"`
+	StartTimeMs       int64    `json:"startTimeMs"`
+	Upload            int64    `json:"upload"`
+	Download          int64    `json:"download"`
+	Inbound           string   `json:"inbound,omitempty"`
+	Chains            []string `json:"chains,omitempty"`
+	OutboundType      string   `json:"outboundType,omitempty"`
+	OriginDestination string   `json:"originDestination,omitempty"`
+	FakeIP            bool     `json:"fakeIp,omitempty"`
+	UID               int32    `json:"uid"`
+	PID               uint32   `json:"pid,omitempty"`
 }
 
 type trafficTracker struct {
@@ -154,6 +169,31 @@ func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule a
 	if matchOutbound != nil {
 		outboundTag = matchOutbound.Tag()
 	}
+	var chains []string
+	outboundType := ""
+	for _, ob := range metadata.OutboundChain {
+		if ob == nil {
+			continue
+		}
+		if tag := ob.Tag(); tag != "" {
+			chains = append(chains, tag)
+		}
+		outboundType = ob.Type()
+	}
+	if len(chains) == 0 && outboundTag != "" {
+		chains = []string{outboundTag}
+	}
+	if outboundType == "" && matchOutbound != nil {
+		outboundType = matchOutbound.Type()
+	}
+	inbound := ""
+	if metadata.InboundType != "" && metadata.Inbound != "" {
+		inbound = metadata.InboundType + "/" + metadata.Inbound
+	} else if metadata.InboundType != "" {
+		inbound = metadata.InboundType
+	} else {
+		inbound = metadata.Inbound
+	}
 	ruleStr := "final"
 	if matchedRule != nil {
 		ruleStr = matchedRule.String()
@@ -163,11 +203,19 @@ func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule a
 		domain = metadata.Destination.Fqdn
 	}
 	process := ""
+	uid := int32(-1)
+	var pid uint32
 	if metadata.ProcessInfo != nil {
 		if len(metadata.ProcessInfo.AndroidPackageNames) > 0 {
 			process = metadata.ProcessInfo.AndroidPackageNames[0]
 		} else if metadata.ProcessInfo.ProcessPath != "" {
 			process = metadata.ProcessInfo.ProcessPath
+		}
+		if metadata.ProcessInfo.UserId >= 0 {
+			uid = metadata.ProcessInfo.UserId
+		}
+		if metadata.ProcessInfo.ProcessID > 0 {
+			pid = metadata.ProcessInfo.ProcessID
 		}
 	}
 	var srcAddr netip.AddrPort
@@ -175,7 +223,9 @@ func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule a
 		srcAddr = metadata.Source.AddrPort()
 	}
 	var origDstAddr netip.AddrPort
+	var originDest M.Socksaddr
 	if metadata.OriginDestination.IsValid() {
+		originDest = metadata.OriginDestination
 		origDstAddr = metadata.OriginDestination.AddrPort()
 	} else if metadata.Destination.IsIP() {
 		origDstAddr = metadata.Destination.AddrPort()
@@ -183,15 +233,22 @@ func (t *trafficTracker) newEntry(metadata adapter.InboundContext, matchedRule a
 	entry := &trackedConnection{
 		id:           id,
 		network:      metadata.Network,
+		inbound:      inbound,
 		sourceAddr:   metadata.Source,
 		destAddr:     metadata.Destination,
+		originDest:   originDest,
+		fakeIP:       metadata.FakeIP,
 		domain:       domain,
 		protocol:     metadata.Protocol,
 		outbound:     outboundTag,
+		outboundType: outboundType,
+		chains:       chains,
 		isDirect:     direct,
 		profileID:    profileID,
 		rule:         ruleStr,
 		process:      process,
+		uid:          uid,
+		pid:          pid,
 		srcAddr:      srcAddr,
 		origDstAddr:  origDstAddr,
 		ownerChecked: process != "",
@@ -410,7 +467,9 @@ func (t *trafficTracker) resolveMissingOwnersFiltered(onlyWithTraffic bool) {
 		return
 	}
 	resolved := make([]string, len(pending))
+	resolvedUids := make([]int32, len(pending))
 	for i, item := range pending {
+		resolvedUids[i] = -1
 		uid := t.android.FindConnectionOwner(
 			item.proto,
 			item.srcAddr.Addr().String(),
@@ -419,12 +478,16 @@ func (t *trafficTracker) resolveMissingOwnersFiltered(onlyWithTraffic bool) {
 			int32(item.dstAddr.Port()),
 		)
 		if uid >= 0 {
+			resolvedUids[i] = uid
 			resolved[i] = t.android.PackageNameByUid(uid)
 		}
 	}
 	t.mu.Lock()
 	for i, item := range pending {
 		item.entry.ownerChecked = true
+		if resolvedUids[i] >= 0 && item.entry.uid < 0 {
+			item.entry.uid = resolvedUids[i]
+		}
 		if resolved[i] != "" && item.entry.process == "" {
 			item.entry.process = resolved[i]
 		}
@@ -492,20 +555,28 @@ func (t *trafficTracker) ConnectionsJson() string {
 	t.mu.RLock()
 	list := make([]ConnectionSnapshot, 0, len(t.active))
 	for _, entry := range t.active {
+		dest := entry.destinationString()
 		list = append(list, ConnectionSnapshot{
-			ID:          entry.id,
-			Network:     entry.network,
-			Source:      entry.sourceString(),
-			Destination: entry.destinationString(),
-			Domain:      entry.domain,
-			Protocol:    entry.protocol,
-			Outbound:    entry.outbound,
-			IsDirect:    entry.isDirect || isDirectOutbound(entry.outbound),
-			Rule:        entry.rule,
-			Process:     entry.process,
-			StartTimeMs: entry.startTimeMs,
-			Upload:      entry.upload.Load(),
-			Download:    entry.download.Load(),
+			ID:                entry.id,
+			Network:           entry.network,
+			Source:            entry.sourceString(),
+			Destination:       dest,
+			Domain:            entry.domain,
+			Protocol:          entry.protocol,
+			Outbound:          entry.outbound,
+			IsDirect:          entry.isDirect || isDirectOutbound(entry.outbound),
+			Rule:              entry.rule,
+			Process:           entry.process,
+			StartTimeMs:       entry.startTimeMs,
+			Upload:            entry.upload.Load(),
+			Download:          entry.download.Load(),
+			Inbound:           entry.inbound,
+			Chains:            slices.Clone(entry.chains),
+			OutboundType:      entry.outboundType,
+			OriginDestination: entry.originDestinationString(dest),
+			FakeIP:            entry.fakeIP,
+			UID:               entry.uid,
+			PID:               entry.pid,
 		})
 	}
 	t.mu.RUnlock()
@@ -614,6 +685,17 @@ func (e *trackedConnection) destinationString() string {
 		return e.destAddr.String()
 	}
 	return ""
+}
+
+func (e *trackedConnection) originDestinationString(dest string) string {
+	if !e.originDest.IsValid() {
+		return ""
+	}
+	orig := e.originDest.String()
+	if orig == "" || orig == dest {
+		return ""
+	}
+	return orig
 }
 
 func (e *trackedConnection) takeCloser() io.Closer {

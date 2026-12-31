@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -127,6 +128,7 @@ internal data class TrafficQuery(
 )
 
 private data class TrafficOverviewState(
+    val period: TrafficPeriod = TrafficPeriod.DAY,
     val proxyTotal: Long = 0L,
     val directTotal: Long = 0L,
     val downTotal: Long = 0L,
@@ -254,16 +256,25 @@ fun TrafficStatsScreen(
         TrafficPeriod.MONTH -> monthStartKey
     }
 
-    // Keep the three rankings warm for this range. Tabs only select which rows to render.
+    // Observe only the active rank tab's Room query (plus dailyRows for the shared overview chart)
+    // so 5s traffic flushes do not trigger 3 concurrent Room re-emissions and sorts.
     val dailyRows = remember(repository, startKey) {
         repository.observeAppTrafficDailySince(startKey)
     }.collectTrafficRows()
-    val domainDailyRows = remember(repository, startKey) {
-        repository.observeDomainTrafficDailySince(startKey)
-    }.collectTrafficRows()
-    val nodeDailyRows = remember(repository, startKey) {
-        repository.observeNodeTrafficDailySince(startKey)
-    }.collectTrafficRows()
+    val domainDailyRows = if (rankTab == TrafficRankTab.DOMAINS) {
+        remember(repository, startKey) {
+            repository.observeDomainTrafficDailySince(startKey)
+        }.collectTrafficRows()
+    } else {
+        null
+    }
+    val nodeDailyRows = if (rankTab == TrafficRankTab.NODES) {
+        remember(repository, startKey) {
+            repository.observeNodeTrafficDailySince(startKey)
+        }.collectTrafficRows()
+    } else {
+        null
+    }
     val hourlyRows = if (period == TrafficPeriod.DAY) {
         remember(repository, todayKey) {
             repository.observeTrafficHourlyForDay(todayKey)
@@ -276,17 +287,16 @@ fun TrafficStatsScreen(
         repository.observeHasAnyTrafficHistory()
     }.collectAsStateWithLifecycle(initialValue = null)
 
-    LaunchedEffect(period) {
-        selectedBarIdx = null
-        expandedKey = null
-    }
-
-    // Only a confirmed clear invalidates all rankings. Initial history detection
-    // need not block a table that has already emitted its own rows.
+    // Keep the previously rendered snapshot on screen while the new period's Room query loads
+    // (stale-while-revalidate) so switching Today / 7d / 30d never flashes empty or collapses height.
     val query = TrafficQuery(startKey, todayKey, includeProxy, includeDirect, minBytesThreshold, hasAnyHistory != false)
-    var overviewResult by remember(period, query) { mutableStateOf<TrafficOverviewState?>(null) }
+    var overviewResult by remember { mutableStateOf<TrafficOverviewState?>(null) }
     LaunchedEffect(period, query, dailyRows, hourlyRows) {
-        if (!query.hasHistory || dailyRows == null || hourlyRows == null) return@LaunchedEffect
+        if (!query.hasHistory) {
+            overviewResult = TrafficOverviewState(period = period)
+            return@LaunchedEffect
+        }
+        if (dailyRows == null || hourlyRows == null) return@LaunchedEffect
         overviewResult = withContext(Dispatchers.Default) {
             ensureActive()
             val activeDaily = dailyRows.filter { it.dayKey in startKey..todayKey }
@@ -294,20 +304,14 @@ fun TrafficStatsScreen(
             var totalProxyDown = 0L
             var totalDirectUp = 0L
             var totalDirectDown = 0L
-            val grouped = LinkedHashMap<String, LongArray>()
             for (row in activeDaily) {
-                val acc = grouped.getOrPut(row.packageName) { LongArray(4) }
                 if (includeProxy) {
                     totalProxyUp += row.proxyUp
                     totalProxyDown += row.proxyDown
-                    acc[0] += row.proxyUp
-                    acc[1] += row.proxyDown
                 }
                 if (includeDirect) {
                     totalDirectUp += row.directUp
                     totalDirectDown += row.directDown
-                    acc[2] += row.directUp
-                    acc[3] += row.directDown
                 }
             }
             val proxyTotal = totalProxyUp + totalProxyDown
@@ -352,7 +356,48 @@ fun TrafficStatsScreen(
                 }
             }
 
-            val ranking = grouped.entries
+            TrafficOverviewState(
+                period = period,
+                proxyTotal = proxyTotal,
+                directTotal = directTotal,
+                downTotal = downTotal,
+                upTotal = upTotal,
+                periodTotal = periodTotal,
+                buckets = buckets,
+            )
+        }
+    }
+    val overview = overviewResult ?: TrafficOverviewState(period = period)
+    val proxyTotal = overview.proxyTotal
+    val directTotal = overview.directTotal
+    val downTotal = overview.downTotal
+    val upTotal = overview.upTotal
+    val periodTotal = overview.periodTotal
+    val buckets = overview.buckets
+
+    var appRankingResult by remember { mutableStateOf<List<AppTrafficAgg>?>(null) }
+    LaunchedEffect(query, dailyRows, rankTab) {
+        if (!query.hasHistory) {
+            appRankingResult = emptyList()
+            return@LaunchedEffect
+        }
+        if (rankTab != TrafficRankTab.APPS || dailyRows == null) return@LaunchedEffect
+        appRankingResult = withContext(Dispatchers.Default) {
+            ensureActive()
+            val grouped = LinkedHashMap<String, LongArray>()
+            for (row in dailyRows) {
+                if (row.dayKey !in startKey..todayKey) continue
+                val acc = grouped.getOrPut(row.packageName) { LongArray(4) }
+                if (includeProxy) {
+                    acc[0] += row.proxyUp
+                    acc[1] += row.proxyDown
+                }
+                if (includeDirect) {
+                    acc[2] += row.directUp
+                    acc[3] += row.directDown
+                }
+            }
+            grouped.entries
                 .map { (pkg, v) ->
                     AppTrafficAgg(
                         packageName = pkg,
@@ -364,32 +409,20 @@ fun TrafficStatsScreen(
                 }
                 .filter { it.totalBytes > 0L && it.totalBytes >= minBytesThreshold }
                 .sortedByDescending { it.totalBytes }
-            val maxAppBytes = ranking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
-            TrafficOverviewState(
-                proxyTotal = proxyTotal,
-                directTotal = directTotal,
-                downTotal = downTotal,
-                upTotal = upTotal,
-                periodTotal = periodTotal,
-                buckets = buckets,
-                appRanking = ranking,
-                maxAppBytes = maxAppBytes,
-            )
         }
     }
-    val overview = overviewResult ?: TrafficOverviewState()
-    val proxyTotal = overview.proxyTotal
-    val directTotal = overview.directTotal
-    val downTotal = overview.downTotal
-    val upTotal = overview.upTotal
-    val periodTotal = overview.periodTotal
-    val buckets = overview.buckets
-    val appRanking = overview.appRanking
-    val maxAppBytes = overview.maxAppBytes
+    val appRanking = appRankingResult.orEmpty()
+    val maxAppBytes = remember(appRanking) {
+        appRanking.firstOrNull()?.totalBytes?.coerceAtLeast(1L) ?: 1L
+    }
 
-    var domainResult by remember(query) { mutableStateOf<List<DomainTrafficAgg>?>(null) }
+    var domainResult by remember { mutableStateOf<List<DomainTrafficAgg>?>(null) }
     LaunchedEffect(query, domainDailyRows) {
-        if (!query.hasHistory || domainDailyRows == null) return@LaunchedEffect
+        if (!query.hasHistory) {
+            domainResult = emptyList()
+            return@LaunchedEffect
+        }
+        if (domainDailyRows == null) return@LaunchedEffect
         domainResult = withContext(Dispatchers.Default) {
             ensureActive()
             val grouped = LinkedHashMap<String, LongArray>()
@@ -426,9 +459,13 @@ fun TrafficStatsScreen(
     }
 
     // Profile counters and latency change independently of the ranked daily totals.
-    var nodeResult by remember(query) { mutableStateOf<List<NodeTrafficTotal>?>(null) }
+    var nodeResult by remember { mutableStateOf<List<NodeTrafficTotal>?>(null) }
     LaunchedEffect(query, nodeDailyRows) {
-        if (!query.hasHistory || nodeDailyRows == null) return@LaunchedEffect
+        if (!query.hasHistory) {
+            nodeResult = emptyList()
+            return@LaunchedEffect
+        }
+        if (nodeDailyRows == null) return@LaunchedEffect
         nodeResult = withContext(Dispatchers.Default) {
             rankNodeTraffic(nodeDailyRows, startKey, todayKey, includeProxy, minBytesThreshold).take(20)
         }
@@ -449,7 +486,8 @@ fun TrafficStatsScreen(
     }
     var appLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     val pageSettled = LocalPrismPageSettledState.current.value
-    LaunchedEffect(context, appRanking, sharedInstalledApps, pageSettled) {
+    LaunchedEffect(context, appRanking, sharedInstalledApps, pageSettled, rankTab) {
+        if (rankTab != TrafficRankTab.APPS) return@LaunchedEffect
         val cached = sharedInstalledApps ?: withContext(Dispatchers.IO) {
             InstalledAppsCache.readDiskCache(context)
         }
@@ -475,7 +513,7 @@ fun TrafficStatsScreen(
     val rankBottomShape = remember { RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp) }
     val rankFullShape = remember { RoundedCornerShape(26.dp) }
     val rankingLoading = query.hasHistory && when (rankTab) {
-        TrafficRankTab.APPS -> overviewResult == null
+        TrafficRankTab.APPS -> appRankingResult == null
         TrafficRankTab.DOMAINS -> domainResult == null
         TrafficRankTab.NODES -> nodeResult == null
     }
@@ -520,7 +558,13 @@ fun TrafficStatsScreen(
                                 TrafficPeriod.MONTH -> strings.trafficRangeMonth
                             }
                         },
-                        onSelect = { period = it },
+                        onSelect = {
+                            if (period != it) {
+                                period = it
+                                selectedBarIdx = null
+                                expandedKey = null
+                            }
+                        },
                     )
                 }
 
@@ -600,7 +644,7 @@ fun TrafficStatsScreen(
 
                         TrafficBarChart(
                             buckets = buckets,
-                            period = period,
+                            period = overview.period,
                             selectedIdx = selectedBarIdx,
                             primaryColor = primary,
                             directColor = directAccent,
@@ -1214,7 +1258,9 @@ private fun TrafficBarChart(
             }
         }
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             axisLabels.forEach { text ->

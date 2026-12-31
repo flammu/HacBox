@@ -60,6 +60,8 @@ internal data class AgentSnapshot(
     val entries: List<CustomRuleSetEntity> = emptyList(),
     val adminOnly: Boolean = false,
     val graph: Boolean = false,
+    val smartEdit: Boolean = false,
+    val smartUndo: AgentSmartUndo? = null,
     val overrideEdit: Boolean = false,
     val profiles: List<com.hacrubin.hacbox.data.db.RoutingProfileEntity>? = null,
 ) {

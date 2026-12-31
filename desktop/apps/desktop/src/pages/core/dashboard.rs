@@ -878,11 +878,16 @@ fn build_inline_egress(
         } else {
             s.egress_proxy
         };
+        let route_color = if info.is_direct {
+            t.text_muted
+        } else {
+            t.primary
+        };
         let badge = if let Some(meter) = quality_meter(info, theme, s, compact) {
             row()
                 .center_y()
                 .gap(6.0)
-                .child(text(route).font(theme.ty.micro).color(t.text_muted))
+                .child(text(route).font(theme.ty.micro).color(route_color))
                 .child(meter)
         } else {
             tiny_tag_pill(theme, route, (!info.is_direct).then_some(t.primary))
@@ -1021,10 +1026,15 @@ fn build_egress_expanded_drawer(
     let info = state.egress_ip.as_ref()?;
     let t = &theme.tokens;
 
-    let (l_org, l_region, l_type, l_full_ip, l_source) = match s.locale {
-        ResolvedLocale::En => ("Org", "Region", "Type", "Full IP", "Source"),
-        ResolvedLocale::ZhTw => ("組織", "地區", "類型", "完整 IP", "探測源"),
-        ResolvedLocale::ZhCn => ("组织", "地区", "类型", "完整 IP", "探测源"),
+    let (l_org, l_region, l_route, l_type, l_full_ip, l_source) = match s.locale {
+        ResolvedLocale::En => ("Org", "Region", "Route", "Type", "Full IP", "Source"),
+        ResolvedLocale::ZhTw => ("組織", "地區", "出口", "類型", "完整 IP", "探測源"),
+        ResolvedLocale::ZhCn => ("组织", "地区", "出口", "类型", "完整 IP", "探测源"),
+    };
+    let route_val = if info.is_direct {
+        s.egress_direct
+    } else {
+        s.egress_proxy
     };
 
     let region_val = match (info.country.trim(), info.city.trim()) {
@@ -1155,7 +1165,12 @@ fn build_egress_expanded_drawer(
                     .gap(14.0)
                     .child(drawer_field(l_org, org_val.to_string(), false))
                     .child(drawer_field("ASN", asn_val.to_string(), true))
-                    .child(drawer_field(l_region, region_val, false)),
+                    .child(drawer_field(l_region, region_val, false))
+                    .child(
+                        drawer_field(l_route, route_val.to_string(), false)
+                            .min_w(84.0)
+                            .key("dash-egress-route"),
+                    ),
             )
             .child(
                 row()
@@ -2247,7 +2262,11 @@ fn resolve_dashboard_active_target<'a>(
 
     if state.smart_active() {
         let target = state.smart_target();
-        let strategy = smart_strategy_label(&state.settings.smart_mode.strategy, s);
+        let eff_group = state
+            .settings
+            .smart_mode
+            .effective_group_config(state.settings.smart_mode.active_group_id);
+        let strategy = smart_strategy_label(&eff_group.strategy, s);
         let sub_label = target
             .map(|(p, _)| p.name.as_str())
             .filter(|name| !name.trim().is_empty())
@@ -4629,6 +4648,17 @@ mod tests {
                 && (y_rating - y_full_ip).abs() <= 0.5
                 && (y_source - y_full_ip).abs() <= 0.5,
             "egress drawer Row 2 headers must top-align: type={y_type}, rating={y_rating}, full_ip={y_full_ip}, source={y_source}"
+        );
+        // V-06: Row 1 displays 4th Route ("出口") field with proxy/direct provenance and zero middle dots.
+        assert!(
+            labels.contains(&"出口") && labels.contains(&"代理出口"),
+            "expected V-06 Route field in expanded drawer Row 1: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l.contains('·')
+                || l.contains('・')
+                || (l.contains('•') && !l.contains("•••"))),
+            "egress drawer must never contain middle dots: {labels:?}"
         );
     }
 

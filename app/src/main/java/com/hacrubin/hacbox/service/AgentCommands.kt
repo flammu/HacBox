@@ -86,6 +86,18 @@ internal data class AgentParams(
     val sourceGroupIds: List<Long>? = null,
     val memberRefs: List<String>? = null,
     val includeAllNodes: Boolean? = null,
+    val strategy: String? = null,
+    val latencyWeight: Int? = null,
+    val stabilityWeight: Int? = null,
+    val throughputWeight: Int? = null,
+    val stickySession: Boolean? = null,
+    val stickyTtlSec: Int? = null,
+    val toleranceMs: Int? = null,
+    val fastFailover: Boolean? = null,
+    val probeIntervalSec: Int? = null,
+    val excludeInfoNodes: Boolean? = null,
+    val excludedNodeNames: List<String>? = null,
+    val priorityRules: String? = null,
     val includeRegex: String? = null,
     val excludeRegex: String? = null,
     val urlTestIntervalSec: Int? = null,
@@ -226,6 +238,7 @@ internal fun AppSettings.patchAgentSettings(patch: JsonObject): AppSettings {
         localDnsDomainSuffixes = localSuffixes(localDnsDomainSuffixes),
         perAppEnabled = flag("perAppEnabled", perAppEnabled),
         policyGroupsEnabled = flag("policyGroupsEnabled", policyGroupsEnabled),
+        smartMode = if (flag("policyGroupsEnabled", false)) smartMode.deselect() else smartMode,
         ipv6Mode = patch["ipv6Mode"]?.let { Json.decodeFromJsonElement<Ipv6Mode>(it) } ?: ipv6Mode,
         tunStack = text("tunStack")?.also { require(it in setOf("gvisor", "mixed", "system")) } ?: tunStack,
         ruleSetSource = patch["ruleSetSource"]?.let { Json.decodeFromJsonElement<RuleSetSource>(it) } ?: ruleSetSource,
@@ -311,6 +324,9 @@ internal fun AppSettings.agentBackup(keys: Set<String>): JsonObject = buildJsonO
     if ("bypassLanCidrs" in keys) put("bypassLanCidrs", bypassLanCidrs)
     if ("tunInet4Address" in keys) put("tunInet4Address", tunInet4Address)
     if ("tunInet6Address" in keys) put("tunInet6Address", tunInet6Address)
+    if ("smartMode" in keys || "selection" in keys || "policyGroupsEnabled" in keys) {
+        put("smartMode", Json.encodeToJsonElement(smartMode))
+    }
     if ("selection" in keys) putJsonObject("selection") {
         put("node", selectedProfileId)
         put("group", selectedGroupId)
@@ -355,6 +371,7 @@ internal fun AppSettings.restoreAgentBackup(backup: JsonObject): AppSettings {
         ).withPerAppBypassMode(it.getValue("bypassMode").jsonPrimitive.boolean)
     }
     return next.copy(
+        smartMode = backup["smartMode"]?.let { Json.decodeFromJsonElement(it) } ?: next.smartMode,
         outboundMode = backup["mode"]?.let { Json.decodeFromJsonElement<OutboundMode>(it) } ?: next.outboundMode,
         activeRoutingProfileId = backup["profile"]?.jsonPrimitive?.content ?: next.activeRoutingProfileId,
         overrideJson = backup["override"]?.jsonPrimitive?.content ?: next.overrideJson,

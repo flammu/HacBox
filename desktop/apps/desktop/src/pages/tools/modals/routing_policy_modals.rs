@@ -958,6 +958,37 @@ fn append_policy_options(opts: &mut Vec<(String, String)>, state: &HacAppState) 
     }
 }
 
+fn append_scoped_chain_options(
+    opts: &mut Vec<(String, String)>,
+    state: &HacAppState,
+    draft_origin: Option<i64>,
+    active_outbound: &str,
+) {
+    let scope_group_id = draft_origin
+        .filter(|&id| id > 0)
+        .unwrap_or_else(|| state.active_outbound_group_id());
+    let selected_node_id = active_outbound
+        .trim()
+        .strip_prefix("node:")
+        .or_else(|| active_outbound.trim().strip_prefix("node_"))
+        .and_then(|s| s.trim().parse::<i64>().ok());
+
+    for p in &state.profiles {
+        if !p.protocol.eq_ignore_ascii_case("CHAIN") {
+            continue;
+        }
+        let in_scope = p.group_id == scope_group_id;
+        let in_manual = state
+            .groups
+            .iter()
+            .any(|g| g.id == p.group_id && g.group_type.eq_ignore_ascii_case("MANUAL"));
+        let is_selected = selected_node_id == Some(p.id);
+        if in_scope || in_manual || is_selected {
+            opts.push((format!("node:{}", p.id), format!("[CHAIN] {}", p.name)));
+        }
+    }
+}
+
 fn matches_route_option(active: &str, option: &str) -> bool {
     if let Some(tag) = option.strip_prefix("pg:") {
         PolicyGroupDraft::references_policy(active, tag)
@@ -1591,7 +1622,7 @@ pub(super) fn view_policy_group_modal(
     let mut body: Vec<El> = vec![
         labeled_text_input(
             theme,
-            &TextFieldSpec::new("modal-pg-tag", pg_tag_lbl).placeholder("Proxy"),
+            &TextFieldSpec::new("modal-pg-tag", pg_tag_lbl).placeholder(s.pg_tag_placeholder),
             &state.modal_edits.pg_tag,
             |st: &mut HacAppState| &mut st.modal_edits.pg_tag,
         ),
@@ -2450,11 +2481,12 @@ pub(super) fn view_routing_rule_modal(
         outbound_opts.push(("tailscale".to_string(), "Tailscale".to_string()));
     }
     append_policy_options(&mut outbound_opts, state);
-    for p in &state.profiles {
-        if p.protocol.eq_ignore_ascii_case("CHAIN") {
-            outbound_opts.push((format!("node:{}", p.id), format!("[CHAIN] {}", p.name)));
-        }
-    }
+    append_scoped_chain_options(
+        &mut outbound_opts,
+        state,
+        draft.origin_group_id,
+        active_outbound,
+    );
 
     let outbound_chips = chip_row(
         outbound_opts
@@ -2836,7 +2868,7 @@ pub(super) fn view_routing_profiles_manager_modal(
             labeled_text_input(
                 theme,
                 &TextFieldSpec::new("modal-rp-edit-name", s.group_name_label)
-                    .placeholder(if is_en { "Work Rules" } else { "办公分流" }),
+                    .placeholder(s.routing_profile_name_placeholder),
                 &state.modal_edits.rp_edit_name,
                 |st: &mut HacAppState| &mut st.modal_edits.rp_edit_name,
             ),
@@ -3334,7 +3366,7 @@ pub(super) fn view_rule_sets_modal(
                                     "显示名称"
                                 },
                             )
-                            .placeholder("My Custom Sites")
+                            .placeholder(s.ruleset_name_placeholder)
                             .surface_card(true),
                             &state.modal_edits.ruleset_name,
                             |st: &mut HacAppState| &mut st.modal_edits.ruleset_name,
@@ -4192,4 +4224,96 @@ fn policy_route_options_keep_builtin_and_tag_identity_separate() {
     assert!(!matches_route_option("pg:Proxy", "pg:PROXY"));
     assert!(!matches_route_option("node:42", "pg:node:42"));
     assert!(matches_route_option("Pool", "pg:Pool"));
+}
+
+#[test]
+fn v04_chain_options_scope_to_active_group_and_manual_while_preserving_selected() {
+    use hacbox_core_client::{ProxyGroup, ProxyProfile};
+    use hacbox_ui::{ResolvedLocale, strings_for};
+
+    let mut st = HacAppState::default();
+    st.groups = vec![
+        ProxyGroup {
+            id: 1,
+            name: "Sub A".into(),
+            group_type: "SUBSCRIPTION".into(),
+            ..Default::default()
+        },
+        ProxyGroup {
+            id: 2,
+            name: "Sub B".into(),
+            group_type: "SUBSCRIPTION".into(),
+            ..Default::default()
+        },
+        ProxyGroup {
+            id: 3,
+            name: "Local".into(),
+            group_type: "MANUAL".into(),
+            ..Default::default()
+        },
+    ];
+    st.settings.selected_group_id = 1;
+    st.profiles = vec![
+        ProxyProfile {
+            id: 10,
+            group_id: 1,
+            name: "Chain-A".into(),
+            protocol: "CHAIN".into(),
+            ..Default::default()
+        },
+        ProxyProfile {
+            id: 20,
+            group_id: 2,
+            name: "Chain-B".into(),
+            protocol: "CHAIN".into(),
+            ..Default::default()
+        },
+        ProxyProfile {
+            id: 30,
+            group_id: 3,
+            name: "Chain-Manual".into(),
+            protocol: "CHAIN".into(),
+            ..Default::default()
+        },
+        ProxyProfile {
+            id: 40,
+            group_id: 1,
+            name: "Normal-Node".into(),
+            protocol: "VLESS".into(),
+            ..Default::default()
+        },
+    ];
+
+    // Active scope is Sub A (1): includes Chain-A + Chain-Manual, excludes Chain-B.
+    let mut opts = Vec::new();
+    append_scoped_chain_options(&mut opts, &st, None, "proxy");
+    assert_eq!(
+        opts,
+        vec![
+            ("node:10".to_string(), "[CHAIN] Chain-A".to_string()),
+            ("node:30".to_string(), "[CHAIN] Chain-Manual".to_string()),
+        ]
+    );
+
+    // If an existing rule already selected Chain-B (`node:20`), preserve it in options.
+    let mut opts_preserved = Vec::new();
+    append_scoped_chain_options(&mut opts_preserved, &st, None, "node:20");
+    assert_eq!(
+        opts_preserved,
+        vec![
+            ("node:10".to_string(), "[CHAIN] Chain-A".to_string()),
+            ("node:20".to_string(), "[CHAIN] Chain-B".to_string()),
+            ("node:30".to_string(), "[CHAIN] Chain-Manual".to_string()),
+        ]
+    );
+
+    // V-08 placeholders exist across ZH-CN / ZH-TW / EN (and ZH-TW uses Traditional Chinese).
+    let cn = strings_for(ResolvedLocale::ZhCn);
+    let tw = strings_for(ResolvedLocale::ZhTw);
+    let en = strings_for(ResolvedLocale::En);
+    assert_eq!(cn.routing_profile_name_placeholder, "办公分流");
+    assert_eq!(tw.routing_profile_name_placeholder, "辦公分流");
+    assert_eq!(en.routing_profile_name_placeholder, "Work Rules");
+    assert_eq!(tw.pg_tag_placeholder, "代理選擇");
+    assert_eq!(tw.ruleset_name_placeholder, "我的自訂網站");
 }

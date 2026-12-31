@@ -88,6 +88,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hacrubin.hacbox.ui.components.HacGlyph
@@ -123,6 +125,17 @@ fun QrScannerScreen(
     val latestOnDecoded by rememberUpdatedState(onQrDecoded)
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val decodedOnce = remember { AtomicBoolean(false) }
+
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -345,6 +358,7 @@ fun QrScannerScreen(
             )
             QrViewfinderOverlay(
                 accentColor = accentColor,
+                animate = isResumed,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -606,18 +620,23 @@ fun QrScannerScreen(
 @Composable
 private fun QrViewfinderOverlay(
     accentColor: Color,
+    animate: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "qr_scan_beam")
-    val beamProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2300, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "beam_y",
-    )
+    val beamProgressState = if (animate) {
+        val infiniteTransition = rememberInfiniteTransition(label = "qr_scan_beam")
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2300, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "beam_y",
+        )
+    } else {
+        null
+    }
 
     Canvas(
         modifier = modifier.graphicsLayer {
@@ -642,51 +661,54 @@ private fun QrViewfinderOverlay(
             blendMode = BlendMode.Clear,
         )
 
-        // Soft clipped scanning curtain + luminous edge inside cutout
-        val clipRoundPath = Path().apply {
-            addRoundRect(
-                RoundRect(
-                    rect = Rect(left, top, left + frameSize, top + frameSize),
-                    cornerRadius = cr,
-                ),
-            )
-        }
-        val beamAlpha = when {
-            beamProgress < 0.12f -> beamProgress / 0.12f
-            beamProgress > 0.86f -> (1f - beamProgress) / 0.14f
-            else -> 1f
-        }.coerceIn(0f, 1f)
-        val beamY = top + frameSize * beamProgress
-        val trailH = 44.dp.toPx()
+        // Soft clipped scanning curtain + luminous edge inside cutout (paused when not resumed)
+        val beamProgress = beamProgressState?.value
+        if (beamProgress != null) {
+            val clipRoundPath = Path().apply {
+                addRoundRect(
+                    RoundRect(
+                        rect = Rect(left, top, left + frameSize, top + frameSize),
+                        cornerRadius = cr,
+                    ),
+                )
+            }
+            val beamAlpha = when {
+                beamProgress < 0.12f -> beamProgress / 0.12f
+                beamProgress > 0.86f -> (1f - beamProgress) / 0.14f
+                else -> 1f
+            }.coerceIn(0f, 1f)
+            val beamY = top + frameSize * beamProgress
+            val trailH = 44.dp.toPx()
 
-        clipPath(clipRoundPath) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        accentColor.copy(alpha = 0.22f * beamAlpha),
+            clipPath(clipRoundPath) {
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            accentColor.copy(alpha = 0.22f * beamAlpha),
+                        ),
+                        startY = beamY - trailH,
+                        endY = beamY,
                     ),
-                    startY = beamY - trailH,
-                    endY = beamY,
-                ),
-                topLeft = Offset(left, beamY - trailH),
-                size = ComposeSize(frameSize, trailH),
-            )
-            drawRect(
-                brush = Brush.horizontalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        accentColor.copy(alpha = 0.85f * beamAlpha),
-                        Color.White.copy(alpha = 0.90f * beamAlpha),
-                        accentColor.copy(alpha = 0.85f * beamAlpha),
-                        Color.Transparent,
+                    topLeft = Offset(left, beamY - trailH),
+                    size = ComposeSize(frameSize, trailH),
+                )
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            accentColor.copy(alpha = 0.85f * beamAlpha),
+                            Color.White.copy(alpha = 0.90f * beamAlpha),
+                            accentColor.copy(alpha = 0.85f * beamAlpha),
+                            Color.Transparent,
+                        ),
+                        startX = left + 10.dp.toPx(),
+                        endX = left + frameSize - 10.dp.toPx(),
                     ),
-                    startX = left + 10.dp.toPx(),
-                    endX = left + frameSize - 10.dp.toPx(),
-                ),
-                topLeft = Offset(left + 10.dp.toPx(), beamY - 1.dp.toPx()),
-                size = ComposeSize(frameSize - 20.dp.toPx(), 2.dp.toPx()),
-            )
+                    topLeft = Offset(left + 10.dp.toPx(), beamY - 1.dp.toPx()),
+                    size = ComposeSize(frameSize - 20.dp.toPx(), 2.dp.toPx()),
+                )
+            }
         }
 
         // Soft outer luminous halo tracing the entire rounded border

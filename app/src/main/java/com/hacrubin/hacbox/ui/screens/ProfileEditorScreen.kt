@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,6 +60,7 @@ import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.prismPressable
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
@@ -97,6 +100,7 @@ private fun transportDisplayLabel(raw: String): String =
     TRANSPORT_OPTIONS.firstOrNull { it.first.equals(raw, ignoreCase = true) }?.second
         ?: raw.uppercase()
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfileEditorScreen(
     initialId: Long,
@@ -420,6 +424,7 @@ fun ProfileEditorScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
 
     val listState = rememberLazyListState()
     val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
@@ -439,13 +444,13 @@ fun ProfileEditorScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .imePadding()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
-                    bottom = navBarBottom + 36.dp,
+                    bottom = 32.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -1333,6 +1338,7 @@ fun ProfileEditorScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {

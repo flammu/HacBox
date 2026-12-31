@@ -31,6 +31,39 @@ internal fun RoutingRuleEntity.belongsToPolicyScope(originId: Long, profileId: S
     originGroupId == originId &&
         (originId > 0L || this.profileId.ifBlank { RoutingProfileEntity.DEFAULT_ID } == profileId)
 
+/**
+ * Validates that an enabled routing rule's `pg:<tag>` or `node:<id>` outbound target exists
+ * within the rule's own scope (mirrors Go `rpc/server.go` `rule/save` V-04 validation).
+ * Returns null when valid, or a user-facing error message when invalid.
+ */
+internal fun validateRuleOutboundScope(
+    rule: RoutingRuleEntity,
+    policyGroups: List<PolicyGroupDto>,
+    profileIds: Set<Long>,
+    strings: com.hacrubin.hacbox.ui.i18n.HacBoxStrings? = null,
+): String? {
+    if (!rule.enabled) return null
+    val outbound = com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.canonicalTarget(rule.outbound)
+    if (outbound.startsWith("pg:")) {
+        val tag = outbound.removePrefix("pg:").trim()
+        if (tag.isEmpty() || policyGroups.none { it.originGroupId == rule.originGroupId && it.tag == tag }) {
+            return strings?.ruleScopeMissingPolicyGroup?.invoke(tag)
+                ?: "Policy group \"$tag\" does not exist in this scope"
+        }
+    } else if (outbound.startsWith("node:")) {
+        val id = outbound.removePrefix("node:").trim().toLongOrNull()
+        if (id == null || id <= 0L) {
+            return strings?.ruleScopeInvalidNodeTarget?.invoke(outbound)
+                ?: "Invalid outbound node target \"$outbound\""
+        }
+        if (id !in profileIds) {
+            return strings?.ruleScopeMissingNodeTarget?.invoke(outbound)
+                ?: "Outbound node \"$outbound\" not found"
+        }
+    }
+    return null
+}
+
 internal fun List<RoutingRuleEntity>.nextRuleOrder(origin: Long, profile: String): Int =
     (filter { it.belongsToPolicyScope(origin, profile) }.minOfOrNull { it.orderIndex } ?: 1) - 1
 
@@ -625,10 +658,12 @@ internal fun evaluateSmartCandidatesOrNull(
     } catch (_: LinkageError) {
         val includeRe = if (mode.includeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.includeRegex) ?: return null
         val excludeRe = if (mode.excludeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.excludeRegex) ?: return null
+        val manualExcludes = mode.excludedNodeNames.mapNotNullTo(HashSet()) { it.trim().takeIf(String::isNotEmpty) }
         profiles.filter { p ->
             !p.protocol.equals("CUSTOM", ignoreCase = true) &&
                 !p.protocol.equals("SHADOWTLS", ignoreCase = true) &&
                 (!mode.excludeInfoNodes || !SMART_INFO_EXCLUDE_REGEX.containsMatchIn(p.name)) &&
+                p.name.trim() !in manualExcludes &&
                 (includeRe == null || includeRe.containsMatchIn(p.name)) &&
                 (excludeRe == null || !excludeRe.containsMatchIn(p.name))
         }
@@ -659,20 +694,28 @@ internal fun smartModeDedupSignatures(
         com.hacrubin.hacbox.service.CoreBridge::smartCandidates,
 ): Map<Long, String> {
     if ((!mode.enabled && !mode.active) || profiles.isEmpty()) return emptyMap()
-    val eligible = evaluateSmartCandidatesOrNull(mode, profiles, nativeEvaluator)
-        ?: return profiles.associate { it.id to "|smart:raw=${it.name}" }
-    val eligibleIds = eligible.mapTo(HashSet(eligible.size)) { it.id }
-    val priorityMatchers = compileSmartPriorityMatchers(mode.priorityRules)
-    return profiles.associate { p ->
-        val eligPart = if (p.id in eligibleIds) "|smart:1" else "|smart:0"
-        val priPart = if (priorityMatchers.isEmpty()) {
-            ""
-        } else {
-            val matchedIdx = priorityMatchers.indexOfFirst { it.containsMatchIn(p.name) }
-            "|smart_pri:$matchedIdx"
+    val out = LinkedHashMap<Long, String>(profiles.size)
+    for ((gid, groupProfiles) in profiles.groupBy { it.groupId }) {
+        val eff = mode.effectiveForGroup(gid)
+        val eligible = evaluateSmartCandidatesOrNull(eff, groupProfiles, nativeEvaluator)
+        if (eligible == null) {
+            groupProfiles.forEach { out[it.id] = "|smart:raw=${it.name}" }
+            continue
         }
-        p.id to "$eligPart$priPart"
+        val eligibleIds = eligible.mapTo(HashSet(eligible.size)) { it.id }
+        val priorityMatchers = compileSmartPriorityMatchers(eff.priorityRules)
+        for (p in groupProfiles) {
+            val eligPart = if (p.id in eligibleIds) "|smart:1" else "|smart:0"
+            val priPart = if (priorityMatchers.isEmpty()) {
+                ""
+            } else {
+                val matchedIdx = priorityMatchers.indexOfFirst { it.containsMatchIn(p.name) }
+                "|smart_pri:$matchedIdx"
+            }
+            out[p.id] = "$eligPart$priPart"
+        }
     }
+    return out
 }
 
 internal fun resolvePostDedupSmartMode(
@@ -688,7 +731,8 @@ internal fun resolvePostDedupSmartMode(
         return curSmartMode.deselect()
     }
     val inActiveGroup = remainingProfiles.filter { it.groupId == curSmartMode.activeGroupId }
-    val surviving = evaluateSmartCandidatesOrNull(curSmartMode, inActiveGroup, nativeEvaluator)
+    val eff = curSmartMode.effectiveForGroup(curSmartMode.activeGroupId)
+    val surviving = evaluateSmartCandidatesOrNull(eff, inActiveGroup, nativeEvaluator)
     return if (surviving.isNullOrEmpty()) curSmartMode.deselect() else curSmartMode
 }
 

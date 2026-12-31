@@ -16,12 +16,15 @@ var (
 	unsafeLabel = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(?i)://|[\\?\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|authkey|auth|password|passwd|private[-_ ]?key|psk|uuid|secret|token|apikey|api_key|pass|pwd|cookie|session|sig|signature|key)\s*[:=]|&[a-z0-9_.-]+=|[a-z0-9_+/=-]{16,}=|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}`)
 	})
+	unsafeRegexLabel = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)://|\?[a-z0-9_.-]+=|(?:^|[\s"'(|;])(?:\(\?[imsu-]+\))?\^?(?:/|[a-z]:[\\/])|\\\\|[\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|authkey|auth|password|passwd|private[-_ ]?key|psk|uuid|secret|token|apikey|api_key|pass|pwd|cookie|session|sig|signature|key)\s*[:=]|&[a-z0-9_.-]+=|[a-z0-9_+/=-]{16,}=|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}`)
+	})
 	emailOrUserInfo = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(?i)[^\s@:/]+@[^\s@:/]+\.[a-z]{2,}|[^\s@:/]+:[^\s@:/]+@[^\s@:/]+`)
 	})
 	dohPath   = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^/[a-zA-Z0-9._/-]*$`) })
 	longToken = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`[a-zA-Z0-9_+/-]{32,}`) })
-	namePart       = sync.OnceValue(func() *regexp.Regexp {
+	namePart  = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`^(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*|[A-Z]{1,12}|[0-9]{1,4}[A-Za-z]{0,6})[0-9]{0,4}$`)
 	})
 	domainPart = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[\pL\pN_](?:[\pL\pN_-]{0,61}[\pL\pN_])?$`) })
@@ -55,6 +58,20 @@ func safeLabel(s string, rule bool) string {
 }
 
 func Label(s string) string { return safeLabel(s, false) }
+
+// RegexLabel preserves valid RE2 syntax (\ and ?) while still redacting URLs,
+// query strings, local paths, credentials, and opaque tokens.
+func RegexLabel(s string) string {
+	if len(s) > 512 || unsafeRegexLabel().MatchString(s) || strings.HasPrefix(s, "/") || emailOrUserInfo().MatchString(s) {
+		return "[redacted]"
+	}
+	for _, token := range longToken().FindAllString(s, -1) {
+		if opaqueToken(token, false) {
+			return "[redacted]"
+		}
+	}
+	return s
+}
 
 func DomainLabel(s string) string {
 	host := strings.TrimSuffix(s, ".")

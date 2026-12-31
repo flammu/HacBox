@@ -451,6 +451,18 @@ func (s *Store) normalizeLocked() {
 	if s.data.Settings.OutboundMode == "" {
 		s.data.Settings.OutboundMode = "RULE"
 	}
+	s.data.Settings.CoreLogLevel = model.NormalizeCoreLogLevel(s.data.Settings.CoreLogLevel)
+	// A legacy interval in an unopened subscription must not block a later settings save.
+	smart := &s.data.Settings.SmartMode
+	if smart.ProbeIntervalSec > 0 && smart.ProbeIntervalSec < 60 {
+		smart.ProbeIntervalSec = 60
+	}
+	for key, cfg := range smart.GroupOverrides {
+		if cfg.ProbeIntervalSec > 0 && cfg.ProbeIntervalSec < 60 {
+			cfg.ProbeIntervalSec = 60
+			smart.GroupOverrides[key] = cfg
+		}
+	}
 	if s.data.Settings.Ipv6Mode == "" {
 		s.data.Settings.Ipv6Mode = "ENABLE"
 	}
@@ -1002,6 +1014,7 @@ func (s *Store) DeleteGroup(id int64) error {
 		s.data.Settings.SmartMode.Active = false
 		s.data.Settings.SmartMode.ActiveGroupID = 0
 	}
+	s.data.Settings.SmartMode = s.data.Settings.SmartMode.WithoutGroup(id)
 	if s.data.Settings.LastProfileByGroup != nil {
 		delete(s.data.Settings.LastProfileByGroup, id)
 	}
@@ -2190,10 +2203,15 @@ func (s *Store) DeduplicateProfiles(groupID int64) (int, map[int64]int64, bool, 
 }
 
 func isLikelyInfoNode(p model.ProxyProfile) bool {
+	host := strings.Trim(strings.ToLower(strings.TrimSpace(p.Config.Server)), "[]")
+	switch host {
+	case "127.0.0.1", "0.0.0.0", "::1", "localhost", "example.com":
+		return true
+	}
 	lower := strings.ToLower(strings.TrimSpace(p.Name))
 	for _, kw := range []string{
-		"剩余流量", "过期时间", "套餐到期", "到期时间", "距离下次重置",
-		"官网", "最新地址", "备用地址", "防失联", "客服", "续费", "公告",
+		"剩余流量", "过期时间", "套餐到期", "到期时间", "距离下次重置", "重置流量",
+		"官网", "网址", "最新地址", "备用地址", "防失联", "客服", "续费", "公告", "群组",
 		"traffic", "expire", "remaining", "reset day", "official",
 	} {
 		if strings.Contains(lower, kw) {
@@ -2261,7 +2279,7 @@ func PickDefaultProfile(profiles []model.ProxyProfile, preferredID int64) (model
 
 func (s *Store) syncSelectedGroupToProfileLocked() {
 	if smart := &s.data.Settings.SmartMode; smart.Active {
-		eligible, err := smart.CandidateFilter()
+		eligible, err := smart.EffectiveForGroup(smart.ActiveGroupID).CandidateFilter()
 		var fallback int64
 		for _, p := range s.data.Profiles {
 			if p.GroupID != smart.ActiveGroupID || err != nil || !eligible(p.Name, string(p.Protocol)) {
@@ -3804,10 +3822,10 @@ func (s *Store) profileExistsLocked(id int64) bool {
 }
 
 func (s *Store) firstProfileIDLocked() int64 {
-	if len(s.data.Profiles) == 0 {
-		return -1
+	if p, ok := PickDefaultProfile(s.data.Profiles, 0); ok {
+		return p.ID
 	}
-	return s.data.Profiles[0].ID
+	return -1
 }
 
 func (s *Store) countProfilesInGroupLocked(groupID int64) int {

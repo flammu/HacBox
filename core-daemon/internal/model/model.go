@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/controller"
@@ -371,6 +372,7 @@ type AppSettings struct {
 	AgentControl AgentControl                `json:"agentControl,omitempty"`
 
 	OutboundMode            string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
+	CoreLogLevel            string          `json:"coreLogLevel"` // disabled | error | warn | info | debug
 	SystemProxyEnabled      bool            `json:"systemProxyEnabled"`
 	TunEnabled              bool            `json:"tunEnabled"`
 	WinBridgeEnabled        bool            `json:"winBridgeEnabled"` // Native per-app transparent proxy without TUN
@@ -512,10 +514,29 @@ func DefaultTunMTU() int {
 	return 9000
 }
 
+// NormalizeCoreLogLevel canonicalizes user/persisted core log level values.
+// Accepted canonical values: "disabled", "error", "warn", "info", "debug".
+// Legacy aliases: "warning" -> "warn", "silent"/"none"/"off" -> "disabled", unknown/empty -> "info".
+func NormalizeCoreLogLevel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "disabled", "silent", "none", "off":
+		return "disabled"
+	case "error":
+		return "error"
+	case "warn", "warning":
+		return "warn"
+	case "debug":
+		return "debug"
+	default:
+		return "info"
+	}
+}
+
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
 		AgentControl:           DefaultAgentControl(),
 		OutboundMode:           "RULE",
+		CoreLogLevel:           "info",
 		SystemProxyEnabled:     true,
 		TunEnabled:             false,
 		MixedPort:              2080,
@@ -643,20 +664,27 @@ type CoreStatsSnapshot struct {
 }
 
 type ActiveConnection struct {
-	ID          string `json:"id"`
-	Network     string `json:"network"`
-	Source      string `json:"source"`
-	Destination string `json:"destination"`
-	Domain      string `json:"domain"`
-	Protocol    string `json:"protocol"`
-	IsDirect    bool   `json:"isDirect"`
-	Outbound    string `json:"outbound"`
-	Rule        string `json:"rule"`
-	Process     string `json:"process"`
-	ProcessName string `json:"processName"`
-	StartTimeMs int64  `json:"startTimeMs"`
-	Upload      int64  `json:"upload"`
-	Download    int64  `json:"download"`
+	ID                string   `json:"id"`
+	Network           string   `json:"network"`
+	Source            string   `json:"source"`
+	Destination       string   `json:"destination"`
+	Domain            string   `json:"domain"`
+	Protocol          string   `json:"protocol"`
+	IsDirect          bool     `json:"isDirect"`
+	Outbound          string   `json:"outbound"`
+	Rule              string   `json:"rule"`
+	Process           string   `json:"process"`
+	ProcessName       string   `json:"processName"`
+	StartTimeMs       int64    `json:"startTimeMs"`
+	Upload            int64    `json:"upload"`
+	Download          int64    `json:"download"`
+	Inbound           string   `json:"inbound,omitempty"`
+	Chains            []string `json:"chains,omitempty"`
+	OutboundType      string   `json:"outboundType,omitempty"`
+	OriginDestination string   `json:"originDestination,omitempty"`
+	FakeIP            bool     `json:"fakeIp,omitempty"`
+	UID               int32    `json:"uid"`
+	PID               uint32   `json:"pid,omitempty"`
 }
 
 type AppTrafficDelta struct {

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::{
     ActiveConnection, AgentAction, AgentStatusSummary, AppBundleInfo, AppSettings, CloudRemoteMeta,
@@ -28,6 +29,37 @@ use crate::renderer::{RendererMode, RendererOverride};
 
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 60;
 pub const MAX_TOASTS: usize = 4;
+
+/// Returns the current wall-clock Unix timestamp in milliseconds.
+pub fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionRate {
+    pub up_rate: u64,
+    pub down_rate: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConnectionRateSample {
+    pub upload: i64,
+    pub download: i64,
+    pub sampled_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionDetailState {
+    pub id: String,
+    pub snapshot: ActiveConnection,
+    pub up_rate: u64,
+    pub down_rate: u64,
+    pub closed: bool,
+    pub closed_at_ms: Option<i64>,
+}
 
 /// Shared [`rune::LiveText`] handles bound to the Sidebar speed readout and Tools Hub active
 /// connection counter so 1s `CoreEvent::Stats` ticks update those labels in place without
@@ -1014,6 +1046,13 @@ pub enum AgentAudit {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SmartSettingsDraft {
+    pub target_group_id: i64,
+    pub enabled: bool,
+    pub group: hacbox_core_client::SmartGroupConfig,
+}
+
 /// Active modal dialog overlay state (singleton field on `HacAppState`).
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::large_enum_variant)]
@@ -1021,7 +1060,7 @@ pub enum ActiveModal {
     #[default]
     None,
     QrImport(QrImportDraft),
-    SmartSettings(hacbox_core_client::SmartModeSettings),
+    SmartSettings(SmartSettingsDraft),
     NodeEditor(NodeEditorDraft),
     ChainEditor(ChainEditorDraft),
     ImportDialog(ImportDraft),
@@ -1033,6 +1072,7 @@ pub enum ActiveModal {
     RuleSetsDialog,
     PerAppManualRule(PerAppManualRuleDraft),
     QuickRoute(QuickRouteDraft),
+    ConnectionDetail(ConnectionDetailState),
     SettingsTextEditor(SettingsTextEditorDraft),
     ControllerEditor(ControllerEditorDraft),
     AgentAudit(AgentAudit),
@@ -1648,6 +1688,8 @@ pub struct HacAppState {
     pub traffic_stats: TrafficStatsResponse,
     pub traffic_range: String,
     pub connections: Vec<ActiveConnection>,
+    pub connection_rates: HashMap<String, ConnectionRate>,
+    connection_prev_samples: HashMap<String, ConnectionRateSample>,
     pub rule_sets: RuleSetsListResponse,
     pub updating_ruleset_tags: HashSet<String>,
     pub updating_all_rulesets: bool,
@@ -1894,6 +1936,8 @@ impl HacAppState {
             traffic_stats: TrafficStatsResponse::default(),
             traffic_range: "day".into(),
             connections: Vec::new(),
+            connection_rates: HashMap::new(),
+            connection_prev_samples: HashMap::new(),
             rule_sets: RuleSetsListResponse::default(),
             updating_ruleset_tags: HashSet::new(),
             updating_all_rulesets: false,
@@ -2261,7 +2305,7 @@ impl HacAppState {
         self.policy_reorder_mode = false;
         if self.page == NavPage::Connections {
             self.dispatch(AppCommand::ConnectionsVisibilityChanged(false));
-            self.connections.clear();
+            self.clear_connections(current_unix_ms());
             self.tools.conn_limit = 120;
         }
         let was_logs = self.page == NavPage::Logs;
@@ -2584,7 +2628,7 @@ impl HacAppState {
         }
         self.status = snap.status;
         if self.status.state != CoreState::Running {
-            self.connections.clear();
+            self.clear_connections(current_unix_ms());
         }
         self.privilege = snap.privilege;
         if !self.settings.dashboard_style.trim().is_empty() {
@@ -3088,6 +3132,7 @@ impl HacAppState {
             | ActiveModal::SmartSettings(_)
             | ActiveModal::QrImport(_)
             | ActiveModal::QuickRoute(_)
+            | ActiveModal::ConnectionDetail(_)
             | ActiveModal::ConfigPreview(_)
             | ActiveModal::AgentAudit(_)
             | ActiveModal::AgentHelp
@@ -3163,7 +3208,21 @@ impl HacAppState {
 
     pub fn open_smart_settings(&mut self) {
         self.close_popover();
-        let cfg = self.settings.smart_mode.clone();
+        let target_group_id = {
+            let gid = self.effective_proxy_group_id();
+            if gid > 0 {
+                gid
+            } else {
+                self.active_outbound_group_id()
+            }
+        };
+        let mut cfg = self
+            .settings
+            .smart_mode
+            .effective_group_config(target_group_id);
+        if cfg.probe_interval_sec < 60 {
+            cfg.probe_interval_sec = 60;
+        }
         self.modal_edits.smart = [
             cfg.latency_weight.to_string(),
             cfg.stability_weight.to_string(),
@@ -3178,7 +3237,11 @@ impl HacAppState {
         .into_iter()
         .map(TextEdit::new)
         .collect();
-        self.modal = ActiveModal::SmartSettings(cfg);
+        self.modal = ActiveModal::SmartSettings(SmartSettingsDraft {
+            target_group_id,
+            enabled: self.settings.smart_mode.enabled,
+            group: cfg,
+        });
     }
 
     pub fn open_node_editor(&mut self, draft: NodeEditorDraft) {
@@ -3324,6 +3387,106 @@ impl HacAppState {
     pub fn open_quick_route(&mut self, draft: QuickRouteDraft) {
         self.close_popover();
         self.modal = ActiveModal::QuickRoute(draft);
+    }
+
+    pub fn open_connection_detail(&mut self, conn: &ActiveConnection) {
+        self.close_popover();
+        let rate = self
+            .connection_rates
+            .get(&conn.id)
+            .copied()
+            .unwrap_or_default();
+        self.modal = ActiveModal::ConnectionDetail(ConnectionDetailState {
+            id: conn.id.clone(),
+            snapshot: conn.clone(),
+            up_rate: rate.up_rate,
+            down_rate: rate.down_rate,
+            closed: false,
+            closed_at_ms: None,
+        });
+    }
+
+    /// Updates active connections, computes client-side per-connection byte/s rates from
+    /// consecutive snapshots, and live-updates or freezes an open `ConnectionDetail` modal.
+    pub fn apply_connections(&mut self, conns: Vec<ActiveConnection>, now_ms: i64) {
+        let mut next_rates = HashMap::with_capacity(conns.len());
+        let mut next_samples = HashMap::with_capacity(conns.len());
+
+        for conn in &conns {
+            if let Some(prev) = self.connection_prev_samples.get(&conn.id) {
+                let dt_ms = now_ms.saturating_sub(prev.sampled_at_ms);
+                if dt_ms >= 250 {
+                    let du = conn.upload.saturating_sub(prev.upload).max(0) as u128;
+                    let dd = conn.download.saturating_sub(prev.download).max(0) as u128;
+                    let dt = dt_ms as u128;
+                    let rate = ConnectionRate {
+                        up_rate: ((du * 1000) / dt) as u64,
+                        down_rate: ((dd * 1000) / dt) as u64,
+                    };
+                    next_rates.insert(conn.id.clone(), rate);
+                    next_samples.insert(
+                        conn.id.clone(),
+                        ConnectionRateSample {
+                            upload: conn.upload,
+                            download: conn.download,
+                            sampled_at_ms: now_ms,
+                        },
+                    );
+                } else {
+                    let prev_rate = self
+                        .connection_rates
+                        .get(&conn.id)
+                        .copied()
+                        .unwrap_or_default();
+                    next_rates.insert(conn.id.clone(), prev_rate);
+                    next_samples.insert(conn.id.clone(), *prev);
+                }
+            } else {
+                next_rates.insert(conn.id.clone(), ConnectionRate::default());
+                next_samples.insert(
+                    conn.id.clone(),
+                    ConnectionRateSample {
+                        upload: conn.upload,
+                        download: conn.download,
+                        sampled_at_ms: now_ms,
+                    },
+                );
+            }
+        }
+
+        if let ActiveModal::ConnectionDetail(ref mut detail) = self.modal {
+            if let Some(live) = conns.iter().find(|c| c.id == detail.id) {
+                let rate = next_rates.get(&live.id).copied().unwrap_or_default();
+                detail.snapshot = live.clone();
+                detail.up_rate = rate.up_rate;
+                detail.down_rate = rate.down_rate;
+                detail.closed = false;
+                detail.closed_at_ms = None;
+            } else if !detail.closed {
+                detail.closed = true;
+                detail.up_rate = 0;
+                detail.down_rate = 0;
+                detail.closed_at_ms = Some(now_ms);
+            }
+        }
+
+        self.connections = conns;
+        self.connection_rates = next_rates;
+        self.connection_prev_samples = next_samples;
+    }
+
+    pub fn clear_connections(&mut self, now_ms: i64) {
+        self.connections.clear();
+        self.connection_rates.clear();
+        self.connection_prev_samples.clear();
+        if let ActiveModal::ConnectionDetail(ref mut detail) = self.modal
+            && !detail.closed
+        {
+            detail.closed = true;
+            detail.up_rate = 0;
+            detail.down_rate = 0;
+            detail.closed_at_ms = Some(now_ms);
+        }
     }
 
     pub fn open_agent_audit(&mut self) {
@@ -3648,7 +3811,7 @@ impl HacAppState {
         }
         self.status = status;
         if self.status.state != CoreState::Running {
-            self.connections.clear();
+            self.clear_connections(current_unix_ms());
         }
         true
     }

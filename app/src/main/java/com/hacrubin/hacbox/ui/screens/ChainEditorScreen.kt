@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -69,6 +72,7 @@ import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.ProtocolBadge
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
@@ -85,6 +89,7 @@ private val ChainTrackColumnWidth = 60.dp
  * Continuous edge-to-edge track axis, inline relay insertion (no ghost slots on cancel),
  * always-deletable extra hops, zero Material ripples, and zero explanatory clutter.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChainEditorScreen(
     initialId: Long,
@@ -216,6 +221,7 @@ fun ChainEditorScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
     val stemColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (surfaces.isDark) 0.28f else 0.20f)
     val activeStemColor = primary.copy(alpha = if (surfaces.isDark) 0.55f else 0.42f)
 
@@ -237,12 +243,13 @@ fun ChainEditorScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 12.dp,
-                    bottom = navBarBottom + 44.dp,
+                    bottom = 36.dp,
                 ),
             ) {
                 item(key = "name") {
@@ -501,6 +508,7 @@ fun ChainEditorScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {

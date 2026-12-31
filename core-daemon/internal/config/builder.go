@@ -19,6 +19,19 @@ import (
 	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
+func buildLogObject(settings model.AppSettings) map[string]any {
+	level := model.NormalizeCoreLogLevel(settings.CoreLogLevel)
+	if level == "disabled" {
+		return map[string]any{
+			"disabled": true,
+		}
+	}
+	return map[string]any{
+		"level":     level,
+		"timestamp": false,
+	}
+}
+
 func BuildRuntimeConfig(
 	cfg model.ProxyConfig,
 	settings model.AppSettings,
@@ -95,10 +108,7 @@ func BuildRuntimeConfig(
 	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
 
 	root := map[string]any{
-		"log": map[string]any{
-			"level":     "info",
-			"timestamp": false,
-		},
+		"log": buildLogObject(settings),
 	}
 
 	if useFakeIp || settings.TunEnabled {

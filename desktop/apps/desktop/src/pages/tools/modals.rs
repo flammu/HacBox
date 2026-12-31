@@ -177,6 +177,15 @@ pub fn view_active_modal(
         ActiveModal::QuickRoute(draft) => {
             routing_policy_modals::view_quick_route_modal(state, draft, theme, s, &mut modal_layer);
         }
+        ActiveModal::ConnectionDetail(detail) => {
+            super::telemetry::view_connection_detail_modal(
+                state,
+                detail,
+                theme,
+                s,
+                &mut modal_layer,
+            );
+        }
         ActiveModal::SettingsTextEditor(draft) => {
             settings_tools_modals::view_settings_text_editor_modal(
                 state,

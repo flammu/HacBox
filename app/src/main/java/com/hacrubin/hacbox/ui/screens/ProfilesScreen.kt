@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -31,7 +32,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -41,13 +44,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -93,6 +93,7 @@ import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismBottomSheet
 import com.hacrubin.hacbox.ui.components.PrismCheckbox
 import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDropdownRow
@@ -102,6 +103,7 @@ import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismMotion
+import com.hacrubin.hacbox.ui.components.PrismOverscrollStyle
 import com.hacrubin.hacbox.ui.components.PrismPopoverMenu
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
@@ -122,7 +124,7 @@ import kotlin.math.roundToInt
  * - Long-press card: context Popover menu anchored at exact touch point (Update / Copy URL / Rename / Delete)
  * - Manage & Sort Drawer: bottom sheet with system-style "Checkbox + 全选", clean trash icon, and drag-to-reorder handles
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfilesScreen(
     groups: List<ProxyGroupEntity>,
@@ -905,7 +907,7 @@ fun ProfilesScreen(
                 onAddSubscription(
                     inputName,
                     inputUrl,
-                    if (policyGroupsEnabled) inputImportMode else "NODES_ONLY",
+                    inputImportMode,
                     inputAutoUpdate,
                     parsedAddHours,
                 )
@@ -928,14 +930,12 @@ fun ProfilesScreen(
                 minLines = 2,
                 maxLines = 4,
             )
-            if (policyGroupsEnabled) {
-                Spacer(Modifier.height(12.dp))
-                ImportModeSelector(
-                    mode = inputImportMode,
-                    isEnglish = isEnglish,
-                    onChange = { inputImportMode = it },
-                )
-            }
+            Spacer(Modifier.height(12.dp))
+            ImportModeSelector(
+                mode = inputImportMode,
+                isEnglish = isEnglish,
+                onChange = { inputImportMode = it },
+            )
             Spacer(Modifier.height(12.dp))
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1073,10 +1073,11 @@ private fun ImportModeSelector(
     onChange: (String) -> Unit,
 ) {
     val surfaces = LocalPrismSurfaces.current
+    val strings = LocalStrings.current
     val primary = MaterialTheme.colorScheme.primary
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = if (isEnglish) "Import Mode" else "导入模式",
+            text = strings.importModeLabel,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1085,8 +1086,8 @@ private fun ImportModeSelector(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             listOf(
-                "NODES_ONLY" to (if (isEnglish) "Nodes Only" else "仅导入节点"),
-                "FULL_CONFIG" to (if (isEnglish) "Full Config" else "完整配置 (组+规则)"),
+                "NODES_ONLY" to strings.importModeNodesOnly,
+                "FULL_CONFIG" to strings.importModeFullConfig,
             ).forEach { (value, label) ->
                 val selected = mode.equals(value, ignoreCase = true)
                 Surface(
@@ -1217,7 +1218,6 @@ private fun ProfileTrafficBar(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ManageAndReorderProfilesSheet(
     groups: List<ProxyGroupEntity>,
@@ -1229,8 +1229,7 @@ private fun ManageAndReorderProfilesSheet(
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
     val haptic = LocalHapticFeedback.current
-    // Starts cleanly at half-height (PartiallyExpanded) and smoothly drags all the way up to Expanded like FlClash
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val manageListState = rememberLazyListState()
 
     val orderedGroups = remember { mutableStateListOf<ProxyGroupEntity>().apply { addAll(groups) } }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -1266,136 +1265,119 @@ private fun ManageAndReorderProfilesSheet(
         onDismiss()
     }
 
-    ModalBottomSheet(
-        onDismissRequest = { commitOrderAndDismiss() },
-        sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+    PrismBottomSheet(
+        onDismiss = { commitOrderAndDismiss() },
         containerColor = surfaces.card,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 4.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
+        maxHeightFraction = 0.90f,
+        canScrollBackward = { manageListState.canScrollBackward },
+        header = { requestDismiss ->
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Sheet Top Bar: Title + clean Delete Icon + Done Check Icon
+                Row(
                     modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)),
-                )
-            }
-        },
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.90f)
-                .navigationBarsPadding(),
-        ) {
-            // Sheet Top Bar: Title + clean Delete Icon + Done Check Icon
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = strings.manageAndSortTitle,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-
-                Row(
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    IconButton(
-                        enabled = deleteEnabled,
-                        onClick = {
-                            val targets = orderedGroups.filter { selectedIds.contains(it.id) }
-                            if (targets.isNotEmpty()) {
-                                onDeleteGroups(targets)
-                                selectedIds = emptySet()
-                            }
-                        },
-                    ) {
-                        HacIcon(
-                            glyph = HacGlyph.Delete,
-                            size = 20.dp,
-                            tint = if (deleteEnabled) destructiveTint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f),
-                        )
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .prismPressable(scaleDown = 0.85f) { commitOrderAndDismiss() },
-                    ) {
-                        HacIcon(
-                            glyph = HacGlyph.Check,
-                            size = 20.dp,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-
-            // System-style Select All bar: Checkbox + "全选" label (no clunky button)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        selectedIds = if (allSelected) {
-                            emptySet()
-                        } else {
-                            orderedGroups.mapTo(HashSet()) { it.id }
-                        }
-                    }
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    PrismCheckbox(
-                        checked = allSelected,
-                        onCheckedChange = { checked ->
-                            selectedIds = if (checked) orderedGroups.mapTo(HashSet()) { it.id } else emptySet()
-                        },
-                    )
                     Text(
-                        text = strings.selectAll,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
+                        text = strings.manageAndSortTitle,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        IconButton(
+                            enabled = deleteEnabled,
+                            onClick = {
+                                val targets = orderedGroups.filter { selectedIds.contains(it.id) }
+                                if (targets.isNotEmpty()) {
+                                    onDeleteGroups(targets)
+                                    selectedIds = emptySet()
+                                }
+                            },
+                        ) {
+                            HacIcon(
+                                glyph = HacGlyph.Delete,
+                                size = 20.dp,
+                                tint = if (deleteEnabled) destructiveTint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f),
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .prismPressable(scaleDown = 0.85f) { requestDismiss() },
+                        ) {
+                            HacIcon(
+                                glyph = HacGlyph.Check,
+                                size = 20.dp,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                 }
-                if (selectedIds.isNotEmpty()) {
-                    Text(
-                        text = strings.selectedCountLabel(selectedIds.size),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+
+                // System-style Select All bar: Checkbox + "全选" label
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            selectedIds = if (allSelected) {
+                                emptySet()
+                            } else {
+                                orderedGroups.mapTo(HashSet()) { it.id }
+                            }
+                        }
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        PrismCheckbox(
+                            checked = allSelected,
+                            onCheckedChange = { checked ->
+                                selectedIds = if (checked) orderedGroups.mapTo(HashSet()) { it.id } else emptySet()
+                            },
+                        )
+                        Text(
+                            text = strings.selectAll,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    if (selectedIds.isNotEmpty()) {
+                        Text(
+                            text = strings.selectedCountLabel(selectedIds.size),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
-
-            PrismHairlineDivider(startIndent = 20.dp, endIndent = 20.dp)
-
-            // Reorderable + Checkable Profile List (expands cleanly as user pulls sheet up)
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
+        },
+    ) { headerPadding, bottomPadding, allowTopOverscroll ->
+        // Reorderable + Checkable Profile List
+        LazyColumn(
+            state = manageListState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .prismVerticalOverscroll(
+                    style = PrismOverscrollStyle.SHEET,
+                    allowTopOverscrollProvider = allowTopOverscroll,
+                ),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = headerPadding + 4.dp, bottom = bottomPadding),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
                 items(orderedGroups, key = { it.id }) { group ->
                     val isChecked = selectedIds.contains(group.id)
                     val isDragging = draggedId == group.id
@@ -1554,11 +1536,9 @@ private fun ManageAndReorderProfilesSheet(
                     }
                 }
             }
-        }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EditProfileGroupSheet(
     group: ProxyGroupEntity,
@@ -1579,8 +1559,6 @@ private fun EditProfileGroupSheet(
     val strings = LocalStrings.current
     val surfaces = LocalPrismSurfaces.current
     val isSub = group.groupType == GroupType.SUBSCRIPTION
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.90f)
     val formScrollState = rememberScrollState()
 
     var name by remember(group.id) { mutableStateOf(group.name) }
@@ -1637,36 +1615,13 @@ private fun EditProfileGroupSheet(
         ?: group.autoUpdateIntervalHours.coerceIn(1, 720)
     val canSave = name.trim().isNotEmpty() && (!isSub || subUrl.trim().isNotEmpty())
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+    PrismBottomSheet(
+        onDismiss = onDismiss,
         containerColor = surfaces.card,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        contentWindowInsets = { WindowInsets(0) },
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 4.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)),
-                )
-            }
-        },
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxSheetHeight)
-                .navigationBarsPadding()
-                .imePadding(),
-        ) {
+        maxHeightFraction = 0.90f,
+        canScrollBackward = { formScrollState.value > 0 },
+        useImePadding = true,
+        header = { _ ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1709,18 +1664,19 @@ private fun EditProfileGroupSheet(
                     )
                 }
             }
-
-            Spacer(Modifier.height(6.dp))
-            PrismHairlineDivider(startIndent = 20.dp, endIndent = 20.dp)
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(formScrollState)
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
+        },
+    ) { headerPadding, bottomPadding, allowTopOverscroll ->
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .prismVerticalOverscroll(
+                    style = PrismOverscrollStyle.SHEET,
+                    allowTopOverscrollProvider = allowTopOverscroll,
+                )
+                .verticalScroll(formScrollState)
+                .padding(start = 20.dp, end = 20.dp, top = headerPadding + 8.dp, bottom = bottomPadding),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
                 // Unified Prism grouped identity card matching the settings card below
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -1778,26 +1734,26 @@ private fun EditProfileGroupSheet(
                             },
                         )
 
-                        if (isSub && policyGroupsEnabled) {
+                        if (isSub) {
                             PrismHairlineDivider(startIndent = 16.dp, endIndent = 16.dp)
                             PrismDropdownRow(
-                                title = if (isEnglish) "Import Mode" else "导入模式",
+                                title = strings.importModeLabel,
                                 valueText = if (importMode == "FULL_CONFIG") {
-                                    if (isEnglish) "Full Config" else "完整配置"
+                                    strings.importModeFullConfig
                                 } else {
-                                    if (isEnglish) "Nodes Only" else "仅节点"
+                                    strings.importModeNodesOnly
                                 },
                                 expanded = importModeMenuOpen,
                                 onExpandedChange = { importModeMenuOpen = it },
                                 actions = {
                                     listOf(
                                         PrismMenuAction(
-                                            title = if (isEnglish) "Nodes Only" else "仅节点",
+                                            title = strings.importModeNodesOnly,
                                             selected = importMode != "FULL_CONFIG",
                                             onClick = { importMode = "NODES_ONLY" },
                                         ),
                                         PrismMenuAction(
-                                            title = if (isEnglish) "Full Config" else "完整配置",
+                                            title = strings.importModeFullConfig,
                                             selected = importMode == "FULL_CONFIG",
                                             onClick = { importMode = "FULL_CONFIG" },
                                         ),
@@ -1913,6 +1869,5 @@ private fun EditProfileGroupSheet(
 
                 Spacer(Modifier.height(20.dp))
             }
-        }
     }
 }

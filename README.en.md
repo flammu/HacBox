@@ -104,7 +104,7 @@ Download the latest packages and APKs from [GitHub Releases](https://github.com/
 | Platform | Package | Notes |
 | :--- | :--- | :--- |
 | **Android** | `HacBox-v*-arm64-v8a.apk` | Android 8.0+ (API 26+) |
-| **Windows** | `HacBox-v*-win-x64.zip` | Windows 10 / 11 (x64), portable ZIP with in-app updates |
+| **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | Windows 10 / 11 (x64), MSI installer & portable ZIP with in-app updates |
 | **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | Linux x64 distributions |
 
 ---

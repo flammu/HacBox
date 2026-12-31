@@ -396,36 +396,52 @@ internal fun NetworkSpeedCard(
     chartHeight: Dp = 108.dp,
 ) {
     val strings = LocalStrings.current
-    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
-    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
 
     FlCard(modifier = Modifier.fillMaxWidth()) {
         SectionHeader(
             glyph = HacGlyph.Speed,
             title = strings.networkSpeed,
             trailing = {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    SpeedPill(
-                        glyph = HacGlyph.ArrowUp,
-                        text = FormatUtils.formatSpeed(trafficSample.uplinkRate),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    SpeedPill(
-                        glyph = HacGlyph.ArrowDown,
-                        text = FormatUtils.formatSpeed(trafficSample.downlinkRate),
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
+                NetworkSpeedPills(coreController = coreController)
             },
         )
         Spacer(Modifier.height(10.dp))
-        TrafficBeatChart(
-            history = trafficHistory,
-            height = chartHeight,
-            downloadColor = MaterialTheme.colorScheme.primary,
-            uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+        NetworkSpeedBeatChart(
+            coreController = coreController,
+            chartHeight = chartHeight,
         )
     }
+}
+
+@Composable
+private fun NetworkSpeedPills(coreController: CoreController) {
+    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        SpeedPill(
+            glyph = HacGlyph.ArrowUp,
+            text = FormatUtils.formatSpeed(trafficSample.uplinkRate),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        SpeedPill(
+            glyph = HacGlyph.ArrowDown,
+            text = FormatUtils.formatSpeed(trafficSample.downlinkRate),
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+@Composable
+private fun NetworkSpeedBeatChart(
+    coreController: CoreController,
+    chartHeight: Dp,
+) {
+    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
+    TrafficBeatChart(
+        history = trafficHistory,
+        height = chartHeight,
+        downloadColor = MaterialTheme.colorScheme.primary,
+        uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+    )
 }
 
 @Composable
@@ -437,42 +453,20 @@ internal fun TelemetryMetricGrid(
     onOpenLocalProxy: () -> Unit,
 ) {
     val strings = LocalStrings.current
-    val stats by coreController.stats.collectAsStateWithLifecycle()
-    val sessionTotal = stats.downlinkTotal + stats.uplinkTotal
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TelemetryStatsTopRow(
+            coreController = coreController,
+            onOpenTrafficStats = onOpenTrafficStats,
+            onOpenConnections = onOpenConnections,
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            MetricTileCard(
-                modifier = Modifier
-                    .weight(1f)
-                    .prismPressable(onClick = onOpenTrafficStats),
-                glyph = HacGlyph.Traffic,
-                title = strings.sessionTraffic,
-                primaryValue = FormatUtils.formatBytes(sessionTotal),
-                interactive = true,
-            )
-            MetricTileCard(
-                modifier = Modifier
-                    .weight(1f)
-                    .prismPressable(onClick = onOpenConnections),
-                glyph = HacGlyph.Connections,
-                title = strings.connections,
-                primaryValue = "${stats.activeConnections}",
-                interactive = true,
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            MetricTileCard(
+            TelemetryMemoryTile(
+                coreController = coreController,
                 modifier = Modifier.weight(1f),
-                glyph = HacGlyph.Memory,
-                title = strings.coreMemory,
-                primaryValue = FormatUtils.formatBytes(stats.memoryBytes),
             )
             MetricTileCard(
                 modifier = Modifier
@@ -486,6 +480,55 @@ internal fun TelemetryMetricGrid(
             )
         }
     }
+}
+
+@Composable
+private fun TelemetryStatsTopRow(
+    coreController: CoreController,
+    onOpenTrafficStats: () -> Unit,
+    onOpenConnections: () -> Unit,
+) {
+    val strings = LocalStrings.current
+    val stats by coreController.stats.collectAsStateWithLifecycle()
+    val sessionTotal = stats.downlinkTotal + stats.uplinkTotal
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        MetricTileCard(
+            modifier = Modifier
+                .weight(1f)
+                .prismPressable(onClick = onOpenTrafficStats),
+            glyph = HacGlyph.Traffic,
+            title = strings.sessionTraffic,
+            primaryValue = FormatUtils.formatBytes(sessionTotal),
+            interactive = true,
+        )
+        MetricTileCard(
+            modifier = Modifier
+                .weight(1f)
+                .prismPressable(onClick = onOpenConnections),
+            glyph = HacGlyph.Connections,
+            title = strings.connections,
+            primaryValue = "${stats.activeConnections}",
+            interactive = true,
+        )
+    }
+}
+
+@Composable
+private fun TelemetryMemoryTile(
+    coreController: CoreController,
+    modifier: Modifier = Modifier,
+) {
+    val strings = LocalStrings.current
+    val stats by coreController.stats.collectAsStateWithLifecycle()
+    MetricTileCard(
+        modifier = modifier,
+        glyph = HacGlyph.Memory,
+        title = strings.coreMemory,
+        primaryValue = FormatUtils.formatBytes(stats.memoryBytes),
+    )
 }
 
 @Composable

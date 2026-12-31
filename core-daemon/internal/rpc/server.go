@@ -2448,9 +2448,8 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	if !isDirect {
 		prof, hasProf = srcStore.GetProfile(settings.SelectedProfileId)
 		if !hasProf {
-			all := srcStore.Profiles()
-			if len(all) > 0 {
-				prof = all[0]
+			if picked, ok := store.PickDefaultProfile(srcStore.Profiles(), 0); ok {
+				prof = picked
 				hasProf = true
 				_, _ = srcStore.UpdateSettings(func(st *model.AppSettings) {
 					st.SelectedProfileId = prof.ID
@@ -4194,7 +4193,11 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			// Server-owned sync metadata is updated exclusively by cloud sync, never by stale snapshots.
 			candidate.SyncLastAtMs = prev.SyncLastAtMs
 			candidate.SyncLastDevice = prev.SyncLastDevice
+			if strings.TrimSpace(candidate.CoreLogLevel) == "" {
+				candidate.CoreLogLevel = prev.CoreLogLevel
+			}
 		}
+		candidate.CoreLogLevel = model.NormalizeCoreLogLevel(candidate.CoreLogLevel)
 		if len(p.TailscaleFields) > 0 {
 			candidate.Tailscale = projectTailscaleFields(prev.Tailscale, p.Settings.Tailscale, p.TailscaleFields)
 		}
@@ -4296,7 +4299,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		ctrlChanged := clashChanged || nativeChanged
 		overrideOrPolicyChanged := candidate.OverrideJson != prev.OverrideJson ||
 			candidate.PolicyGroupsEnabled != prev.PolicyGroupsEnabled
-		smartChanged := candidate.SmartMode != prev.SmartMode
+		smartChanged := !candidate.SmartMode.Equal(prev.SmartMode)
 		if smartChanged && candidate.SmartMode.Enabled {
 			cfg := candidate.SmartMode
 			if _, err := cfg.CandidateFilter(); err != nil {
@@ -4304,6 +4307,25 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			}
 			if cfg.Strategy == "custom" && cfg.LatencyWeight <= 0 && cfg.ThroughputWeight <= 0 && cfg.StabilityWeight <= 0 {
 				return nil, fmt.Errorf("smart: custom weights must not all be zero")
+			}
+			if cfg.ProbeIntervalSec != 0 && cfg.ProbeIntervalSec < 60 {
+				return nil, fmt.Errorf("smart: probeIntervalSec must be at least 60")
+			}
+			for gidStr, ov := range cfg.GroupOverrides {
+				gid, parseErr := strconv.ParseInt(strings.TrimSpace(gidStr), 10, 64)
+				if parseErr != nil || gid <= 0 {
+					return nil, fmt.Errorf("smart: invalid group override key %q", gidStr)
+				}
+				eff := cfg.EffectiveForGroup(gid)
+				if _, err := eff.CandidateFilter(); err != nil {
+					return nil, err
+				}
+				if ov.Strategy == "custom" && ov.LatencyWeight <= 0 && ov.ThroughputWeight <= 0 && ov.StabilityWeight <= 0 {
+					return nil, fmt.Errorf("smart: custom weights must not all be zero")
+				}
+				if ov.ProbeIntervalSec != 0 && ov.ProbeIntervalSec < 60 {
+					return nil, fmt.Errorf("smart: probeIntervalSec must be at least 60")
+				}
 			}
 		}
 		if !candidate.SmartMode.Enabled || candidate.PolicyGroupsEnabled || candidate.SelectedProfileId != prev.SelectedProfileId || candidate.SelectedGroupId != prev.SelectedGroupId {
@@ -4313,9 +4335,14 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if candidate.SmartMode.Active && (!prev.SmartMode.Active || candidate.SmartMode.ActiveGroupID != prev.SmartMode.ActiveGroupID) {
 			return nil, fmt.Errorf("use smart/select to activate Smart")
 		}
-		bothDirect := strings.EqualFold(prev.OutboundMode, "DIRECT") && strings.EqualFold(candidate.OutboundMode, "DIRECT")
-		runtimeRelevantChange := ctrlChanged || (smartChanged && !bothDirect) ||
+		smartReloadNeeded := smartChanged && smartRuntimeChanged(prev, candidate)
+		// Older desktop clients request a reload for every Smart editor save.
+		if len(p.Fields) == 1 && p.Fields[0] == "smartMode" {
+			p.ReloadIfRun = smartReloadNeeded
+		}
+		runtimeRelevantChange := ctrlChanged || smartReloadNeeded ||
 			overrideOrPolicyChanged ||
+			candidate.CoreLogLevel != prev.CoreLogLevel ||
 			candidate.Tailscale != prev.Tailscale ||
 			candidate.MixedPort != prev.MixedPort ||
 			candidate.AllowLan != prev.AllowLan ||
@@ -4331,7 +4358,6 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				!slices.Equal(candidate.TunAppBundles, prev.TunAppBundles)))
 		// A live OS proxy must never point at a port the core hasn't bound.
 		proxyPortChanged := candidate.MixedPort != prev.MixedPort && (prev.SystemProxyEnabled || candidate.SystemProxyEnabled)
-		smartReloadNeeded := smartChanged && !bothDirect && (prev.SmartMode.Active || candidate.SmartMode.Active)
 		if ctrlChanged || perAppChanged || proxyPortChanged || smartReloadNeeded {
 			p.ReloadIfRun = true
 		}
@@ -4544,46 +4570,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		s.opMu.Lock()
 		err := s.applyStagedRuntimeMutationLocked("smart selection", func(staged *store.Store) (bool, error) {
-			st := staged.Settings()
-			if !st.SmartMode.Enabled || st.PolicyGroupsEnabled || strings.EqualFold(st.OutboundMode, "DIRECT") || p.GroupID <= 0 {
-				return false, fmt.Errorf("smart: unavailable in this mode")
-			}
-			eligible, err := st.SmartMode.CandidateFilter()
-			if err != nil {
-				return false, err
-			}
-			profiles := staged.Profiles()
-			fallback := int64(0)
-			for _, node := range profiles {
-				proto := strings.TrimSpace(string(node.Protocol))
-				if proto == "" {
-					proto = strings.TrimSpace(string(node.Config.Protocol))
-				}
-				if node.GroupID != p.GroupID || !eligible(node.Name, proto) {
-					continue
-				}
-				if fallback == 0 || node.ID == st.LastProfileByGroup[p.GroupID] {
-					fallback = node.ID
-				}
-				if node.ID == st.SelectedProfileId {
-					fallback = node.ID
-					break
-				}
-			}
-			if fallback <= 0 {
-				return false, fmt.Errorf("smart: no fallback node")
-			}
-			st.SmartMode.Active = true
-			st.SmartMode.ActiveGroupID = p.GroupID
-			if _, err := topology.Compile(topology.CompileRequest{ActiveGroupID: p.GroupID, ActiveProfileID: fallback, Profiles: config.TopologyProfiles(profiles), Smart: &st.SmartMode, AllPolicyGroups: config.TopologyPolicyGroups(staged.PolicyGroups())}); err != nil {
-				return false, err
-			}
-			_, err = staged.UpdateSettings(func(next *model.AppSettings) {
-				next.SelectedProfileId = fallback
-				next.SelectedGroupId = p.GroupID
-				next.SmartMode = st.SmartMode
-			})
-			return true, err
+			return true, selectSmartGroup(staged, staged.Settings(), p.GroupID)
 		})
 		s.opMu.Unlock()
 		if err != nil {
@@ -5266,7 +5253,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			s.refreshMu.Unlock()
 		}
 		if upgrade {
-			if _, err := s.refreshSubscriptionGroup(p); err != nil {
+			if _, err := s.refreshSubscriptionGroupWithOptions(p, true); err != nil {
 				return nil, fmt.Errorf("group saved, subscription refresh failed: %w", err)
 			}
 		}
@@ -5352,6 +5339,23 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 					groups, owned := staged.EffectivePolicyGroupsForSub(groupID)
 					if !settings.PolicyGroupsEnabled || (scope.OriginGroupId > 0 && !owned) || !slices.ContainsFunc(groups, func(g model.PolicyGroup) bool { return g.Tag == tag }) {
 						return false, errors.New("policy group is not active")
+					}
+				}
+			}
+			if rule.Enabled {
+				if tag, ok := strings.CutPrefix(rule.Outbound, "pg:"); ok {
+					if !slices.ContainsFunc(staged.PolicyGroups(), func(g model.PolicyGroup) bool {
+						return g.OriginGroupId == rule.OriginGroupId && g.Tag == tag
+					}) {
+						return false, fmt.Errorf("policy group %q does not exist in this scope", tag)
+					}
+				} else if idRaw, ok := strings.CutPrefix(rule.Outbound, "node:"); ok {
+					id, err := strconv.ParseInt(idRaw, 10, 64)
+					if err != nil || id <= 0 {
+						return false, fmt.Errorf("invalid outbound node target %q", rule.Outbound)
+					}
+					if _, exists := staged.GetProfile(id); !exists {
+						return false, fmt.Errorf("outbound node %q not found", rule.Outbound)
 					}
 				}
 			}
@@ -6968,6 +6972,10 @@ func (s *Server) importSubscriptionURLWithOptions(
 }
 
 func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
+	return s.refreshSubscriptionGroupWithOptions(grp, false)
+}
+
+func (s *Server) refreshSubscriptionGroupWithOptions(grp model.ProxyGroup, autoEnablePolicyGroups bool) (any, error) {
 	s.refreshMu.Lock()
 	if s.refreshingGroups[grp.ID] {
 		s.refreshMu.Unlock()
@@ -7058,8 +7066,24 @@ func (s *Server) refreshSubscriptionGroup(grp model.ProxyGroup) (any, error) {
 			if err := applyFreshMeta(); err != nil {
 				return nil, err
 			}
+			prevPolicyEnabled := s.store.Settings().PolicyGroupsEnabled
+			autoEnabledPolicy := false
+			if autoEnablePolicyGroups && pgCount > 0 && !prevPolicyEnabled {
+				updatedSettings, _ := s.store.UpdateSettings(func(st *model.AppSettings) {
+					if st.SmartMode.Active {
+						return
+					}
+					st.PolicyGroupsEnabled = true
+				})
+				autoEnabledPolicy = updatedSettings.PolicyGroupsEnabled
+			}
 			if s.engine.IsRunning() {
 				if _, reloadErr := s.reloadCoreIfRunningIfChanged(); reloadErr != nil {
+					if autoEnabledPolicy {
+						_, _ = s.store.UpdateSettings(func(st *model.AppSettings) {
+							st.PolicyGroupsEnabled = prevPolicyEnabled
+						})
+					}
 					return nil, fmt.Errorf("subscription updated (%d nodes), but failed to reload running core: %w", count, reloadErr)
 				}
 			}

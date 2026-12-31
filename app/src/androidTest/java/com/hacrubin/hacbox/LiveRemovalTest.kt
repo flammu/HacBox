@@ -36,7 +36,8 @@ import kotlinx.coroutines.runBlocking
 object LiveRemovalTest {
     @JvmStatic
     fun main(args: Array<String>) {
-        val dir = File(args.single())
+        val dir = File(args.first())
+        val smart = args.getOrNull(1) == "smart"
         check(dir.isDirectory)
         if (Looper.getMainLooper() == null) Looper.prepareMainLooper()
         val context = object : ContextWrapper(null) {
@@ -53,11 +54,13 @@ object LiveRemovalTest {
         try {
             runBlocking(Dispatchers.IO) {
                 val repo = HacBoxRepository(context, db, SettingsRepository(context))
-                runRemoval(db, repo)
-                checkPolicyRemoval(db, repo)
-                checkMissingMember(db, repo)
+                if (smart) runSmartMcp(context, db, repo) else {
+                    runRemoval(db, repo)
+                    checkPolicyRemoval(db, repo)
+                    checkMissingMember(db, repo)
+                }
             }
-            println("PASS live removal")
+            println(if (smart) "PASS Smart MCP" else "PASS live removal")
         } catch (failure: Throwable) {
             failure.printStackTrace()
             kotlin.system.exitProcess(1)
@@ -65,6 +68,8 @@ object LiveRemovalTest {
             Libcore.stop()
             db.close()
         }
+        // The standalone VM has no ActivityThread to shut down HTTP worker threads.
+        if (smart) kotlin.system.exitProcess(0)
     }
 
     private suspend fun checkMissingMember(db: HacBoxDatabase, repo: HacBoxRepository) {

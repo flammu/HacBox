@@ -326,3 +326,119 @@ func TestOverridePolicyTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestMobileStopForReloadAndRichConnections(t *testing.T) {
+	_ = setupTempDirs(t)
+	core := `{"log":{"level":"error"},"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":0}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}`
+	if err := Start(core, -1, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer Stop()
+
+	host := &fixtureHost{make(chan string, 1), make(chan struct{}, 1), make(chan struct{}, 2)}
+	SetAgentHostBridge(host)
+	defer SetAgentHostBridge(nil)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	addr := "http://" + ln.Addr().String() + "/mcp"
+	_ = ln.Close()
+
+	var keys agentmcp.Secrets
+	if json.Unmarshal([]byte(NewAgentSecretsJson()), &keys) != nil || !keys.Valid() {
+		t.Fatal("invalid keys")
+	}
+	cfg, _ := json.Marshal(struct {
+		agentmcp.Config
+		agentmcp.Secrets
+	}{agentmcp.Config{Local: true, LocalPort: port, Permission: "readonly"}, keys})
+	if err := ConfigureRemoteMcp(string(cfg)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify StopForReload keeps Local MCP alive and gates requests until Start() completes.
+	if err := StopForReload(); err != nil {
+		t.Fatal(err)
+	}
+	if remote.current.Load() == nil {
+		t.Fatal("StopForReload tore down local MCP listener")
+	}
+
+	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 4 * time.Second}
+	respCh := make(chan string, 1)
+	go func() {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hacbox_status","arguments":{}}}`
+		req, _ := http.NewRequest("POST", addr, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+keys.BearerToken)
+		res, e := client.Do(req)
+		if e != nil {
+			respCh <- "ERR:" + e.Error()
+			return
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		respCh <- string(b)
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	if err := Start(core, -1, nil); err != nil {
+		t.Fatal(err)
+	}
+	reply := <-respCh
+	if !strings.Contains(reply, "goroutines") || strings.Contains(reply, `"isError":true`) {
+		t.Fatalf("expected MCP request to wait seamlessly across StopForReload+Start, got: %s", reply)
+	}
+
+	// Verify remoteConnections enriched fields & route filter.
+	tracker := newTrafficTracker(nil)
+	instanceMu.Lock()
+	prevTracker := mainTracker
+	mainTracker = tracker
+	instanceMu.Unlock()
+	defer func() {
+		instanceMu.Lock()
+		mainTracker = prevTracker
+		instanceMu.Unlock()
+	}()
+
+	e1 := tracker.buildEntry(adapter.InboundContext{Network: "tcp", Inbound: "tun-in", InboundType: "tun", Protocol: "tls"}, nil, nil, new(atomic.Int64), new(atomic.Int64), nil)
+	e2 := tracker.buildEntry(adapter.InboundContext{Network: "udp", Inbound: "mixed-in", InboundType: "mixed", Protocol: "quic"}, nil, nil, new(atomic.Int64), new(atomic.Int64), nil)
+	tracker.mu.Lock()
+	e1.destination = "secret.example.test:443"
+	e1.outbound = "direct"
+	e1.outboundType = "direct"
+	e1.chains = []string{"direct"}
+	e1.isDirect = true
+	e1.rule = "geosite=cn"
+	e1.process = "com.example.direct"
+	e2.destination = "api.example.org:443"
+	e2.outbound = "HK-01"
+	e2.outboundType = "vless"
+	e2.chains = []string{"proxy", "HK-01"}
+	e2.isDirect = false
+	e2.rule = "final"
+	e2.process = "com.example.proxy"
+	tracker.mu.Unlock()
+
+	rows, err := remoteConnections(50, "proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0]["outbound"] != "HK-01" || rows[0]["isDirect"] != false || rows[0]["protocol"] != "quic" || rows[0]["outboundType"] != "vless" || rows[0]["inbound"] != "mixed/mixed-in" {
+		t.Fatalf("unexpected proxy-filtered connection rows: %+v", rows)
+	}
+	if rows[0]["destinationHostMasked"] != "***" || rows[0]["destinationPort"] != 443 {
+		t.Fatalf("unexpected redacted destination: %+v", rows[0])
+	}
+	drows, err := remoteConnections(50, "direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drows) != 1 || drows[0]["isDirect"] != true || drows[0]["outbound"] != "direct" {
+		t.Fatalf("unexpected direct-filtered connection rows: %+v", drows)
+	}
+}

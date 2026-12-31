@@ -86,6 +86,11 @@ type ConnectionDetails struct {
 	Failure                      *ConnectionFailure
 }
 
+// MaskDestination applies the shared redacted destination masking used by active and closed MCP views.
+func MaskDestination(destination, domain string) (string, uint16) {
+	return closedDestination(destination, domain)
+}
+
 // Keep the same destination granularity as the active Desktop view.
 func closedDestination(destination, domain string) (string, uint16) {
 	if len(destination) > 512 {

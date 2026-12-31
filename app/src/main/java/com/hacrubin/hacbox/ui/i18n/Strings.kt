@@ -99,6 +99,7 @@ interface HacBoxStrings {
     val timeout: String
     val never: String
     val copiedToClipboard: String
+    val copyFailed: String
     val clipboardEmpty: String
     val vpnPermissionDenied: String
     // Modes & enums
@@ -541,6 +542,14 @@ interface HacBoxStrings {
     val smartProbing: String
     val smartProbeTriggered: String
     val smartLearningReset: String
+    val smartManualExclude: String
+    fun smartManualExcludeCount(count: Int): String
+    val smartManualExcludeSearch: String
+    val smartManualExcludeEmpty: String
+    val smartManualExcludeClear: String
+    val smartSubscriptionScope: String
+    val egressRowLabel: String
+    val egressDetailsTitle: String
     val egressSourceLabel: String
     val egressFullIpLabel: String
     // Cross-Platform Cloud Sync
@@ -649,6 +658,12 @@ interface HacBoxStrings {
     val connRouteTargetLabel: String
     val ruleReloadFailed: String
     val connRouteAdded: (String) -> String
+    val importModeLabel: String
+    val importModeNodesOnly: String
+    val importModeFullConfig: String
+    val ruleScopeMissingPolicyGroup: (String) -> String
+    val ruleScopeInvalidNodeTarget: (String) -> String
+    val ruleScopeMissingNodeTarget: (String) -> String
     val ruleSetsManagerTitle: String
     val ruleSetsInstalledSection: String
     val ruleSetsCatalogSection: String
@@ -840,6 +855,89 @@ interface HacBoxStrings {
     val routingReorderTitle: String
     val routingReorderDone: String
     val routingReorderHint: String
+    // Connections detail & filter
+    val connFilterAll: String
+    val connFilterProxy: String
+    val connFilterDirect: String
+    val connDetailStatusActive: String
+    val connDetailStatusClosed: String
+    val connDetailSectionTarget: String
+    val connDetailSectionRouting: String
+    val connDetailSectionApp: String
+    val connDetailSectionTraffic: String
+    val connDetailHostLabel: String
+    val connDetailDestLabel: String
+    val connDetailOriginDestLabel: String
+    val connDetailNetworkLabel: String
+    val connDetailSourceLabel: String
+    val connDetailInboundLabel: String
+    val connDetailRuleLabel: String
+    val connDetailChainLabel: String
+    val connDetailOutboundTypeLabel: String
+    val connDetailAppLabel: String
+    val connDetailProcessLabel: String
+    val connDetailUidLabel: String
+    val connDetailPidLabel: String
+    val connDetailUploadLabel: String
+    val connDetailDownloadLabel: String
+    val connDetailStartTimeLabel: String
+    val connDetailDurationLabel: String
+    val connDetailActionQuickRoute: String
+    val connDetailActionCopySummary: String
+    val connDetailActionClose: String
+    val connDetailFakeIpBadge: String
+    // Core log level
+    val coreLogLevelLabel: String
+    val coreLogLevelDisabled: String
+    val coreLogLevelError: String
+    val coreLogLevelWarn: String
+    val coreLogLevelInfo: String
+    val coreLogLevelDebug: String
+    val coreLogsDisabledTitle: String
+    val coreLogsDisabledHint: String
+    val coreLogsEnableBtn: String
+    // Per-App smart select & batch tools
+    val smartSelectBtn: String
+    val smartSelectTitle: String
+    val smartPresetChinaUser: String
+    val smartPresetChinaAll: String
+    val smartPresetOverseas: String
+    val smartPresetGoogleOnly: String
+    val perAppModeLabel: String
+    val smartApplyModeLabel: String
+    val smartModeMerge: String
+    val smartModeReplace: String
+    val smartMatchedCount: (Int) -> String
+    val smartApplyBtn: String
+    val smartAppliedToast: (Int) -> String
+    val smartNoMatches: String
+    val smartReasonPrefix: String
+    val smartReasonOem: String
+    val smartReasonCnStore: String
+    val smartReasonCnLabel: String
+    val smartReasonCaptive: String
+    val smartReasonOverseas: String
+    val smartReasonPlayStore: String
+    val smartReasonGoogle: String
+    val appProxySelectAllVisible: String
+    val appProxyInvertVisible: String
+    val appProxyClearSelection: String
+    val appProxyImportClipboard: String
+    val appProxyExportClipboard: String
+    val appProxyShowNoInternet: String
+    val appProxyImportedCount: (Int) -> String
+    val appProxyNoValidPackages: String
+    val appProxyExportEmpty: String
+
+    fun coreLogLevelOptionLabel(raw: String): String = when (
+        com.hacrubin.hacbox.data.model.normalizeCoreLogLevel(raw)
+    ) {
+        "disabled" -> coreLogLevelDisabled
+        "error" -> coreLogLevelError
+        "warn" -> coreLogLevelWarn
+        "debug" -> coreLogLevelDebug
+        else -> coreLogLevelInfo
+    }
     fun dashboardStyleLabel(style: DashboardStyle): String = when (style) {
         DashboardStyle.CLASSIC -> dashboardStyleClassic
         DashboardStyle.LANDMARK -> dashboardStyleLandmark
@@ -983,6 +1081,7 @@ object StringsZhCn : HacBoxStrings {
     override val timeout = "超时"
     override val never = "从未"
     override val copiedToClipboard = "已复制到剪贴板"
+    override val copyFailed = "复制失败"
     override val clipboardEmpty = "剪贴板为空"
     override val vpnPermissionDenied = "未授予 VPN 权限"
     override val modeRule = "规则"
@@ -1428,6 +1527,14 @@ object StringsZhCn : HacBoxStrings {
     override val smartProbing = "探测中…"
     override val smartProbeTriggered = "已触发 Smart 探测"
     override val smartLearningReset = "已重置 Smart 学习记录"
+    override val smartManualExclude = "手动排除节点"
+    override fun smartManualExcludeCount(count: Int) = "已排除 $count 个"
+    override val smartManualExcludeSearch = "搜索节点名称…"
+    override val smartManualExcludeEmpty = "当前订阅暂无节点"
+    override val smartManualExcludeClear = "清空"
+    override val smartSubscriptionScope = "当前订阅"
+    override val egressRowLabel = "出口"
+    override val egressDetailsTitle = "出口详情"
     override val egressSourceLabel = "来源"
     override val egressFullIpLabel = "完整 IP"
     override val cloudSyncTitle = "云同步"
@@ -1531,6 +1638,12 @@ object StringsZhCn : HacBoxStrings {
     override val connRouteTargetLabel = "目标出站"
     override val ruleReloadFailed = "规则已保存，内核未确认应用"
     override val connRouteAdded: (String) -> String = { "已添加分流规则：$it" }
+    override val importModeLabel = "导入模式"
+    override val importModeNodesOnly = "仅节点"
+    override val importModeFullConfig = "完整配置"
+    override val ruleScopeMissingPolicyGroup: (String) -> String = { "当前作用域中不存在策略组「$it」" }
+    override val ruleScopeInvalidNodeTarget: (String) -> String = { "无效的节点目标：$it" }
+    override val ruleScopeMissingNodeTarget: (String) -> String = { "找不到目标节点：$it" }
     override val ruleSetsManagerTitle = "规则集管理"
     override val ruleSetsInstalledSection = "已安装规则集"
     override val ruleSetsCatalogSection = "常用规则集目录"
@@ -1720,6 +1833,76 @@ object StringsZhCn : HacBoxStrings {
     override val routingReorderTitle = "调整顺序"
     override val routingReorderDone = "完成"
     override val routingReorderHint = "拖动右侧手柄调整规则匹配优先级"
+    override val connFilterAll = "全部"
+    override val connFilterProxy = "代理"
+    override val connFilterDirect = "直连"
+    override val connDetailStatusActive = "活跃"
+    override val connDetailStatusClosed = "已断开"
+    override val connDetailSectionTarget = "目标与来源"
+    override val connDetailSectionRouting = "分流与链路"
+    override val connDetailSectionApp = "应用与进程"
+    override val connDetailSectionTraffic = "流量与时长"
+    override val connDetailHostLabel = "域名"
+    override val connDetailDestLabel = "目标地址"
+    override val connDetailOriginDestLabel = "原始目标"
+    override val connDetailNetworkLabel = "协议"
+    override val connDetailSourceLabel = "来源地址"
+    override val connDetailInboundLabel = "入站"
+    override val connDetailRuleLabel = "规则"
+    override val connDetailChainLabel = "出站链路"
+    override val connDetailOutboundTypeLabel = "节点类型"
+    override val connDetailAppLabel = "应用"
+    override val connDetailProcessLabel = "包名"
+    override val connDetailUidLabel = "UID"
+    override val connDetailPidLabel = "PID"
+    override val connDetailUploadLabel = "上传"
+    override val connDetailDownloadLabel = "下载"
+    override val connDetailStartTimeLabel = "建立时间"
+    override val connDetailDurationLabel = "持续时长"
+    override val connDetailActionQuickRoute = "快捷分流"
+    override val connDetailActionCopySummary = "复制摘要"
+    override val connDetailActionClose = "断开连接"
+    override val connDetailFakeIpBadge = "FakeIP"
+    override val coreLogLevelLabel = "核心日志级别"
+    override val coreLogLevelDisabled = "关闭"
+    override val coreLogLevelError = "Error"
+    override val coreLogLevelWarn = "Warn"
+    override val coreLogLevelInfo = "Info"
+    override val coreLogLevelDebug = "Debug"
+    override val coreLogsDisabledTitle = "核心日志已关闭"
+    override val coreLogsDisabledHint = "开启后可查看内核实时日志输出"
+    override val coreLogsEnableBtn = "开启日志"
+    override val smartSelectBtn = "智能选择"
+    override val smartSelectTitle = "智能选择应用"
+    override val smartPresetChinaUser = "中国用户应用"
+    override val smartPresetChinaAll = "全部中国应用（含系统）"
+    override val smartPresetOverseas = "Google 与海外应用"
+    override val smartPresetGoogleOnly = "仅 Google 服务"
+    override val perAppModeLabel = "代理模式"
+    override val smartApplyModeLabel = "应用方式"
+    override val smartModeMerge = "合并"
+    override val smartModeReplace = "替换"
+    override val smartMatchedCount: (Int) -> String = { "已匹配 $it 个应用" }
+    override val smartApplyBtn = "应用选择"
+    override val smartAppliedToast: (Int) -> String = { "已更新 $it 个应用" }
+    override val smartNoMatches = "当前没有匹配的应用"
+    override val smartReasonPrefix = "包名规则"
+    override val smartReasonOem = "国产系统"
+    override val smartReasonCnStore = "国内商店"
+    override val smartReasonCnLabel = "中文名称"
+    override val smartReasonCaptive = "网络认证"
+    override val smartReasonOverseas = "海外应用"
+    override val smartReasonPlayStore = "Play 商店"
+    override val smartReasonGoogle = "Google"
+    override val appProxySelectAllVisible = "全选当前列表"
+    override val appProxyInvertVisible = "反选当前列表"
+    override val appProxyClearSelection = "清空已选"
+    override val appProxyImportClipboard = "从剪贴板导入"
+    override val appProxyExportClipboard = "导出到剪贴板"
+    override val appProxyShowNoInternet = "无网应用"
+    override val appProxyImportedCount: (Int) -> String = { "已导入 $it 个包名" }
+    override val appProxyNoValidPackages = "剪贴板中未找到有效包名"
+    override val appProxyExportEmpty = "当前没有已选应用"
 }
 
 object StringsZhTw : HacBoxStrings {
@@ -1802,6 +1985,7 @@ object StringsZhTw : HacBoxStrings {
     override val timeout = "逾時"
     override val never = "從未"
     override val copiedToClipboard = "已複製到剪貼簿"
+    override val copyFailed = "複製失敗"
     override val clipboardEmpty = "剪貼簿為空"
     override val vpnPermissionDenied = "未授予 VPN 權限"
     override val modeRule = "規則"
@@ -2247,6 +2431,14 @@ object StringsZhTw : HacBoxStrings {
     override val smartProbing = "探測中…"
     override val smartProbeTriggered = "已觸發 Smart 探測"
     override val smartLearningReset = "已重設 Smart 學習記錄"
+    override val smartManualExclude = "手動排除節點"
+    override fun smartManualExcludeCount(count: Int) = "已排除 $count 個"
+    override val smartManualExcludeSearch = "搜尋節點名稱…"
+    override val smartManualExcludeEmpty = "目前訂閱暫無節點"
+    override val smartManualExcludeClear = "清空"
+    override val smartSubscriptionScope = "目前訂閱"
+    override val egressRowLabel = "出口"
+    override val egressDetailsTitle = "出口詳情"
     override val egressSourceLabel = "來源"
     override val egressFullIpLabel = "完整 IP"
     override val cloudSyncTitle = "雲端同步"
@@ -2350,6 +2542,12 @@ object StringsZhTw : HacBoxStrings {
     override val connRouteTargetLabel = "目標出站"
     override val ruleReloadFailed = "規則已儲存，核心未確認套用"
     override val connRouteAdded: (String) -> String = { "已新增分流規則：$it" }
+    override val importModeLabel = "匯入模式"
+    override val importModeNodesOnly = "僅節點"
+    override val importModeFullConfig = "完整設定"
+    override val ruleScopeMissingPolicyGroup: (String) -> String = { "目前作用域中不存在策略群組「$it」" }
+    override val ruleScopeInvalidNodeTarget: (String) -> String = { "無效的節點目標：$it" }
+    override val ruleScopeMissingNodeTarget: (String) -> String = { "找不到目標節點：$it" }
     override val ruleSetsManagerTitle = "規則集管理"
     override val ruleSetsInstalledSection = "已安裝規則集"
     override val ruleSetsCatalogSection = "常用規則集目錄"
@@ -2539,6 +2737,76 @@ object StringsZhTw : HacBoxStrings {
     override val routingReorderTitle = "調整順序"
     override val routingReorderDone = "完成"
     override val routingReorderHint = "拖曳右側控點調整規則比對優先權"
+    override val connFilterAll = "全部"
+    override val connFilterProxy = "代理"
+    override val connFilterDirect = "直連"
+    override val connDetailStatusActive = "活躍"
+    override val connDetailStatusClosed = "已中斷"
+    override val connDetailSectionTarget = "目標與來源"
+    override val connDetailSectionRouting = "分流與鏈路"
+    override val connDetailSectionApp = "應用與處理程序"
+    override val connDetailSectionTraffic = "流量與時長"
+    override val connDetailHostLabel = "網域"
+    override val connDetailDestLabel = "目標位址"
+    override val connDetailOriginDestLabel = "原始目標"
+    override val connDetailNetworkLabel = "協定"
+    override val connDetailSourceLabel = "來源位址"
+    override val connDetailInboundLabel = "入站"
+    override val connDetailRuleLabel = "規則"
+    override val connDetailChainLabel = "出站鏈路"
+    override val connDetailOutboundTypeLabel = "節點類型"
+    override val connDetailAppLabel = "應用"
+    override val connDetailProcessLabel = "套件名"
+    override val connDetailUidLabel = "UID"
+    override val connDetailPidLabel = "PID"
+    override val connDetailUploadLabel = "上傳"
+    override val connDetailDownloadLabel = "下載"
+    override val connDetailStartTimeLabel = "建立時間"
+    override val connDetailDurationLabel = "持續時長"
+    override val connDetailActionQuickRoute = "快捷分流"
+    override val connDetailActionCopySummary = "複製摘要"
+    override val connDetailActionClose = "中斷連線"
+    override val connDetailFakeIpBadge = "FakeIP"
+    override val coreLogLevelLabel = "核心日誌級別"
+    override val coreLogLevelDisabled = "關閉"
+    override val coreLogLevelError = "Error"
+    override val coreLogLevelWarn = "Warn"
+    override val coreLogLevelInfo = "Info"
+    override val coreLogLevelDebug = "Debug"
+    override val coreLogsDisabledTitle = "核心日誌已關閉"
+    override val coreLogsDisabledHint = "開啟後可檢視核心即時日誌輸出"
+    override val coreLogsEnableBtn = "開啟日誌"
+    override val smartSelectBtn = "智慧選擇"
+    override val smartSelectTitle = "智慧選擇應用"
+    override val smartPresetChinaUser = "中國使用者應用"
+    override val smartPresetChinaAll = "全部中國應用（含系統）"
+    override val smartPresetOverseas = "Google 與海外應用"
+    override val smartPresetGoogleOnly = "僅 Google 服務"
+    override val perAppModeLabel = "代理模式"
+    override val smartApplyModeLabel = "套用方式"
+    override val smartModeMerge = "合併"
+    override val smartModeReplace = "取代"
+    override val smartMatchedCount: (Int) -> String = { "已符合 $it 個應用" }
+    override val smartApplyBtn = "套用選擇"
+    override val smartAppliedToast: (Int) -> String = { "已更新 $it 個應用" }
+    override val smartNoMatches = "目前沒有符合的應用"
+    override val smartReasonPrefix = "套件規則"
+    override val smartReasonOem = "國產系統"
+    override val smartReasonCnStore = "國內商店"
+    override val smartReasonCnLabel = "中文名稱"
+    override val smartReasonCaptive = "網路驗證"
+    override val smartReasonOverseas = "海外應用"
+    override val smartReasonPlayStore = "Play 商店"
+    override val smartReasonGoogle = "Google"
+    override val appProxySelectAllVisible = "全選目前清單"
+    override val appProxyInvertVisible = "反選目前清單"
+    override val appProxyClearSelection = "清空已選"
+    override val appProxyImportClipboard = "從剪貼簿匯入"
+    override val appProxyExportClipboard = "匯出至剪貼簿"
+    override val appProxyShowNoInternet = "無網應用"
+    override val appProxyImportedCount: (Int) -> String = { "已匯入 $it 個套件名" }
+    override val appProxyNoValidPackages = "剪貼簿中未找到有效套件名"
+    override val appProxyExportEmpty = "目前沒有已選應用"
 }
 
 object StringsEn : HacBoxStrings {
@@ -2621,6 +2889,7 @@ object StringsEn : HacBoxStrings {
     override val timeout = "Timeout"
     override val never = "Never"
     override val copiedToClipboard = "Copied to clipboard"
+    override val copyFailed = "Copy failed"
     override val clipboardEmpty = "Clipboard is empty"
     override val vpnPermissionDenied = "VPN permission denied"
     override val modeRule = "Rule"
@@ -3066,6 +3335,14 @@ object StringsEn : HacBoxStrings {
     override val smartProbing = "Probing…"
     override val smartProbeTriggered = "Smart probe triggered"
     override val smartLearningReset = "Smart learning reset"
+    override val smartManualExclude = "Excluded nodes"
+    override fun smartManualExcludeCount(count: Int) = "$count excluded"
+    override val smartManualExcludeSearch = "Search nodes…"
+    override val smartManualExcludeEmpty = "No nodes in this subscription"
+    override val smartManualExcludeClear = "Clear"
+    override val smartSubscriptionScope = "Subscription"
+    override val egressRowLabel = "Egress"
+    override val egressDetailsTitle = "Egress Details"
     override val egressSourceLabel = "Source"
     override val egressFullIpLabel = "Full IP"
     override val cloudSyncTitle = "Cloud Sync"
@@ -3169,6 +3446,12 @@ object StringsEn : HacBoxStrings {
     override val connRouteTargetLabel = "Target Outbound"
     override val ruleReloadFailed = "Rule saved. The core has not confirmed the change."
     override val connRouteAdded: (String) -> String = { "Routing rule added: $it" }
+    override val importModeLabel = "Import Mode"
+    override val importModeNodesOnly = "Nodes Only"
+    override val importModeFullConfig = "Full Config"
+    override val ruleScopeMissingPolicyGroup: (String) -> String = { "Policy group \"$it\" does not exist in this scope" }
+    override val ruleScopeInvalidNodeTarget: (String) -> String = { "Invalid outbound node target \"$it\"" }
+    override val ruleScopeMissingNodeTarget: (String) -> String = { "Outbound node \"$it\" not found" }
     override val ruleSetsManagerTitle = "Rule Sets"
     override val ruleSetsInstalledSection = "Installed Rule Sets"
     override val ruleSetsCatalogSection = "Recommended Catalog"
@@ -3358,6 +3641,76 @@ object StringsEn : HacBoxStrings {
     override val routingReorderTitle = "Reorder Rules"
     override val routingReorderDone = "Done"
     override val routingReorderHint = "Drag handles to adjust rule matching priority"
+    override val connFilterAll = "All"
+    override val connFilterProxy = "Proxy"
+    override val connFilterDirect = "Direct"
+    override val connDetailStatusActive = "Active"
+    override val connDetailStatusClosed = "Closed"
+    override val connDetailSectionTarget = "Target & Source"
+    override val connDetailSectionRouting = "Routing & Chain"
+    override val connDetailSectionApp = "App & Process"
+    override val connDetailSectionTraffic = "Traffic & Lifetime"
+    override val connDetailHostLabel = "Host"
+    override val connDetailDestLabel = "Destination"
+    override val connDetailOriginDestLabel = "Original Dest"
+    override val connDetailNetworkLabel = "Network"
+    override val connDetailSourceLabel = "Source"
+    override val connDetailInboundLabel = "Inbound"
+    override val connDetailRuleLabel = "Rule"
+    override val connDetailChainLabel = "Chain"
+    override val connDetailOutboundTypeLabel = "Outbound Type"
+    override val connDetailAppLabel = "App"
+    override val connDetailProcessLabel = "Process"
+    override val connDetailUidLabel = "UID"
+    override val connDetailPidLabel = "PID"
+    override val connDetailUploadLabel = "Upload"
+    override val connDetailDownloadLabel = "Download"
+    override val connDetailStartTimeLabel = "Started"
+    override val connDetailDurationLabel = "Duration"
+    override val connDetailActionQuickRoute = "Quick Route"
+    override val connDetailActionCopySummary = "Copy Summary"
+    override val connDetailActionClose = "Close"
+    override val connDetailFakeIpBadge = "FakeIP"
+    override val coreLogLevelLabel = "Core Log Level"
+    override val coreLogLevelDisabled = "Disabled"
+    override val coreLogLevelError = "Error"
+    override val coreLogLevelWarn = "Warn"
+    override val coreLogLevelInfo = "Info"
+    override val coreLogLevelDebug = "Debug"
+    override val coreLogsDisabledTitle = "Core Logs Disabled"
+    override val coreLogsDisabledHint = "Enable logging to view real-time core output"
+    override val coreLogsEnableBtn = "Enable"
+    override val smartSelectBtn = "Smart Select"
+    override val smartSelectTitle = "Smart Select Apps"
+    override val smartPresetChinaUser = "China User Apps"
+    override val smartPresetChinaAll = "All China Apps (incl. System)"
+    override val smartPresetOverseas = "Google & Overseas Apps"
+    override val smartPresetGoogleOnly = "Google Services Only"
+    override val perAppModeLabel = "Proxy Mode"
+    override val smartApplyModeLabel = "Apply Mode"
+    override val smartModeMerge = "Merge"
+    override val smartModeReplace = "Replace"
+    override val smartMatchedCount: (Int) -> String = { "$it apps matched" }
+    override val smartApplyBtn = "Apply"
+    override val smartAppliedToast: (Int) -> String = { "Updated $it apps" }
+    override val smartNoMatches = "No matching apps"
+    override val smartReasonPrefix = "Prefix"
+    override val smartReasonOem = "OEM"
+    override val smartReasonCnStore = "CN Store"
+    override val smartReasonCnLabel = "CN Name"
+    override val smartReasonCaptive = "Captive"
+    override val smartReasonOverseas = "Overseas"
+    override val smartReasonPlayStore = "Play Store"
+    override val smartReasonGoogle = "Google"
+    override val appProxySelectAllVisible = "Select All Visible"
+    override val appProxyInvertVisible = "Invert Visible"
+    override val appProxyClearSelection = "Clear Selection"
+    override val appProxyImportClipboard = "Import Clipboard"
+    override val appProxyExportClipboard = "Export Clipboard"
+    override val appProxyShowNoInternet = "Offline Apps"
+    override val appProxyImportedCount: (Int) -> String = { "Imported $it packages" }
+    override val appProxyNoValidPackages = "No valid package names in clipboard"
+    override val appProxyExportEmpty = "No selected apps to export"
 }
 
 fun resolveStrings(language: AppLanguage): HacBoxStrings = when (language) {

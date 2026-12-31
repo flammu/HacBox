@@ -166,6 +166,7 @@ fun SettingsScreen(
     var showDisableBatteryOptDialog by remember { mutableStateOf(false) }
     var proxyArchMenuOpen by remember { mutableStateOf(false) }
     var serviceModeMenuOpen by remember { mutableStateOf(false) }
+    var coreLogLevelMenuOpen by remember { mutableStateOf(false) }
     val isEnglish = isEnglishLanguage(settings.language)
     var ipv6MenuOpen by remember { mutableStateOf(false) }
     var ruleSourceMenuOpen by remember { mutableStateOf(false) }
@@ -526,6 +527,23 @@ fun SettingsScreen(
                                     Toast.makeText(context, strings.controllerConflict, Toast.LENGTH_SHORT).show()
                                 } else {
                                     onUpdateCoreSettings { it.copy(allowLan = v) }
+                                }
+                            },
+                        )
+                        PrismHairlineDivider()
+                        PrismDropdownRow(
+                            title = strings.coreLogLevelLabel,
+                            valueText = strings.coreLogLevelOptionLabel(settings.coreLogLevel),
+                            expanded = coreLogLevelMenuOpen,
+                            onExpandedChange = { coreLogLevelMenuOpen = it },
+                            actions = {
+                                val activeLevel = com.hacrubin.hacbox.data.model.normalizeCoreLogLevel(settings.coreLogLevel)
+                                AppSettings.CORE_LOG_LEVELS.map { level ->
+                                    PrismMenuAction(
+                                        title = strings.coreLogLevelOptionLabel(level),
+                                        selected = activeLevel == level,
+                                        onClick = { onUpdateCoreSettings { it.copy(coreLogLevel = level) } },
+                                    )
                                 }
                             },
                         )

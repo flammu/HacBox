@@ -746,9 +746,9 @@ func TestSmartProbeProgressiveAndCancelOnInterfaceUpdate(t *testing.T) {
 
 func TestSmartSiteBlockDoesNotFlipGlobalPrimary(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		backupDelay  uint16
-		toleranceMs  int
+		name        string
+		backupDelay uint16
+		toleranceMs int
 	}{
 		{"within_tolerance", 55, 50},
 		{"beyond_tolerance", 120, 50},
@@ -796,5 +796,154 @@ func TestSmartSiteBlockDoesNotFlipGlobalPrimary(t *testing.T) {
 				t.Fatalf("multi-site failure did not fail over global primary to %s: got %s", b.Tag(), got)
 			}
 		})
+	}
+}
+
+func TestSmartUnprobedNeverOutranksProbedHighLatency(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &Smart{
+		ctx:     ctx,
+		cancel:  cancel,
+		sites:   map[string]*list.Element{},
+		wake:    make(chan struct{}, 1),
+		history: urltest.NewHistoryStorage(),
+	}
+	s.opts.Settings = topology.DefaultSmartConfig()
+	s.weights = smartWeights(s.opts.Settings)
+	t.Cleanup(func() { s.Close(); s.history.Close() })
+
+	probed := &smartNode{Outbound: smartTestNode{tag: "probed_us"}, boost: 1}
+	probed.sample(&adapter.URLTestHistory{Time: time.Now(), Delay: 420})
+	unprobed := &smartNode{Outbound: smartTestNode{tag: "unprobed_unknown"}, boost: 1}
+	s.nodes = []*smartNode{unprobed, probed}
+
+	if got := s.NowTag(); got != "probed_us" {
+		t.Fatalf("unprobed node outranked probed 420ms healthy node: got %s", got)
+	}
+}
+
+type delayedWriteConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (c *delayedWriteConn) Write(p []byte) (int, error) {
+	if c.delay > 0 {
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Write(p)
+}
+
+func TestSmartColdStartBatchedProbeNoThrash(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &Smart{
+		ctx:     ctx,
+		cancel:  cancel,
+		sites:   map[string]*list.Element{},
+		wake:    make(chan struct{}, 1),
+		history: urltest.NewHistoryStorage(),
+	}
+	s.opts.Settings = topology.DefaultSmartConfig()
+	s.opts.URL = srv.URL + "/generate_204"
+	s.weights = smartWeights(s.opts.Settings)
+	t.Cleanup(func() { s.Close(); s.history.Close() })
+
+	// Simulate realistic RTT across both Pass 1 and Keep-Alive Pass 2 of compactURLTest.
+	// Gaps exceed ToleranceMs (100ms) or start with empty primary so n_4 (12ms) clearly wins.
+	delays := []time.Duration{140 * time.Millisecond, 95 * time.Millisecond, 55 * time.Millisecond, 12 * time.Millisecond}
+	for i, wait := range delays {
+		tag := fmt.Sprintf("n_%d", i+1)
+		w := wait
+		s.nodes = append(s.nodes, &smartNode{
+			Outbound: smartProbeOutbound{
+				tag: tag,
+				dial: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+					select {
+					case <-time.After(w):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					var d net.Dialer
+					conn, err := d.DialContext(ctx, network, srv.Listener.Addr().String())
+					if err != nil {
+						return nil, err
+					}
+					return &delayedWriteConn{Conn: conn, delay: w}, nil
+				},
+			},
+			boost: 1,
+		})
+		s.opts.Outbounds = append(s.opts.Outbounds, tag)
+	}
+
+	revBefore := GroupsRevision()
+	s.probe(s.ctx)
+	revAfter := GroupsRevision()
+	// Batched cold-start probe must NOT bump groups revision per-node (4+ times); at most 2 commits.
+	if delta := revAfter - revBefore; delta > 2 {
+		t.Fatalf("cold-start probe thrashed groups revision %d times across 4 nodes", delta)
+	}
+	if got := s.NowTag(); got != "n_4" {
+		t.Fatalf("expected fastest settled node n_4, got %s", got)
+	}
+}
+
+func TestSmartPerGroupOverridesAndManualExclude(t *testing.T) {
+	base := topology.DefaultSmartConfig()
+	base.Enabled = true
+	base.Active = true
+	base.ActiveGroupID = 7
+	base.GroupOverrides = map[string]topology.SmartGroupConfig{
+		"7": {
+			Strategy:          "low_latency",
+			LatencyWeight:     75,
+			StabilityWeight:   20,
+			ThroughputWeight:  5,
+			StickySession:     true,
+			StickyTTLSec:      600,
+			ToleranceMs:       80,
+			FastFailover:      true,
+			ProbeIntervalSec:  180,
+			ExcludeInfoNodes:  true,
+			ExcludedNodeNames: []string{"HK 02", "JP 01"},
+		},
+	}
+	eff7 := base.ForGroup(7, false)
+	if eff7 == nil || eff7.Strategy != "low_latency" || eff7.ToleranceMs != 80 {
+		t.Fatalf("unexpected group 7 effective config: %+v", eff7)
+	}
+	filter, err := eff7.CandidateFilter()
+	if err != nil {
+		t.Fatalf("CandidateFilter failed: %v", err)
+	}
+	if filter("HK 02", "VLESS") || filter(" JP 01 ", "HYSTERIA2") {
+		t.Fatal("manually excluded nodes must be filtered out")
+	}
+	if !filter("HK 01", "VLESS") {
+		t.Fatal("non-excluded node was unexpectedly filtered out")
+	}
+	// Unrelated group falls back to base defaults without group 7's exclusions.
+	eff9 := base.EffectiveForGroup(9)
+	filter9, err := eff9.CandidateFilter()
+	if err != nil || !filter9("HK 02", "VLESS") {
+		t.Fatalf("group 9 should not inherit group 7 exclusions: err=%v", err)
+	}
+	remapped := base.RemapGroups(func(old int64) (int64, bool) {
+		if old == 7 {
+			return 42, true
+		}
+		return 0, false
+	})
+	if remapped.EffectiveForGroup(42).Strategy != "low_latency" || len(remapped.EffectiveForGroup(7).ExcludedNodeNames) != 0 {
+		t.Fatalf("RemapGroups failed: %+v", remapped.GroupOverrides)
+	}
+	pruned := remapped.WithoutGroup(42)
+	if len(pruned.GroupOverrides) != 0 {
+		t.Fatalf("WithoutGroup did not remove override: %+v", pruned.GroupOverrides)
 	}
 }

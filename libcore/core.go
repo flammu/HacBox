@@ -30,6 +30,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	singjson "github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/sagernet/sing/service/pause"
@@ -54,8 +55,12 @@ var (
 	mainTracker             *trafficTracker
 	mainDirectIPv6Pool      *directIPv6SocketPool
 	mainPause               pause.Manager
+	mainHistoryHook         *observable.Subscriber[struct{}]
 	mainPlatform            AndroidPlatform
 	coreRunning             atomic.Bool
+	coreReloading           atomic.Bool
+	reloadWaitMu            sync.Mutex
+	reloadWaitCh            chan struct{}
 	coreInstanceGen         atomic.Uint64
 	eagerConnOwnerLookup    atomic.Bool
 	memoryLimitMu           sync.Mutex
@@ -449,13 +454,53 @@ func StartWithProfiles(configJson string, tunFd int32, platform AndroidPlatform,
 	return startWithController(configJson, tunFd, platform, external, profiles)
 }
 
+func markCoreReloading(reloading bool) {
+	reloadWaitMu.Lock()
+	if reloading {
+		if !coreReloading.Swap(true) {
+			reloadWaitCh = make(chan struct{})
+		}
+	} else {
+		if coreReloading.Swap(false) && reloadWaitCh != nil {
+			close(reloadWaitCh)
+			reloadWaitCh = nil
+		}
+	}
+	reloadWaitMu.Unlock()
+}
+
+func waitCoreReloadSettled(ctx context.Context, timeout time.Duration) error {
+	if !coreReloading.Load() {
+		return nil
+	}
+	reloadWaitMu.Lock()
+	ch := reloadWaitCh
+	reloadWaitMu.Unlock()
+	if ch == nil {
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func startWithController(configJson string, tunFd int32, platform AndroidPlatform, external controller.Settings, profiles controller.RuntimeProfiles) error {
 	coreMu.Lock()
-	defer coreMu.Unlock()
+	defer func() {
+		markCoreReloading(false)
+		coreMu.Unlock()
+	}()
 
 	if mainBox != nil {
-		// Preserve caller-configured directIPv6Enabled across in-place Start() reloads.
-		stopLocked(false)
+		// Preserve caller-configured directIPv6Enabled and local MCP listener across in-place Start() reloads.
+		stopCoreLocked(false, true)
 	} else {
 		// Ignore any historical GC limiter event observed before this new core instance starts.
 		memoryLimitMu.Lock()
@@ -480,14 +525,19 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	if opts.Log == nil {
 		opts.Log = &option.LogOptions{}
 	}
-	opts.Log.DisableColor = true
-	maxLogLevel := log.LevelInfo
-	if opts.Log.Level != "" {
-		if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
-			maxLogLevel = parsed
+	logDisabled := opts.Log.Disabled
+	if logDisabled {
+		globalLogHub.Clear()
+	} else {
+		opts.Log.DisableColor = true
+		maxLogLevel := log.LevelInfo
+		if opts.Log.Level != "" {
+			if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
+				maxLogLevel = parsed
+			}
 		}
+		globalLogHub.SetMaxLevel(maxLogLevel)
 	}
-	globalLogHub.SetMaxLevel(maxLogLevel)
 
 	bridge := newPrimaryPlatformBridge(activePlatform, tunFd)
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, bridge)
@@ -503,7 +553,8 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 
 	// Omit PlatformLogWriter from box.Options so sing-box does NOT spawn an unused duplicate
 	// trafficcontrol.Manager (1000 closed connection metadata cache).
-	// Attach globalLogHub directly to the registered log.Factory before Start() instead.
+	// Attach globalLogHub directly to the registered log.Factory before Start() instead,
+	// unless opts.Log.Disabled is true so sing-box stays on NewNOPFactory() with zero overhead.
 	instance, err := box.New(box.Options{
 		Context: ctx,
 		Options: opts,
@@ -513,7 +564,7 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 		return E.Cause(err, "create sing-box instance")
 	}
 	lf := service.FromContext[log.Factory](ctx)
-	if lf != nil {
+	if lf != nil && !logDisabled {
 		lf.AttachPlatformWriter(globalLogHub)
 	}
 	if err := coreruntime.AttachClashModeIfNeeded(ctx, opts, lf); err != nil {
@@ -534,6 +585,12 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 		return E.Cause(err, "start sing-box instance")
 	}
 
+	var historyHook *observable.Subscriber[struct{}]
+	if history := service.PtrFromContext[urltest.HistoryStorage](ctx); history != nil {
+		historyHook = observable.NewSubscriber[struct{}](1)
+		history.AddUpdateHook(historyHook)
+	}
+
 	instanceMu.Lock()
 	mainBox = instance
 	mainCtx = coreruntime.WithGroupProbeURLs(ctx, opts)
@@ -541,8 +598,10 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	mainTracker = tracker
 	mainDirectIPv6Pool = directV6Pool
 	mainPause = service.FromContext[pause.Manager](ctx)
+	mainHistoryHook = historyHook
 	coreInstanceGen.Add(1)
 	coreRunning.Store(true)
+	outboundgroup.BumpGroupsRevision()
 	instanceMu.Unlock()
 	rebalanceGoMemoryLimit()
 	startTailscaleWatcher(instance, ctx)
@@ -550,17 +609,34 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	return nil
 }
 
-// Stop gracefully tears down the active sing-box instance.
+// Stop gracefully tears down the active sing-box instance and remote MCP listeners.
 func Stop() error {
 	coreMu.Lock()
 	defer coreMu.Unlock()
-	return stopLocked(true)
+	markCoreReloading(false)
+	return stopCoreLocked(true, false)
+}
+
+// StopForReload stops the running sing-box instance before an immediate reload while keeping
+// the local 127.0.0.1 MCP HTTP listener alive so on-device MCP clients (e.g. Muse) do not
+// drop connections or hit ECONNREFUSED during rule edits or mode/node switches.
+func StopForReload() error {
+	coreMu.Lock()
+	defer coreMu.Unlock()
+	markCoreReloading(true)
+	return stopCoreLocked(false, true)
 }
 
 func stopLocked(resetDirectIPv6 bool) error {
+	return stopCoreLocked(resetDirectIPv6, false)
+}
+
+func stopCoreLocked(resetDirectIPv6 bool, preserveMcp bool) error {
 	var firstErr error
 	coreRunning.Store(false)
-	CloseRemoteMcp()
+	if !preserveMcp {
+		CloseRemoteMcp()
+	}
 	// Cancel context before acquiring instanceMu.Lock so any concurrent ResetNetwork exits promptly.
 	if mainCancel != nil {
 		mainCancel()
@@ -579,11 +655,16 @@ func stopLocked(resetDirectIPv6 bool) error {
 		}
 		mainBox = nil
 	}
+	if mainHistoryHook != nil {
+		_ = mainHistoryHook.Close()
+		mainHistoryHook = nil
+	}
 	mainCancel = nil
 	mainCtx = nil
 	mainTracker = nil
 	mainDirectIPv6Pool = nil
 	mainPause = nil
+	outboundgroup.BumpGroupsRevision()
 	if resetDirectIPv6 {
 		directIPv6Enabled.Store(true)
 	}
@@ -739,23 +820,31 @@ func SetEagerConnectionOwnerLookup(enabled bool) {
 	eagerConnOwnerLookup.Store(enabled)
 }
 
+// SetScreenInteractive notifies background outbound groups (Smart, URLTest, Fallback)
+// whether the Android screen is interactive so periodic probes pause while screen is off.
+func SetScreenInteractive(active bool) {
+	outboundgroup.SetScreenInteractive(active)
+}
+
 // AppendLog writes a Kotlin/service-originated log entry into the unified Go ring buffer.
 func AppendLog(level int32, message string) {
 	globalLogHub.WriteMessage(log.Level(level), message)
 }
 
 type CoreStats struct {
-	Running             bool  `json:"running"`
-	UplinkTotal         int64 `json:"uplinkTotal"`
-	DownlinkTotal       int64 `json:"downlinkTotal"`
-	ProxyUplinkTotal    int64 `json:"proxyUplinkTotal"`
-	ProxyDownlinkTotal  int64 `json:"proxyDownlinkTotal"`
-	DirectUplinkTotal   int64 `json:"directUplinkTotal"`
-	DirectDownlinkTotal int64 `json:"directDownlinkTotal"`
-	ActiveConnections   int   `json:"activeConnections"`
-	MemoryBytes         int64 `json:"memoryBytes"`
-	Goroutines          int   `json:"goroutines"`
-	LogCount            int   `json:"logCount"`
+	Running             bool   `json:"running"`
+	UplinkTotal         int64  `json:"uplinkTotal"`
+	DownlinkTotal       int64  `json:"downlinkTotal"`
+	ProxyUplinkTotal    int64  `json:"proxyUplinkTotal"`
+	ProxyDownlinkTotal  int64  `json:"proxyDownlinkTotal"`
+	DirectUplinkTotal   int64  `json:"directUplinkTotal"`
+	DirectDownlinkTotal int64  `json:"directDownlinkTotal"`
+	ActiveConnections   int    `json:"activeConnections"`
+	MemoryBytes         int64  `json:"memoryBytes"`
+	Goroutines          int    `json:"goroutines"`
+	LogCount            int    `json:"logCount"`
+	GroupsRevision      int64  `json:"groupsRevision"`
+	SmartLeaf           string `json:"smartLeaf,omitempty"`
 }
 
 // readMemoryUsageBytes delegates to core-shared's zero-STW runtime/metrics readout.
@@ -849,7 +938,7 @@ func SelectOutbound(groupTag string, targetTag string) error {
 }
 
 // SmartCandidateIDsJSON applies the topology compiler's filters to local node
-// metadata. No connection parameters are needed for this selection step.
+// metadata. Callers pass an already-resolved effective group config.
 func SmartCandidateIDsJSON(configJSON, nodesJSON string) (string, error) {
 	var cfg topology.SmartCompileConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
@@ -1284,19 +1373,32 @@ func CheckGroupInjections(configJson, overrideJson string) error {
 }
 
 // GetStatsJson returns live traffic totals (split into proxy & direct), active connection count,
-// log count, and STW-free Go runtime memory stats.
+// log count, STW-free Go runtime memory stats, and cheap atomic groupsRevision/smartLeaf metadata.
 func GetStatsJson() string {
 	maybeExpandGoMemoryLimit()
 	instanceMu.RLock()
-	running := mainBox != nil
+	inst := mainBox
+	running := inst != nil
 	tracker := mainTracker
+	hook := mainHistoryHook
 	instanceMu.RUnlock()
 
+	if hook != nil {
+		ch, _ := hook.Subscription()
+		select {
+		case <-ch:
+			outboundgroup.BumpGroupsRevision()
+		default:
+		}
+	}
+
 	stats := CoreStats{
-		Running:     running,
-		MemoryBytes: readMemoryUsageBytes(),
-		Goroutines:  runtime.NumGoroutine(),
-		LogCount:    globalLogHub.Count(),
+		Running:        running,
+		MemoryBytes:    readMemoryUsageBytes(),
+		Goroutines:     runtime.NumGoroutine(),
+		LogCount:       globalLogHub.Count(),
+		GroupsRevision: int64(outboundgroup.GroupsRevision()),
+		SmartLeaf:      coreruntime.SmartActiveLeaf(inst),
 	}
 	if tracker != nil {
 		pu, pd, du, dd := tracker.TotalsSplit()
@@ -1396,21 +1498,86 @@ func ClearLogs() {
 
 // IsOutboundDirect reports whether the specified outbound/policy group currently resolves to direct.
 func IsOutboundDirect(outboundTag string) bool {
-	coreMu.Lock()
+	instanceMu.RLock()
 	inst := mainBox
-	coreMu.Unlock()
+	instanceMu.RUnlock()
 	return coreruntime.IsOutboundDirect(inst, outboundTag)
 }
 
-// HttpGetViaOutbound performs an HTTP GET directly through the given outbound/policy group tag.
+// CancelHandle lets Android callers cancel an in-flight HttpGetViaOutboundWithHandle call
+// promptly (for example when a raced egress endpoint already succeeded or a coroutine cancels).
+type CancelHandle struct {
+	mu       sync.Mutex
+	canceled bool
+	cancel   context.CancelFunc
+}
+
+// NewCancelHandle allocates a reusable single-request cancellation handle.
+func NewCancelHandle() *CancelHandle {
+	return &CancelHandle{}
+}
+
+// Cancel aborts any active or future request attached to this handle.
+func (h *CancelHandle) Cancel() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.canceled = true
+	cancel := h.cancel
+	h.cancel = nil
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (h *CancelHandle) attach(parent context.Context) (context.Context, func(), error) {
+	if h == nil {
+		return parent, func() {}, nil
+	}
+	h.mu.Lock()
+	if h.canceled {
+		h.mu.Unlock()
+		return nil, func() {}, context.Canceled
+	}
+	ctx, cancel := context.WithCancel(parent)
+	h.cancel = cancel
+	h.mu.Unlock()
+	cleanup := func() {
+		h.mu.Lock()
+		h.cancel = nil
+		h.mu.Unlock()
+		cancel()
+	}
+	return ctx, cleanup, nil
+}
+
+// HttpGetViaOutbound performs a bounded HTTP GET directly through the given outbound/policy group tag.
 func HttpGetViaOutbound(outboundTag string, rawURL string, timeoutMs int32) (string, error) {
-	coreMu.Lock()
+	return HttpGetViaOutboundWithHandle(nil, outboundTag, rawURL, timeoutMs)
+}
+
+// HttpGetViaOutboundWithHandle performs a bounded, cancellable HTTP GET directly through the given
+// outbound/policy group tag (including "proxy" for Nodes/Smart mode). Cancelled automatically on
+// core Stop/reload, timeoutMs expiry, or handle.Cancel().
+func HttpGetViaOutboundWithHandle(handle *CancelHandle, outboundTag string, rawURL string, timeoutMs int32) (string, error) {
+	instanceMu.RLock()
 	inst := mainBox
-	coreMu.Unlock()
+	parentCtx := mainCtx
+	instanceMu.RUnlock()
 	if inst == nil {
 		return "", errors.New("core is not running")
 	}
-	return coreruntime.HttpGetViaOutbound(context.Background(), inst, outboundTag, rawURL, int(timeoutMs))
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cleanup, err := handle.attach(parentCtx)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	return coreruntime.HttpGetViaOutbound(ctx, inst, outboundTag, rawURL, int(timeoutMs))
 }
 
 var errNoOutbound = errors.New("outbound not found")

@@ -34,7 +34,6 @@ import androidx.compose.runtime.key
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -184,7 +183,7 @@ fun RoutingScreen(
     var draggedRuleId by remember { mutableStateOf<Long?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var orderDirty by remember { mutableStateOf(false) }
-    val rowHeights = remember { mutableStateMapOf<Long, Float>() }
+    val rowHeights = remember { HashMap<Long, Float>() }
 
     LaunchedEffect(rules, reorderMode) {
         val sameScope = dragBase.firstOrNull()?.let { original ->

@@ -81,6 +81,11 @@ func (s *Store) RestoreAgentBackup(b AgentBackup, include func(string) bool) err
 		return err
 	}
 	st := s.Settings()
+	// JSON merges maps and leaves omitted lists untouched. A pre-override
+	// snapshot must remove overrides and exclusions added since then.
+	if _, ok := b.Settings["smartMode"]; ok {
+		st.SmartMode = model.AppSettings{}.SmartMode
+	}
 	st.LastProfileByGroup = nil
 	st.PerAppBypassEntries = nil
 	st.PerAppProxyEntries = nil

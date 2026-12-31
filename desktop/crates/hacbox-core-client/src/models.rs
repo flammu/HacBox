@@ -17,6 +17,34 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn default_uid() -> i32 {
+    -1
+}
+
+fn deserialize_uid<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or(-1))
+}
+
+/// Normalizes a core log level setting to one of `disabled | error | warn | info | debug`,
+/// matching Go `model.NormalizeCoreLogLevel` (default `"info"`).
+pub fn normalize_core_log_level(raw: Option<&str>) -> &'static str {
+    match raw
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "disabled" | "silent" | "none" | "off" => "disabled",
+        "error" => "error",
+        "warn" | "warning" => "warn",
+        "debug" => "debug",
+        _ => "info",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
@@ -545,6 +573,51 @@ pub struct AgentAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct SmartGroupConfig {
+    pub strategy: String,
+    pub latency_weight: i32,
+    pub stability_weight: i32,
+    pub throughput_weight: i32,
+    pub sticky_session: bool,
+    pub sticky_ttl_sec: i32,
+    pub tolerance_ms: i32,
+    pub fast_failover: bool,
+    pub probe_interval_sec: i32,
+    pub exclude_info_nodes: bool,
+    pub include_regex: String,
+    pub exclude_regex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub excluded_node_names: Vec<String>,
+    pub priority_rules: String,
+}
+
+impl Default for SmartGroupConfig {
+    fn default() -> Self {
+        Self {
+            strategy: "balanced".into(),
+            latency_weight: 45,
+            stability_weight: 40,
+            throughput_weight: 15,
+            sticky_session: true,
+            sticky_ttl_sec: 900,
+            tolerance_ms: 100,
+            fast_failover: true,
+            probe_interval_sec: 300,
+            exclude_info_nodes: true,
+            include_regex: String::new(),
+            exclude_regex: String::new(),
+            excluded_node_names: Vec::new(),
+            priority_rules: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct SmartModeSettings {
     pub enabled: bool,
     pub active: bool,
@@ -561,7 +634,85 @@ pub struct SmartModeSettings {
     pub exclude_info_nodes: bool,
     pub include_regex: String,
     pub exclude_regex: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub excluded_node_names: Vec<String>,
     pub priority_rules: String,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub group_overrides: BTreeMap<String, SmartGroupConfig>,
+}
+
+impl SmartModeSettings {
+    pub fn to_group_config(&self) -> SmartGroupConfig {
+        SmartGroupConfig {
+            strategy: self.strategy.clone(),
+            latency_weight: self.latency_weight,
+            stability_weight: self.stability_weight,
+            throughput_weight: self.throughput_weight,
+            sticky_session: self.sticky_session,
+            sticky_ttl_sec: self.sticky_ttl_sec,
+            tolerance_ms: self.tolerance_ms,
+            fast_failover: self.fast_failover,
+            probe_interval_sec: self.probe_interval_sec,
+            exclude_info_nodes: self.exclude_info_nodes,
+            include_regex: self.include_regex.clone(),
+            exclude_regex: self.exclude_regex.clone(),
+            excluded_node_names: self.excluded_node_names.clone(),
+            priority_rules: self.priority_rules.clone(),
+        }
+    }
+
+    pub fn effective_group_config(&self, group_id: i64) -> SmartGroupConfig {
+        if group_id > 0
+            && let Some(ov) = self.group_overrides.get(&group_id.to_string())
+        {
+            return ov.clone();
+        }
+        self.to_group_config()
+    }
+
+    pub fn with_group_config(
+        &self,
+        group_id: i64,
+        mut cfg: SmartGroupConfig,
+        enabled: bool,
+    ) -> Self {
+        let mut seen = std::collections::BTreeSet::new();
+        cfg.excluded_node_names = cfg
+            .excluded_node_names
+            .into_iter()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty() && seen.insert(n.clone()))
+            .collect();
+        let mut next = self.clone();
+        next.enabled = enabled;
+        if group_id > 0 {
+            next.group_overrides.insert(group_id.to_string(), cfg);
+        } else {
+            next.strategy = cfg.strategy;
+            next.latency_weight = cfg.latency_weight;
+            next.stability_weight = cfg.stability_weight;
+            next.throughput_weight = cfg.throughput_weight;
+            next.sticky_session = cfg.sticky_session;
+            next.sticky_ttl_sec = cfg.sticky_ttl_sec;
+            next.tolerance_ms = cfg.tolerance_ms;
+            next.fast_failover = cfg.fast_failover;
+            next.probe_interval_sec = cfg.probe_interval_sec;
+            next.exclude_info_nodes = cfg.exclude_info_nodes;
+            next.include_regex = cfg.include_regex;
+            next.exclude_regex = cfg.exclude_regex;
+            next.excluded_node_names = cfg.excluded_node_names;
+            next.priority_rules = cfg.priority_rules;
+        }
+        next
+    }
 }
 
 impl Default for SmartModeSettings {
@@ -576,13 +727,15 @@ impl Default for SmartModeSettings {
             throughput_weight: 15,
             sticky_session: true,
             sticky_ttl_sec: 900,
-            tolerance_ms: 50,
+            tolerance_ms: 100,
             fast_failover: true,
             probe_interval_sec: 300,
             exclude_info_nodes: true,
             include_regex: "".into(),
             exclude_regex: "".into(),
+            excluded_node_names: Vec::new(),
             priority_rules: "".into(),
+            group_overrides: BTreeMap::new(),
         }
     }
 }
@@ -696,6 +849,8 @@ pub struct AppSettings {
     pub hide_timeout_nodes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_log_level: Option<String>,
     #[serde(default)]
     pub launch_at_login: bool,
     #[serde(default)]
@@ -904,7 +1059,7 @@ pub struct CoreStatsSnapshot {
     pub log_count: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveConnection {
     #[serde(default)]
@@ -935,6 +1090,48 @@ pub struct ActiveConnection {
     pub upload: i64,
     #[serde(default)]
     pub download: i64,
+    #[serde(default)]
+    pub inbound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub chains: Vec<String>,
+    #[serde(default)]
+    pub outbound_type: String,
+    #[serde(default)]
+    pub origin_destination: String,
+    #[serde(default)]
+    pub fake_ip: bool,
+    #[serde(default = "default_uid", deserialize_with = "deserialize_uid")]
+    pub uid: i32,
+    #[serde(default)]
+    pub pid: u32,
+}
+
+impl Default for ActiveConnection {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            network: String::new(),
+            source: String::new(),
+            destination: String::new(),
+            domain: String::new(),
+            protocol: String::new(),
+            outbound: String::new(),
+            is_direct: false,
+            rule: String::new(),
+            process: String::new(),
+            process_name: String::new(),
+            start_time_ms: 0,
+            upload: 0,
+            download: 0,
+            inbound: String::new(),
+            chains: Vec::new(),
+            outbound_type: String::new(),
+            origin_destination: String::new(),
+            fake_ip: false,
+            uid: -1,
+            pid: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1375,4 +1572,72 @@ fn node_traffic_totals_deserializes_legacy_and_snapshot_fields() {
     .unwrap();
     assert_eq!(with_meta.profile_name, "🇯🇵 Tokyo-01");
     assert_eq!(with_meta.protocol, "VLESS");
+}
+
+#[test]
+fn active_connection_deserializes_legacy_null_and_detailed_fields() {
+    let legacy: ActiveConnection = serde_json::from_value(serde_json::json!({
+        "id": "conn-1",
+        "network": "tcp",
+        "outbound": "proxy",
+        "chains": null
+    }))
+    .unwrap();
+    assert_eq!(legacy.id, "conn-1");
+    assert!(legacy.inbound.is_empty());
+    assert!(legacy.chains.is_empty());
+    assert!(legacy.outbound_type.is_empty());
+    assert!(legacy.origin_destination.is_empty());
+    assert!(!legacy.fake_ip);
+    assert_eq!(legacy.uid, -1);
+    assert_eq!(legacy.pid, 0);
+    assert_eq!(ActiveConnection::default().uid, -1);
+
+    let full: ActiveConnection = serde_json::from_value(serde_json::json!({
+        "id": "conn-2",
+        "network": "tcp",
+        "source": "192.0.2.10:54321",
+        "destination": "198.51.100.20:443",
+        "domain": "api.example",
+        "protocol": "tls",
+        "outbound": "HK-01",
+        "inbound": "tun/tun-in",
+        "chains": ["Proxy", "HK-01"],
+        "outboundType": "vless",
+        "originDestination": "198.18.0.5:443",
+        "fakeIp": true,
+        "uid": 1000,
+        "pid": 4321
+    }))
+    .unwrap();
+    assert_eq!(full.inbound, "tun/tun-in");
+    assert_eq!(full.chains, vec!["Proxy", "HK-01"]);
+    assert_eq!(full.outbound_type, "vless");
+    assert_eq!(full.origin_destination, "198.18.0.5:443");
+    assert!(full.fake_ip);
+    assert_eq!(full.uid, 1000);
+    assert_eq!(full.pid, 4321);
+}
+
+#[test]
+fn core_log_level_normalization_and_roundtrip() {
+    assert_eq!(normalize_core_log_level(None), "info");
+    assert_eq!(normalize_core_log_level(Some("")), "info");
+    assert_eq!(normalize_core_log_level(Some("DISABLED")), "disabled");
+    assert_eq!(normalize_core_log_level(Some("silent")), "disabled");
+    assert_eq!(normalize_core_log_level(Some("none")), "disabled");
+    assert_eq!(normalize_core_log_level(Some("off")), "disabled");
+    assert_eq!(normalize_core_log_level(Some("error")), "error");
+    assert_eq!(normalize_core_log_level(Some("warning")), "warn");
+    assert_eq!(normalize_core_log_level(Some("warn")), "warn");
+    assert_eq!(normalize_core_log_level(Some("debug")), "debug");
+    assert_eq!(normalize_core_log_level(Some("unknown")), "info");
+
+    let s: AppSettings = serde_json::from_value(serde_json::json!({
+        "coreLogLevel": "disabled"
+    }))
+    .unwrap();
+    assert_eq!(s.core_log_level.as_deref(), Some("disabled"));
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(v["coreLogLevel"], "disabled");
 }

@@ -1161,3 +1161,73 @@ fn policy_candidate_cards_align_top_and_bottom_rows_across_mixed_row() {
         "mixed-row bottom baseline drift: direct={direct_bottom:?} node={node_bottom:?}"
     );
 }
+
+#[test]
+fn v08_policy_group_headers_render_active_scope_bound_rule_counts_and_hash_in_display_version() {
+    use hacbox_core_client::RoutingRule;
+
+    let (mut state, _rx) = fixture(2, 2);
+    state.settings.language = "zh-CN".into();
+    state.rules = vec![
+        RoutingRule {
+            id: 1,
+            enabled: true,
+            outbound: "proxy".into(),
+            ..Default::default()
+        },
+        RoutingRule {
+            id: 2,
+            enabled: true,
+            outbound: "pg:Pool1".into(),
+            ..Default::default()
+        },
+        RoutingRule {
+            id: 3,
+            enabled: false, // disabled rule must not count
+            outbound: "pg:Pool1".into(),
+            ..Default::default()
+        },
+        RoutingRule {
+            id: 4,
+            enabled: true,
+            outbound: "Pool2".into(),
+            ..Default::default()
+        },
+        RoutingRule {
+            id: 5,
+            enabled: true,
+            outbound: "pg:Pool2".into(),
+            origin_group_id: Some(99), // foreign origin must not count
+            ..Default::default()
+        },
+    ];
+
+    let scope = Scope::new(&state);
+    let v_before = display_version(&state, scope);
+
+    let mut rt = Runtime::new(state, view, (920.0, 640.0), Env::new(false, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    assert_keyed(&rt);
+
+    assert!(rt.find("pg-rules-Pool1").is_some());
+    assert!(rt.find("pg-rules-Pool2").is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "2 条规则"), "texts={texts:?}");
+    assert!(texts.iter().any(|t| t == "1 条规则"), "texts={texts:?}");
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains('·') || t.contains('•') || t.contains('・')),
+        "policy group headers must contain zero middle dots: {texts:?}"
+    );
+
+    // Toggling a bound rule changes display_version and hides the pill when count hits 0.
+    rt.update(|s, _| {
+        s.rules[3].enabled = false;
+    });
+    assert_ne!(v_before, display_version(&rt.state, scope));
+    rt.frame(0.05);
+    assert_keyed(&rt);
+    assert!(rt.find("pg-rules-Pool2").is_none());
+}

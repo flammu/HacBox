@@ -1,6 +1,9 @@
 package com.hacrubin.hacbox.ui.screens
 
+import android.Manifest
 import android.app.AppOpsManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -12,16 +15,17 @@ import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.LruCache
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,11 +34,15 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -47,7 +55,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -57,36 +64,52 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.repo.SmartAppClassifier
+import com.hacrubin.hacbox.data.repo.SmartAppInput
+import com.hacrubin.hacbox.data.repo.SmartAppPreset
+import com.hacrubin.hacbox.data.repo.SmartMatchReason
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismBottomSheet
 import com.hacrubin.hacbox.ui.components.PrismCheckbox
 import com.hacrubin.hacbox.ui.components.PrismDialog
+import com.hacrubin.hacbox.ui.components.PrismDropdownRow
+import com.hacrubin.hacbox.ui.components.PrismGroupLabel
 import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
+import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismMotion
+import com.hacrubin.hacbox.ui.components.PrismOverscrollStyle
+import com.hacrubin.hacbox.ui.components.PrismPopoverMenu
 import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
-import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismRowClickable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
+import com.hacrubin.hacbox.ui.i18n.HacBoxStrings
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
@@ -116,7 +139,24 @@ internal data class InstalledAppItem(
     val packageName: String,
     val isSystem: Boolean,
     val lastUpdateTime: Long = 0L,
+    val hasInternet: Boolean = true,
+    val installerPackage: String? = null,
 )
+
+private val PACKAGE_NAME_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$""")
+
+internal fun parsePackageNamesClipboard(
+    raw: String,
+    selfPackageName: String = SmartAppClassifier.DEFAULT_SELF_PACKAGE,
+): Set<String> {
+    if (raw.isBlank()) return emptySet()
+    val selfLower = selfPackageName.trim().lowercase()
+    return raw.split('\n', '\r', ',', ';', ' ', '\t')
+        .asSequence()
+        .map { it.trim() }
+        .filter { it.length in 3..255 && PACKAGE_NAME_REGEX.matches(it) && it.lowercase() != selfLower }
+        .toCollection(LinkedHashSet())
+}
 
 internal object InstalledAppsPermission {
     const val PERMISSION_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS"
@@ -239,6 +279,8 @@ internal data class InstalledPackageSnapshot(
     val packageName: String,
     val isSystem: Boolean,
     val lastUpdateTime: Long,
+    val hasInternet: Boolean = true,
+    val installerPackage: String? = null,
 )
 
 /**
@@ -246,12 +288,13 @@ internal data class InstalledPackageSnapshot(
  *  1) RAM cache + reactive StateFlow for 0ms re-opens and cross-screen synchronization.
  *  2) Persistent JSON disk cache in cacheDir keyed by (packageName, lastUpdateTime) so cold starts
  *     display the full list immediately without calling PackageManager.getApplicationLabel() on 400+ APKs.
- *  3) Incremental diff refresh: reuses cached labels whenever PackageInfo.lastUpdateTime is unchanged,
- *     and resolves only newly installed / updated packages in parallel (user apps prioritized first).
+ *  3) Incremental diff refresh: reuses cached labels & installer metadata whenever PackageInfo.lastUpdateTime
+ *     is unchanged, and resolves only newly installed / updated packages in parallel (user apps prioritized first).
  *  4) Background prewarm triggered from HacBoxApp.onCreate() ONLY when permission is already granted.
  */
 internal object InstalledAppsCache {
-    private const val CACHE_FILE = "installed_apps_cache_v1.json"
+    private const val LEGACY_CACHE_FILE = "installed_apps_cache_v1.json"
+    private const val CACHE_FILE = "installed_apps_cache_v2.json"
     private const val ICON_SIZE_PX = 72
     private const val ICON_CACHE_MAX_KB = 1536
     private val json = Json { ignoreUnknownKeys = true }
@@ -366,8 +409,19 @@ internal object InstalledAppsCache {
             tmp.writeText(json.encodeToString(items))
             if (file.exists()) file.delete()
             tmp.renameTo(file)
+            File(context.cacheDir, LEGACY_CACHE_FILE).takeIf { it.exists() }?.delete()
         }
     }
+
+    private fun resolveInstallerPackage(pm: PackageManager, packageName: String): String? =
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                pm.getInstallSourceInfo(packageName).installingPackageName
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstallerPackageName(packageName)
+            }
+        }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
 
     suspend fun prewarm(context: Context) {
         withContext(Dispatchers.IO) {
@@ -408,6 +462,7 @@ internal object InstalledAppsCache {
         permDenied: Boolean,
         forceFullRelabel: Boolean,
         resolveLabel: (InstalledPackageSnapshot) -> String,
+        resolveInstaller: (InstalledPackageSnapshot) -> String? = { it.installerPackage },
         onProgressiveUpdate: ((List<InstalledAppItem>) -> Unit)? = null,
         onPersist: ((List<InstalledAppItem>) -> Unit)? = null,
         onEvictStaleIcons: ((Collection<String>) -> Unit)? = null,
@@ -429,7 +484,11 @@ internal object InstalledAppsCache {
                 async(Dispatchers.IO) {
                     chunk.map { pkg ->
                         val cached = existingByPkg[pkg.packageName]
-                        if (cached != null && cached.lastUpdateTime == pkg.lastUpdateTime && cached.isSystem == pkg.isSystem) {
+                        if (cached != null &&
+                            cached.lastUpdateTime == pkg.lastUpdateTime &&
+                            cached.isSystem == pkg.isSystem &&
+                            cached.hasInternet == pkg.hasInternet
+                        ) {
                             cached
                         } else {
                             InstalledAppItem(
@@ -437,6 +496,8 @@ internal object InstalledAppsCache {
                                 packageName = pkg.packageName,
                                 isSystem = pkg.isSystem,
                                 lastUpdateTime = pkg.lastUpdateTime,
+                                hasInternet = pkg.hasInternet,
+                                installerPackage = resolveInstaller(pkg),
                             )
                         }
                     }
@@ -495,7 +556,17 @@ internal object InstalledAppsCache {
             refreshMutex.withLock {
                 val priorList = (_appsFlow.value ?: readDiskCache(context, expectedTrimGen = startTrimGen)).orEmpty()
                 val pm = context.packageManager
+                var permissionsQueried = true
                 val rawPackages: List<PackageInfo> = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+                    }
+                }.recoverCatching {
+                    // Fallback when GET_PERMISSIONS exceeds Binder transaction size on large app lists.
+                    permissionsQueried = false
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
                     } else {
@@ -510,11 +581,17 @@ internal object InstalledAppsCache {
                 for (pkg in rawPackages) {
                     val info = pkg.applicationInfo!!
                     appInfoByPkg[pkg.packageName] = info
+                    val hasInternet = if (permissionsQueried) {
+                        pkg.requestedPermissions?.contains(Manifest.permission.INTERNET) == true
+                    } else {
+                        true
+                    }
                     snapshots.add(
                         InstalledPackageSnapshot(
                             packageName = pkg.packageName,
                             isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
                             lastUpdateTime = pkg.lastUpdateTime,
+                            hasInternet = hasInternet,
                         ),
                     )
                 }
@@ -530,6 +607,9 @@ internal object InstalledAppsCache {
                         info?.nonLocalizedLabel?.toString()?.takeIf { it.isNotBlank() }
                             ?: info?.let { runCatching { pm.getApplicationLabel(it).toString() }.getOrNull() }
                             ?: snap.packageName
+                    },
+                    resolveInstaller = { snap ->
+                        resolveInstallerPackage(pm, snap.packageName)
                     },
                     onProgressiveUpdate = onProgressiveUpdate,
                     onPersist = { merged -> writeDiskCache(context, merged) },
@@ -562,6 +642,7 @@ internal object InstalledAppsCache {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AppProxyScreen(
     settings: AppSettings,
@@ -573,14 +654,18 @@ fun AppProxyScreen(
     val surfaces = LocalPrismSurfaces.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val imeVisible = WindowInsets.isImeVisible
 
     val initialCached = remember { InstalledAppsCache.apps }
-    val sharedApps by InstalledAppsCache.appsFlow.collectAsState()
+    val sharedApps by InstalledAppsCache.appsFlow.collectAsStateWithLifecycle()
     var apps by remember { mutableStateOf(initialCached ?: emptyList()) }
     var loading by remember { mutableStateOf(initialCached == null) }
     var refreshing by remember { mutableStateOf(false) }
     var refreshRequest by remember { mutableStateOf(AppListRefreshRequest()) }
     var showSystem by remember { mutableStateOf(false) }
+    var showNoInternet by remember { mutableStateOf(false) }
+    var showSmartSelectSheet by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var settingsDirty by remember { mutableStateOf(false) }
     val latestSettings by androidx.compose.runtime.rememberUpdatedState(settings)
@@ -780,16 +865,24 @@ fun AppProxyScreen(
         )
     }
 
-    val filtered = remember(sortedApps, showSystem, query) {
+    val filtered = remember(sortedApps, showSystem, showNoInternet, query, settings.perAppPackages) {
         val q = query.trim().lowercase()
         sortedApps.filter { app ->
-            (showSystem || !app.isSystem) && (
-                q.isEmpty() ||
-                    app.label.lowercase().contains(q) ||
-                    app.packageName.lowercase().contains(q)
-                )
+            (showSystem || !app.isSystem) &&
+                (showNoInternet || app.hasInternet || app.packageName in settings.perAppPackages) &&
+                (
+                    q.isEmpty() ||
+                        app.label.lowercase().contains(q) ||
+                        app.packageName.lowercase().contains(q)
+                    )
         }
     }
+
+    val singleRowShape = remember { RoundedCornerShape(22.dp) }
+    val topRowShape = remember { RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) }
+    val middleRowShape = remember { RoundedCornerShape(0.dp) }
+    val bottomRowShape = remember { RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp) }
+    val iconShape = remember { RoundedCornerShape(11.dp) }
 
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -819,15 +912,17 @@ fun AppProxyScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 6.dp,
-                    bottom = navBarBottom + 32.dp,
+                    bottom = 28.dp,
                 ),
             ) {
-                item(key = "per_app_toggle") {
+                item(key = "per_app_control") {
+                    var modeMenuOpen by remember { mutableStateOf(false) }
                     PrismGroupedCard(
                         modifier = Modifier.padding(bottom = 12.dp),
                     ) {
@@ -839,40 +934,49 @@ fun AppProxyScreen(
                                 onUpdateSettingsOnly { it.copy(perAppEnabled = enabled) }
                             },
                         )
+                        PrismHairlineDivider()
+                        PrismDropdownRow(
+                            title = strings.perAppModeLabel,
+                            valueText = if (settings.perAppBypassMode) strings.bypassSelected else strings.proxySelectedOnly,
+                            expanded = modeMenuOpen,
+                            onExpandedChange = { open ->
+                                modeMenuOpen = selectionEnabled && open
+                            },
+                            actions = {
+                                listOf(
+                                    PrismMenuAction(
+                                        title = strings.bypassSelected,
+                                        selected = settings.perAppBypassMode,
+                                        onClick = {
+                                            if (selectionEnabled && !settings.perAppBypassMode) {
+                                                settingsDirty = true
+                                                onUpdateSettingsOnly { cur -> cur.withPerAppBypassMode(true) }
+                                            }
+                                        },
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.proxySelectedOnly,
+                                        selected = !settings.perAppBypassMode,
+                                        onClick = {
+                                            if (selectionEnabled && settings.perAppBypassMode) {
+                                                settingsDirty = true
+                                                onUpdateSettingsOnly { cur -> cur.withPerAppBypassMode(false) }
+                                            }
+                                        },
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.graphicsLayer { alpha = selectionAlpha },
+                        )
                     }
-                }
-
-                item(key = "per_app_mode") {
-                    PrismSegmentedControl(
-                        options = listOf(true, false),
-                        selected = settings.perAppBypassMode,
-                        enabled = selectionEnabled,
-                        labelOf = { if (it) strings.bypassSelected else strings.proxySelectedOnly },
-                        onSelect = { bypass ->
-                            if (selectionEnabled && bypass != settings.perAppBypassMode) {
-                                settingsDirty = true
-                                onUpdateSettingsOnly { cur ->
-                                    cur.withPerAppBypassMode(bypass)
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .padding(bottom = 12.dp)
-                            .graphicsLayer { alpha = selectionAlpha },
-                    )
                 }
 
                 item(key = "app_search") {
                     val primary = MaterialTheme.colorScheme.primary
-                    val sysBorder = when {
-                        showSystem -> primary.copy(alpha = if (surfaces.isDark) 0.50f else 0.38f)
-                        surfaces.isDark -> Color.White.copy(alpha = 0.14f)
-                        else -> Color.Black.copy(alpha = 0.10f)
-                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 10.dp)
+                            .padding(bottom = 8.dp)
                             .graphicsLayer { alpha = selectionAlpha },
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -892,55 +996,36 @@ fun AppProxyScreen(
                         ) {
                             Text(
                                 text = strings.appsSelectedCount(settings.perAppPackages.size),
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                            Surface(
-                                shape = CircleShape,
-                                color = if (showSystem) {
-                                    primary.copy(alpha = if (surfaces.isDark) 0.22f else 0.11f)
-                                } else {
-                                    surfaces.card
-                                },
+                            Row(
                                 modifier = Modifier
-                                    .clip(CircleShape)
-                                    .border(0.9.dp, sysBorder, CircleShape)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .prismPressable(enabled = selectionEnabled, scaleDown = 0.94f) {
                                         showSystem = !showSystem
-                                    },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 8.dp, end = 11.dp, top = 5.dp, bottom = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(14.dp)
-                                            .clip(CircleShape)
-                                            .background(if (showSystem) primary else Color.Transparent)
-                                            .border(
-                                                width = 1.3.dp,
-                                                color = if (showSystem) primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                                shape = CircleShape,
-                                            ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        if (showSystem) {
-                                            HacIcon(
-                                                glyph = HacGlyph.Check,
-                                                size = 9.dp,
-                                                tint = MaterialTheme.colorScheme.onPrimary,
-                                            )
-                                        }
                                     }
-                                    Text(
-                                        text = strings.showSystemApps,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (showSystem) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (showSystem) primary else MaterialTheme.colorScheme.onSurface,
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (showSystem) {
+                                    HacIcon(
+                                        glyph = HacGlyph.Check,
+                                        size = 13.dp,
+                                        tint = primary,
                                     )
                                 }
+                                Text(
+                                    text = strings.showSystemApps,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (showSystem) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (showSystem) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
                             }
                         }
                     }
@@ -1041,12 +1126,12 @@ fun AppProxyScreen(
                         val checked = settings.perAppPackages.contains(app.packageName)
                         val isFirst = idx == 0
                         val isLast = idx == filtered.lastIndex
-                        val itemShape = RoundedCornerShape(
-                            topStart = if (isFirst) 22.dp else 0.dp,
-                            topEnd = if (isFirst) 22.dp else 0.dp,
-                            bottomStart = if (isLast) 22.dp else 0.dp,
-                            bottomEnd = if (isLast) 22.dp else 0.dp,
-                        )
+                        val itemShape = when {
+                            isFirst && isLast -> singleRowShape
+                            isFirst -> topRowShape
+                            isLast -> bottomRowShape
+                            else -> middleRowShape
+                        }
 
                         var appIcon by remember(app.packageName) {
                             mutableStateOf(InstalledAppsCache.icons.get(app.packageName))
@@ -1089,13 +1174,13 @@ fun AppProxyScreen(
                                                 contentDescription = app.label,
                                                 modifier = Modifier
                                                     .size(40.dp)
-                                                    .clip(RoundedCornerShape(11.dp)),
+                                                    .clip(iconShape),
                                             )
                                         } else {
                                             Box(
                                                 modifier = Modifier
                                                     .size(40.dp)
-                                                    .clip(RoundedCornerShape(11.dp))
+                                                    .clip(iconShape)
                                                     .background(surfaces.block),
                                                 contentAlignment = Alignment.Center,
                                             ) {
@@ -1167,7 +1252,447 @@ fun AppProxyScreen(
                         )
                     },
                 )
+                Box {
+                    PrismTopIconButton(
+                        glyph = HacGlyph.More,
+                        contentDescription = null,
+                        enabled = !loading,
+                        onClick = { moreMenuOpen = true },
+                    )
+                    if (moreMenuOpen) {
+                        PrismPopoverMenu(
+                            expanded = true,
+                            onDismissRequest = { moreMenuOpen = false },
+                            offset = IntOffset(-12, 120),
+                            actions = buildList {
+                                if (selectionEnabled) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.smartSelectBtn,
+                                            onClick = { showSmartSelectSheet = true },
+                                        ),
+                                    )
+                                }
+                                if (selectionEnabled && filtered.isNotEmpty()) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.appProxySelectAllVisible,
+                                            onClick = {
+                                                val visiblePkgs = filtered.map { it.packageName }
+                                                settingsDirty = true
+                                                onUpdateSettingsOnly { cur ->
+                                                    cur.withPerAppPackages(cur.perAppBypassMode, cur.perAppPackages + visiblePkgs)
+                                                }
+                                            },
+                                        ),
+                                    )
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.appProxyInvertVisible,
+                                            onClick = {
+                                                val visibleSet = filtered.mapTo(HashSet()) { it.packageName }
+                                                settingsDirty = true
+                                                onUpdateSettingsOnly { cur ->
+                                                    val next = cur.perAppPackages.toMutableSet()
+                                                    for (pkg in visibleSet) {
+                                                        if (!next.add(pkg)) next.remove(pkg)
+                                                    }
+                                                    cur.withPerAppPackages(cur.perAppBypassMode, next)
+                                                }
+                                            },
+                                        ),
+                                    )
+                                }
+                                if (selectionEnabled && settings.perAppPackages.isNotEmpty()) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.appProxyClearSelection,
+                                            destructive = true,
+                                            onClick = {
+                                                settingsDirty = true
+                                                onUpdateSettingsOnly { cur ->
+                                                    cur.withPerAppPackages(cur.perAppBypassMode, emptySet())
+                                                }
+                                            },
+                                        ),
+                                    )
+                                }
+                                if (selectionEnabled) {
+                                    add(
+                                        PrismMenuAction(
+                                            title = strings.appProxyImportClipboard,
+                                            onClick = {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                val raw = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                                val parsed = parsePackageNamesClipboard(raw, context.packageName)
+                                                if (parsed.isEmpty()) {
+                                                    Toast.makeText(context, strings.appProxyNoValidPackages, Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    settingsDirty = true
+                                                    onUpdateSettingsOnly { cur ->
+                                                        cur.withPerAppPackages(cur.perAppBypassMode, cur.perAppPackages + parsed)
+                                                    }
+                                                    Toast.makeText(context, strings.appProxyImportedCount(parsed.size), Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                        ),
+                                    )
+                                }
+                                add(
+                                    PrismMenuAction(
+                                        title = strings.appProxyExportClipboard,
+                                        onClick = {
+                                            val pkgs = settings.perAppPackages.sorted()
+                                            if (pkgs.isEmpty()) {
+                                                Toast.makeText(context, strings.appProxyExportEmpty, Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                cm?.setPrimaryClip(ClipData.newPlainText("Per-App Packages", pkgs.joinToString("\n")))
+                                                Toast.makeText(context, strings.copiedToClipboard, Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                    ),
+                                )
+                                add(
+                                    PrismMenuAction(
+                                        title = strings.appProxyShowNoInternet,
+                                        selected = showNoInternet,
+                                        onClick = { showNoInternet = !showNoInternet },
+                                    ),
+                                )
+                            },
+                        )
+                    }
+                }
             },
         )
+    }
+
+    if (showSmartSelectSheet) {
+        SmartSelectAppsSheet(
+            apps = apps,
+            bypassMode = settings.perAppBypassMode,
+            selfPackageName = context.packageName,
+            onApply = { matchedPackages, replaceMode ->
+                settingsDirty = true
+                onUpdateSettingsOnly { cur ->
+                    val next = if (replaceMode) matchedPackages else (cur.perAppPackages + matchedPackages)
+                    cur.withPerAppPackages(cur.perAppBypassMode, next)
+                }
+                showSmartSelectSheet = false
+                Toast.makeText(context, strings.smartAppliedToast(matchedPackages.size), Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showSmartSelectSheet = false },
+        )
+    }
+}
+
+private fun smartPresetLabel(preset: SmartAppPreset, strings: HacBoxStrings): String = when (preset) {
+    SmartAppPreset.BYPASS_CHINA_USER -> strings.smartPresetChinaUser
+    SmartAppPreset.BYPASS_CHINA_ALL -> strings.smartPresetChinaAll
+    SmartAppPreset.PROXY_OVERSEAS -> strings.smartPresetOverseas
+    SmartAppPreset.PROXY_GOOGLE_ONLY -> strings.smartPresetGoogleOnly
+}
+
+private fun smartReasonLabel(reason: SmartMatchReason, strings: HacBoxStrings): String = when (reason) {
+    SmartMatchReason.CN_PREFIX -> strings.smartReasonPrefix
+    SmartMatchReason.CN_OEM -> strings.smartReasonOem
+    SmartMatchReason.CN_STORE -> strings.smartReasonCnStore
+    SmartMatchReason.CN_LABEL -> strings.smartReasonCnLabel
+    SmartMatchReason.CAPTIVE_PORTAL -> strings.smartReasonCaptive
+    SmartMatchReason.OVERSEAS_GUARD -> strings.smartReasonOverseas
+    SmartMatchReason.PLAY_STORE -> strings.smartReasonPlayStore
+    SmartMatchReason.GOOGLE_SERVICE -> strings.smartReasonGoogle
+}
+
+@Composable
+private fun SmartSelectAppsSheet(
+    apps: List<InstalledAppItem>,
+    bypassMode: Boolean,
+    selfPackageName: String,
+    onApply: (Set<String>, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val strings = LocalStrings.current
+    val surfaces = LocalPrismSurfaces.current
+    val primary = MaterialTheme.colorScheme.primary
+    val presets = remember(bypassMode) { SmartAppClassifier.presetsForMode(bypassMode) }
+    var selectedPreset by remember(bypassMode) { mutableStateOf(presets.first()) }
+    var replaceMode by remember { mutableStateOf(false) }
+
+    val inputs = remember(apps) {
+        apps.map {
+            SmartAppInput(
+                packageName = it.packageName,
+                label = it.label,
+                isSystem = it.isSystem,
+                hasInternet = it.hasInternet,
+                installerPackage = it.installerPackage,
+            )
+        }
+    }
+    val matches = remember(inputs, selectedPreset, selfPackageName) {
+        SmartAppClassifier.classify(inputs, selectedPreset, selfPackageName)
+    }
+
+    val context = LocalContext.current
+    val previewListState = rememberLazyListState()
+    val singleRowShape = remember { RoundedCornerShape(20.dp) }
+    val topRowShape = remember { RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp) }
+    val bottomRowShape = remember { RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp) }
+    val iconShape = remember { RoundedCornerShape(9.dp) }
+    val ctaShape = remember { RoundedCornerShape(16.dp) }
+    val canApply = matches.isNotEmpty() || replaceMode
+
+    PrismBottomSheet(
+        onDismiss = onDismiss,
+        containerColor = surfaces.page,
+        maxHeightFraction = 0.85f,
+        canScrollBackward = { previewListState.canScrollBackward },
+        header = { requestDismiss ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = strings.smartSelectTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(surfaces.block)
+                        .prismPressable(scaleDown = 0.88f, onClick = requestDismiss),
+                ) {
+                    HacIcon(
+                        glyph = HacGlyph.Close,
+                        size = 15.dp,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        floatingFooter = {
+            Surface(
+                shape = ctaShape,
+                color = if (canApply) primary else surfaces.block,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .height(48.dp)
+                    .then(
+                        if (canApply) {
+                            Modifier.shadow(
+                                elevation = if (surfaces.isDark) 8.dp else 10.dp,
+                                shape = ctaShape,
+                                clip = false,
+                                ambientColor = primary.copy(alpha = 0.22f),
+                                spotColor = primary.copy(alpha = 0.34f),
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clip(ctaShape)
+                    .prismPressable(enabled = canApply) {
+                        onApply(matches.mapTo(LinkedHashSet()) { it.packageName }, replaceMode)
+                    },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = strings.smartApplyBtn,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (canApply) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+        },
+    ) { headerPadding, bottomPadding, allowTopOverscroll ->
+        LazyColumn(
+            state = previewListState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .prismVerticalOverscroll(
+                    style = PrismOverscrollStyle.SHEET,
+                    allowTopOverscrollProvider = allowTopOverscroll,
+                ),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = headerPadding + 2.dp,
+                bottom = bottomPadding,
+            ),
+        ) {
+                item(key = "smart_presets") {
+                    var applyModeMenuOpen by remember { mutableStateOf(false) }
+                    PrismGroupedCard(modifier = Modifier.padding(bottom = 12.dp)) {
+                        presets.forEachIndexed { idx, preset ->
+                            val active = preset == selectedPreset
+                            if (idx > 0) PrismHairlineDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .prismRowClickable { selectedPreset = preset }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = smartPresetLabel(preset, strings),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) primary else MaterialTheme.colorScheme.onSurface,
+                                )
+                                if (active) {
+                                    HacIcon(
+                                        glyph = HacGlyph.Check,
+                                        size = 16.dp,
+                                        tint = primary,
+                                    )
+                                }
+                            }
+                        }
+                        PrismHairlineDivider()
+                        PrismDropdownRow(
+                            title = strings.smartApplyModeLabel,
+                            valueText = if (replaceMode) strings.smartModeReplace else strings.smartModeMerge,
+                            expanded = applyModeMenuOpen,
+                            onExpandedChange = { applyModeMenuOpen = it },
+                            actions = {
+                                listOf(
+                                    PrismMenuAction(
+                                        title = strings.smartModeMerge,
+                                        selected = !replaceMode,
+                                        onClick = { replaceMode = false },
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.smartModeReplace,
+                                        selected = replaceMode,
+                                        onClick = { replaceMode = true },
+                                    ),
+                                )
+                            },
+                        )
+                    }
+                }
+
+                item(key = "smart_preview_header") {
+                    PrismGroupLabel(strings.smartMatchedCount(matches.size))
+                }
+
+                if (matches.isEmpty()) {
+                    item(key = "smart_empty") {
+                        PrismGroupedCard {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(100.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = strings.smartNoMatches,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    itemsIndexed(matches, key = { _, item -> item.packageName }, contentType = { _, _ -> "smart_match" }) { index, item ->
+                        val isFirst = index == 0
+                        val isLast = index == matches.lastIndex
+                        val rowShape = when {
+                            isFirst && isLast -> singleRowShape
+                            isFirst -> topRowShape
+                            isLast -> bottomRowShape
+                            else -> RectangleShape
+                        }
+                        var appIcon by remember(item.packageName) {
+                            mutableStateOf(InstalledAppsCache.icons.get(item.packageName))
+                        }
+                        LaunchedEffect(item.packageName) {
+                            if (appIcon == null) {
+                                appIcon = InstalledAppsCache.loadIcon(context, item.packageName)
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .background(surfaces.card),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                if (appIcon != null) {
+                                    Image(
+                                        bitmap = appIcon!!,
+                                        contentDescription = item.label,
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(iconShape),
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(iconShape)
+                                            .background(surfaces.block),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        HacIcon(
+                                            glyph = HacGlyph.Apps,
+                                            size = 16.dp,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = item.packageName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = smartReasonLabel(item.reason, strings),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                )
+                            }
+                            if (!isLast) {
+                                PrismHairlineDivider(startIndent = 60.dp, endIndent = 16.dp)
+                            }
+                        }
+                    }
+                }
+            }
     }
 }

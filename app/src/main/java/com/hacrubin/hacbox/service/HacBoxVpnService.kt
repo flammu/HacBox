@@ -169,7 +169,30 @@ internal data class EffectiveRuntimeFingerprint(
     val activeProfileId: Long,
     val policyGroupsEnabled: Boolean,
     val ruleSetSnapshotHashes: Map<String, String>,
-)
+) {
+    /**
+     * Returns true when every Android VpnService.Builder parameter is identical,
+     * allowing an in-place core reload to keep the existing tunPfd open so Android
+     * does not tear down tun0 or emit NETWORK_LOST to on-device apps/MCP clients.
+     */
+    fun matchesTunInterface(other: EffectiveRuntimeFingerprint): Boolean =
+        serviceMode == ServiceMode.VPN &&
+            other.serviceMode == ServiceMode.VPN &&
+            tunMtu == other.tunMtu &&
+            tunInet4 == other.tunInet4 &&
+            tunInet6 == other.tunInet6 &&
+            tunIpv6Enabled == other.tunIpv6Enabled &&
+            tunIpv6DnsOnly == other.tunIpv6DnsOnly &&
+            allowBypassVpn == other.allowBypassVpn &&
+            bypassLan == other.bypassLan &&
+            bypassLanCidrs == other.bypassLanCidrs &&
+            bypassLanTailscale == other.bypassLanTailscale &&
+            appendHttpProxy == other.appendHttpProxy &&
+            appendHttpProxyPort == other.appendHttpProxyPort &&
+            perAppEnabled == other.perAppEnabled &&
+            perAppBypassMode == other.perAppBypassMode &&
+            effectivePerAppPackages == other.effectivePerAppPackages
+}
 
 internal fun computeEffectiveRuntimeFingerprint(
     singBoxJson: String,
@@ -272,6 +295,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         private const val NOTIFICATION_ID = 1001
         private const val FG_POLL_INTERVAL_MS = 1000L
         private const val BG_SCREEN_ON_POLL_INTERVAL_MS = 2000L
+        private const val BG_NOTIFICATION_MIN_INTERVAL_MS = 4000L
         private const val SCREEN_OFF_HEARTBEAT_MS = 60_000L
         private const val SCREEN_OFF_TRIM_DELAY_MS = 30_000L
         private const val TRAFFIC_DB_FLUSH_INTERVAL_MS = 60_000L
@@ -596,6 +620,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         monitorJob?.cancel()
+        CoreBridge.setScreenInteractive(true)
         if (wasActive) {
             runCatching { CoreBridge.stop() }
             CoreBridge.setPlatform(null)
@@ -607,6 +632,18 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         super.onDestroy()
     }
 
+    private fun scheduleScreenOffGraceJob() {
+        if (screenOffTrimJob?.isActive == true) return
+        screenOffTrimJob = serviceScope.launch {
+            delay(SCREEN_OFF_TRIM_DELAY_MS)
+            val stillScreenOff = cachedPowerManager?.isInteractive == false
+            if (stillScreenOff && CoreBridge.isRunning()) {
+                CoreBridge.setScreenInteractive(false)
+                CoreBridge.trimMemory()
+            }
+        }
+    }
+
     private fun registerPowerReceiver() {
         unregisterPowerReceiver()
         val receiver = object : BroadcastReceiver() {
@@ -616,18 +653,14 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         isScreenInteractive = false
                         monitorWakeSignal.trySend(Unit)
                         screenOffTrimJob?.cancel()
-                        screenOffTrimJob = serviceScope.launch {
-                            delay(SCREEN_OFF_TRIM_DELAY_MS)
-                            val stillScreenOff = cachedPowerManager?.isInteractive == false
-                            if (stillScreenOff && CoreBridge.isRunning()) {
-                                CoreBridge.trimMemory()
-                            }
-                        }
+                        screenOffTrimJob = null
+                        scheduleScreenOffGraceJob()
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         isScreenInteractive = true
                         screenOffTrimJob?.cancel()
                         screenOffTrimJob = null
+                        CoreBridge.setScreenInteractive(true)
                         monitorWakeSignal.trySend(Unit)
                         syncPowerStateFromManager("screen-on")
                         scheduleUnderlyingNetworkReconcile("screen-on")
@@ -1261,17 +1294,28 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
 
         // Candidate config is verified valid: now transition out of any previous live run.
+        val canReuseTun = isReloadOnly &&
+            effectiveSettings.serviceMode == ServiceMode.VPN &&
+            tunPfd != null &&
+            prevGood?.runtimeFingerprint?.matchesTunInterface(candidateFingerprint) == true
         if (controller.coreState.value != CoreState.STARTING) controller.onServiceStarting()
         unregisterNetworkCallback()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
+        CoreBridge.setScreenInteractive(true)
         isCoreDevicePaused.set(false)
         // Drain the previous monitor before replacing its tracker and ID mapping.
         monitorJob?.cancelAndJoin()
         monitorJob = null
-        CoreBridge.stop()
-        runCatching { tunPfd?.close() }
-        tunPfd = null
+        if (isReloadOnly) {
+            CoreBridge.stopForReload()
+        } else {
+            CoreBridge.stop()
+        }
+        if (!canReuseTun) {
+            runCatching { tunPfd?.close() }
+            tunPfd = null
+        }
 
         cachedProxyLabel = strings.outboundProxyLabel
         cachedDirectLabel = strings.outboundDirectLabel
@@ -1279,12 +1323,19 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         activeNotificationTitle = neutralizeRegionFlagsForDisplay(sessionTitle)
         lastUnderlyingIpv6 = underlyingIpv6Available
         activeCoreIpv6Mode = effectiveSettings.ipv6Mode
+        val logDisabled = com.hacrubin.hacbox.data.model.normalizeCoreLogLevel(effectiveSettings.coreLogLevel) == "disabled"
+        CoreBridge.setScreenInteractive(true)
         CoreBridge.setEagerConnectionOwnerLookup(hasPackageRules)
-        CoreBridge.setLogStreamEnabled(controller.hasLogObservers())
+        if (logDisabled) {
+            controller.clearLogs()
+            CoreBridge.setLogStreamEnabled(false)
+        } else {
+            CoreBridge.setLogStreamEnabled(controller.hasLogObservers())
+        }
 
         var tunFd = -1
         if (effectiveSettings.serviceMode == ServiceMode.VPN) {
-            val pfd = buildTunInterface(effectiveSettings, sessionTitle, validAllowedPackages, tunIpv6Enabled)
+            val pfd = tunPfd ?: buildTunInterface(effectiveSettings, sessionTitle, validAllowedPackages, tunIpv6Enabled)
             if (pfd == null) {
                 if (isReloadOnly && tryRollbackToLastGoodLocked(cm, effectiveSettings, observedSettingsRev, "Failed to establish Android VPN TUN interface")) return
                 controller.onServiceError("Failed to establish Android VPN TUN interface. Please grant VPN permission.")
@@ -1350,7 +1401,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                CoreBridge.stop()
+                if (isReloadOnly) CoreBridge.stopForReload() else CoreBridge.stop()
                 startRes = Result.failure(e)
             }
         }
@@ -1425,6 +1476,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
         repo.beginTrafficSession(trafficEpoch, activeProfileId, compiledProfileIds)
+        val initialStats = CoreBridge.getStats()
         val initialRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
         controller.onServiceStarted(
             profileId = activeProfileId,
@@ -1434,6 +1486,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             controllerStatus = activeCtrlStatus,
             initialRuntimeGroups = initialRuntimeGroups,
             appliedNativeSecret = if (activeController.native.enabled) activeController.native.secret else "",
+            initialGroupsRevision = initialStats.groupsRevision,
+            initialSmartLeaf = initialStats.smartLeaf,
         )
         controllerWarning?.let { controller.onServiceError(it) }
         activeNotificationTitle = runCatching { controller.activeOutboundTitle.first() }.getOrNull()
@@ -1512,6 +1566,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             if (cur.lastAppliedSyncTxId != lastGoodSettings.lastAppliedSyncTxId) return@update next
             if (lastGoodSettings.policyGroupsEnabled != attemptedSettings.policyGroupsEnabled && cur.policyGroupsEnabled == attemptedSettings.policyGroupsEnabled) {
                 next = next.copy(policyGroupsEnabled = lastGoodSettings.policyGroupsEnabled)
+            }
+            if (lastGoodSettings.coreLogLevel != attemptedSettings.coreLogLevel && cur.coreLogLevel == attemptedSettings.coreLogLevel) {
+                next = next.copy(coreLogLevel = lastGoodSettings.coreLogLevel)
             }
             if (lastGoodSettings.mixedPort != attemptedSettings.mixedPort && cur.mixedPort == attemptedSettings.mixedPort) {
                 next = next.copy(mixedPort = lastGoodSettings.mixedPort)
@@ -1657,6 +1714,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         if (restoreRes.isFailure) {
             return false
         }
+        CoreBridge.setScreenInteractive(true)
         val effectiveLastGoodSettings = if (authEpochChanged) {
             lastGood.settings.copy(tailscale = lastGood.settings.tailscale.copy(authKey = "", exitNode = ""))
         } else {
@@ -1684,6 +1742,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             warning = failureMessage,
         )
         registerNetworkCallback(initialUnderlyingNet, initialSnapshot)
+        val restoredStats = CoreBridge.getStats()
         val restoredRuntimeGroups = runCatching { CoreBridge.getOutboundGroups() }.getOrDefault(emptyList())
         controller.onServiceStarted(
             profileId = lastGood.activeProfileId,
@@ -1693,6 +1752,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             controllerStatus = restoredStatus,
             initialRuntimeGroups = restoredRuntimeGroups,
             appliedNativeSecret = if (lastGood.activeController.native.enabled) lastGood.activeController.native.secret else "",
+            initialGroupsRevision = restoredStats.groupsRevision,
+            initialSmartLeaf = restoredStats.smartLeaf,
         )
         controller.onServiceError(failureMessage)
         activeNotificationTitle = runCatching { controller.activeOutboundTitle.first() }.getOrNull()
@@ -1811,6 +1872,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     if (title.isNotBlank() && activeNotificationTitle != title) {
                         activeNotificationTitle = title
                         HacBoxTileService.requestTileRefresh(this@HacBoxVpnService)
+                        monitorWakeSignal.trySend(Unit)
                     }
                 }
             }
@@ -1903,46 +1965,61 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             var lastNotifProxyLine: String? = null
             var lastNotifDirectLine: String? = null
             var lastNotifTotalSub: String? = null
+            var lastNotifPostMs = 0L
             var lastReconcileMs = lastTickMs
             var wasScreenInteractive = cachedPowerManager?.isInteractive ?: isScreenInteractive
             isScreenInteractive = wasScreenInteractive
+            if (!wasScreenInteractive) {
+                scheduleScreenOffGraceJob()
+            }
             try {
                 while (isActive) {
                     val interactive = cachedPowerManager?.isInteractive ?: isScreenInteractive
                     isScreenInteractive = interactive
                     if (!interactive) {
-                        // Screen is off: handle pending clear first, otherwise flush pending DB traffic once.
-                        val genBeforeOff = app.coreController.appTrafficResetGen.get()
-                        if (app.coreController.consumeAppTrafficClearRequest()) {
+                        // Screen is off: flush pending SQLite traffic strictly ONCE on the
+                        // interactive -> screen-off transition (not every 60s heartbeat).
+                        if (wasScreenInteractive) {
+                            wasScreenInteractive = false
+                            scheduleScreenOffGraceJob()
+                            val genBeforeOff = app.coreController.appTrafficResetGen.get()
+                            if (app.coreController.consumeAppTrafficClearRequest()) {
+                                pendingAppMap.clear()
+                                pendingDomainMap.clear()
+                                pendingProfileUp = 0L
+                                pendingProfileDown = 0L
+                                CoreBridge.drainAppTraffic()
+                                CoreBridge.drainDomainTraffic()
+                            } else {
+                                if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
+                                    app.coreController.trafficDbMutex.withLock {
+                                        if (app.coreController.appTrafficResetGen.get() == genBeforeOff) {
+                                            if (runCatching {
+                                                    app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                                                }.isSuccess
+                                            ) {
+                                                pendingProfileUp = 0L
+                                                pendingProfileDown = 0L
+                                                lastDbFlushMs = SystemClock.elapsedRealtime()
+                                            }
+                                        } else {
+                                            pendingProfileUp = 0L
+                                            pendingProfileDown = 0L
+                                        }
+                                    }
+                                }
+                                bufferAppDeltas(CoreBridge.drainAppTraffic())
+                                bufferDomainDeltas(CoreBridge.drainDomainTraffic())
+                                flushPendingAppTraffic(genBeforeOff)
+                            }
+                        } else if (app.coreController.consumeAppTrafficClearRequest()) {
                             pendingAppMap.clear()
                             pendingDomainMap.clear()
                             pendingProfileUp = 0L
                             pendingProfileDown = 0L
                             CoreBridge.drainAppTraffic()
                             CoreBridge.drainDomainTraffic()
-                        } else {
-                            if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
-                                app.coreController.trafficDbMutex.withLock {
-                                    if (app.coreController.appTrafficResetGen.get() == genBeforeOff) {
-                                        if (runCatching {
-                                                app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
-                                            }.isSuccess
-                                        ) {
-                                            pendingProfileUp = 0L
-                                            pendingProfileDown = 0L
-                                            lastDbFlushMs = SystemClock.elapsedRealtime()
-                                        }
-                                    } else {
-                                        pendingProfileUp = 0L
-                                        pendingProfileDown = 0L
-                                    }
-                                }
-                            }
-                            bufferAppDeltas(CoreBridge.drainAppTraffic())
-                            bufferDomainDeltas(CoreBridge.drainDomainTraffic())
-                            flushPendingAppTraffic(genBeforeOff)
                         }
-                        wasScreenInteractive = false
                         withTimeoutOrNull(SCREEN_OFF_HEARTBEAT_MS) {
                             monitorWakeSignal.receive()
                         }
@@ -1951,26 +2028,31 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         }
                         val postInteractive = cachedPowerManager?.isInteractive ?: isScreenInteractive
                         isScreenInteractive = postInteractive
+                        // Sync Doze state (which reconciles automatically on Doze exit) and check
+                        // Go memory pressure, but skip periodic underlying network / IPv6 UDP probes
+                        // while screen remains off unless a real ConnectivityManager / Doze change occurs.
                         syncPowerStateFromManager(if (postInteractive) "screen-wake-poll" else "heartbeat")
                         if (!postInteractive) {
                             CoreBridge.checkMemoryPressure()
-                            scheduleUnderlyingNetworkReconcile("heartbeat")
                         }
                         continue
                     }
 
                     if (!wasScreenInteractive) {
                         // Screen just woke up (via broadcast or PowerManager polling when OEM skips
-                        // ACTION_SCREEN_ON): reset dt baseline, recover Doze/network state, and refresh UI.
+                        // ACTION_SCREEN_ON): restore screen-interactive probes, reset dt baseline,
+                        // recover Doze/network state, and refresh UI.
                         wasScreenInteractive = true
                         screenOffTrimJob?.cancel()
                         screenOffTrimJob = null
+                        CoreBridge.setScreenInteractive(true)
                         syncPowerStateFromManager("interactive-poll")
                         scheduleUnderlyingNetworkReconcile("interactive-poll")
                         lastReconcileMs = SystemClock.elapsedRealtime()
                         val wakeStamp = app.coreController.monitorStamp()
                         val wakeStats = CoreBridge.getStats()
                         if (wakeStats.running) {
+                            app.coreController.pollActiveGroups(wakeStats)
                             val offProxyUp = (wakeStats.proxyUplinkTotal - lastProxyUp).coerceAtLeast(0L)
                             val offProxyDown = (wakeStats.proxyDownlinkTotal - lastProxyDown).coerceAtLeast(0L)
                             if (profileId > 0L && (offProxyUp > 0L || offProxyDown > 0L)) {
@@ -2006,6 +2088,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                                 lastNotifProxyLine = pLine
                                 lastNotifDirectLine = dLine
                                 lastNotifTotalSub = tSub
+                                lastNotifPostMs = lastTickMs
                                 postTrafficNotification(pLine, dLine, tSub)
                             }
                         }
@@ -2035,13 +2118,13 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         lastReconcileMs = nowReconcileMs
                         scheduleUnderlyingNetworkReconcile("periodic-reconcile")
                     }
-                    app.coreController.pollActiveGroups()
                     val monitorStamp = app.coreController.monitorStamp()
                     val stats = CoreBridge.getStats()
                     // Guard against transient empty/default snapshots so last* counters never reset to 0 and spike.
                     if (!stats.running) {
                         continue
                     }
+                    app.coreController.pollActiveGroups(stats)
                     val nowMs = SystemClock.elapsedRealtime()
                     val dtMs = (nowMs - lastTickMs).coerceAtLeast(100L)
                     lastTickMs = nowMs
@@ -2133,14 +2216,16 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     val proxyLine = "$cachedProxyLabel  ↑ ${FormatUtils.formatSpeed(proxyUpRate)}  ↓ ${FormatUtils.formatSpeed(proxyDownRate)}"
                     val directLine = "$cachedDirectLabel  ↑ ${FormatUtils.formatSpeed(directUpRate)}  ↓ ${FormatUtils.formatSpeed(notifDirectDown)}"
                     val totalSub = "↑ ${FormatUtils.formatBytes(stats.uplinkTotal)}  ↓ ${FormatUtils.formatBytes(notifTotalDown)}"
-                    if (lastNotifTitle != activeNotificationTitle || proxyLine != lastNotifProxyLine ||
+                    val titleChanged = lastNotifTitle != activeNotificationTitle
+                    val contentChanged = titleChanged || proxyLine != lastNotifProxyLine ||
                         directLine != lastNotifDirectLine ||
                         totalSub != lastNotifTotalSub
-                    ) {
+                    if (contentChanged && (inForeground || titleChanged || nowMs - lastNotifPostMs >= BG_NOTIFICATION_MIN_INTERVAL_MS)) {
                         lastNotifTitle = activeNotificationTitle
                         lastNotifProxyLine = proxyLine
                         lastNotifDirectLine = directLine
                         lastNotifTotalSub = totalSub
+                        lastNotifPostMs = nowMs
                         postTrafficNotification(proxyLine, directLine, totalSub)
                     }
                 }
@@ -2155,11 +2240,20 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         CoreBridge.drainAppTraffic()
                         CoreBridge.drainDomainTraffic()
                     } else {
-                        if (profileId > 0L && (pendingProfileUp > 0L || pendingProfileDown > 0L)) {
-                            app.coreController.trafficDbMutex.withLock {
-                                if (app.coreController.appTrafficResetGen.get() == exitGen) {
-                                    runCatching {
-                                        app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                        if (profileId > 0L) {
+                            val finalStats = runCatching { CoreBridge.getStats() }.getOrNull()
+                            if (finalStats != null) {
+                                val tailUp = (finalStats.uplinkTotal - lastProxyUp).coerceAtLeast(0L)
+                                val tailDown = (finalStats.downlinkTotal - lastProxyDown).coerceAtLeast(0L)
+                                if (tailUp > 0L) pendingProfileUp += tailUp
+                                if (tailDown > 0L) pendingProfileDown += tailDown
+                            }
+                            if (pendingProfileUp > 0L || pendingProfileDown > 0L) {
+                                app.coreController.trafficDbMutex.withLock {
+                                    if (app.coreController.appTrafficResetGen.get() == exitGen) {
+                                        runCatching {
+                                            app.repository.addTrafficToProfile(profileId, pendingProfileUp, pendingProfileDown)
+                                        }
                                     }
                                 }
                             }
@@ -2181,6 +2275,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         unregisterNetworkCallback()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
+        CoreBridge.setScreenInteractive(true)
         isCoreDevicePaused.set(false)
         monitorJob?.cancelAndJoin()
         monitorJob = null
@@ -2477,6 +2572,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         )
         if (monitor.register(initialNetwork)) {
             physicalNetworkMonitor = monitor
+            app.coreController.setVpnNetworkMonitoringActive(true)
             val mode = if (monitor.isUsingBestMatchingCallback()) "best-matching" else "listen-all"
             CoreBridge.appendLog(4, "[UnderlyingNW] Monitor registered (mode=$mode)")
         } else {
@@ -2491,6 +2587,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         val monitor = physicalNetworkMonitor
         physicalNetworkMonitor = null
         monitor?.unregister()
+        app.coreController.setVpnNetworkMonitoringActive(false)
         synchronized(networkStateLock) {
             networkStateMachine.reset()
         }

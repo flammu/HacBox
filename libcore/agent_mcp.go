@@ -8,9 +8,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/agentmcp"
 	"github.com/hacrubin/hacbox/core-shared/override"
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 )
 
 type AgentHostBridge interface {
@@ -18,10 +20,47 @@ type AgentHostBridge interface {
 }
 
 type mobileAgent struct {
-	manager *agentmcp.Manager
-	bridge  AgentHostBridge
-	tickets sync.Map
-	writes  sync.Mutex
+	manager     *agentmcp.Manager
+	bridge      AgentHostBridge
+	tickets     sync.Map
+	writes      sync.Mutex
+	reloadMu    sync.Mutex
+	reloadTimer *time.Timer
+	reloadSeq   uint64
+}
+
+const agentReloadCoalesceDelay = 350 * time.Millisecond
+
+func (a *mobileAgent) cancelPendingReload() {
+	a.reloadMu.Lock()
+	if a.reloadTimer != nil {
+		a.reloadTimer.Stop()
+		a.reloadTimer = nil
+	}
+	a.reloadSeq++
+	a.reloadMu.Unlock()
+}
+
+func (a *mobileAgent) scheduleDeferredReload() {
+	a.reloadMu.Lock()
+	if a.reloadTimer != nil {
+		a.reloadTimer.Stop()
+	}
+	a.reloadSeq++
+	seq := a.reloadSeq
+	a.reloadTimer = time.AfterFunc(agentReloadCoalesceDelay, func() {
+		a.reloadMu.Lock()
+		if a.reloadSeq != seq {
+			a.reloadMu.Unlock()
+			return
+		}
+		a.reloadTimer = nil
+		a.reloadMu.Unlock()
+		if remote.current.Load() == a {
+			_, _ = a.bridge.HandleRpc("agent/deferred/reload", "{}")
+		}
+	})
+	a.reloadMu.Unlock()
 }
 
 var remote struct {
@@ -91,6 +130,7 @@ func ConfigureRemoteMcp(configJson string) error {
 
 func closeAgent() {
 	if a := remote.current.Swap(nil); a != nil {
+		a.cancelPendingReload()
 		a.manager.Close()
 	}
 }
@@ -181,25 +221,42 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 		return nil, agentmcp.RPCFailure(-32003)
 	}
 	var p struct {
-		URL, Method, ID, Domain, Server, Outbound, Peer, Level string
-		Limit                                                  int
-		FailuresOnly, DryRun                                   bool
+		URL, Method, ID, Domain, Server, Outbound, Peer, Level, Route, Direction string
+		Limit, DurationSec, Streams                                              int
+		Bytes, UploadBytes                                                       int64
+		FailuresOnly, DryRun                                                     bool
 	}
 	if json.Unmarshal(c.Params, &p) != nil {
 		return nil, agentmcp.ErrInvalid
 	}
+	// If a coalesced core reload is currently swapping the sing-box instance (~200ms),
+	// wait briefly for the new box instead of returning transient unavailable errors.
+	if waitCoreReloadSettled(c.Ctx, 5*time.Second) != nil {
+		return nil, agentmcp.RPCFailure(-32003)
+	}
 	switch c.Method {
-	case "agent/diag/httpProbe", "agent/diag/egress":
+	case "agent/diag/httpProbe", "agent/diag/egress", "agent/diag/bandwidth":
 		instanceMu.RLock()
 		inst, ctx := mainBox, mainCtx
 		instanceMu.RUnlock()
-		if ctx == nil {
+		if ctx == nil || inst == nil {
 			return nil, errRemote
 		}
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		stop := context.AfterFunc(c.Ctx, cancel)
 		defer stop()
+		if c.Method == "agent/diag/bandwidth" {
+			return agentmcp.BandwidthTest(ctx, inst, agentmcp.BandwidthOptions{
+				Outbound:    p.Outbound,
+				Direction:   p.Direction,
+				Bytes:       p.Bytes,
+				UploadBytes: p.UploadBytes,
+				DurationSec: p.DurationSec,
+				Streams:     p.Streams,
+				URL:         p.URL,
+			})
+		}
 		return agentmcp.WebProbe(ctx, inst, p.Outbound, p.URL, p.Method, c.Method == "agent/diag/egress")
 	case "agent/diag/dns":
 		return lookupRemoteDNS(p.Domain, p.Server)
@@ -210,7 +267,7 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 	case "agent/diag/logs":
 		return remoteLogs(p.Level, p.Limit)
 	case "agent/diag/connections":
-		return remoteConnections(p.Limit), nil
+		return remoteConnections(p.Limit, p.Route)
 	case "agent/diag/traffic":
 		return json.RawMessage(GetStatsJson()), nil
 	case "agent/tailscale/status", "agent/tailscale/ping":
@@ -221,16 +278,30 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 			return agentmcp.TailscaleStatus(c.Ctx, inst)
 		}
 		return agentmcp.TailscalePing(c.Ctx, inst, p.Peer)
-	case "agent/core/resetNetwork", "agent/diag/closeConnection", "agent/diag/closeAll":
+	case "agent/smart/probe", "agent/smart/reset", "agent/core/resetNetwork", "agent/diag/closeConnection", "agent/diag/closeAll":
 		if c.Method == "agent/diag/closeConnection" && p.ID == "" {
 			return nil, agentmcp.ErrInvalid
 		}
 		if !c.Valid() {
 			return nil, agentmcp.RPCFailure(-32003)
 		}
+		smart := c.Method == "agent/smart/probe" || c.Method == "agent/smart/reset"
+		if smart {
+			instanceMu.RLock()
+			inst := mainBox
+			instanceMu.RUnlock()
+			if inst == nil {
+				return nil, agentmcp.RPCFailure(-32012)
+			}
+			if !coreruntime.SmartRunning(inst) {
+				return nil, errRemote
+			}
+		}
 		ok := true
 		if !p.DryRun {
-			if c.Method == "agent/core/resetNetwork" {
+			if smart {
+				ok = SmartAction(c.Method == "agent/smart/reset") == nil
+			} else if c.Method == "agent/core/resetNetwork" {
 				ResetNetwork()
 			} else if c.Method == "agent/diag/closeAll" {
 				CloseAllConnections()
@@ -240,6 +311,9 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 			audit, _ := json.Marshal(map[string]any{"scope": c.Scope, "success": ok, "method": c.Method})
 			if _, err := a.callHost("agent/runtime/audit", string(audit)); err != nil {
 				return nil, err
+			}
+			if smart && !ok {
+				return nil, errRemote
 			}
 		}
 		return map[string]any{"dryRun": p.DryRun, "success": ok, "valid": ok, "canUndo": false, "requiresReload": false, "wouldReload": false, "warnings": []string{}}, nil
@@ -303,13 +377,25 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 	delete(result, "_stop")
 	delete(result, "_reload")
 	if write && !p.DryRun && (stop || reload) {
-		method := "agent/deferred/reload"
 		if stop {
-			method = "agent/deferred/stop"
-		}
-		c.AfterFlush = func() {
-			if remote.current.Load() == a && (!(stop || c.Method == "agent/core/reload") || c.Valid()) {
-				_, _ = a.bridge.HandleRpc(method, "{}")
+			c.AfterFlush = func() {
+				if remote.current.Load() == a && c.Valid() {
+					a.cancelPendingReload()
+					_, _ = a.bridge.HandleRpc("agent/deferred/stop", "{}")
+				}
+			}
+		} else if c.Method == "agent/core/reload" {
+			c.AfterFlush = func() {
+				if remote.current.Load() == a && c.Valid() {
+					a.cancelPendingReload()
+					_, _ = a.bridge.HandleRpc("agent/deferred/reload", "{}")
+				}
+			}
+		} else {
+			c.AfterFlush = func() {
+				if remote.current.Load() == a && c.Valid() {
+					a.scheduleDeferredReload()
+				}
 			}
 		}
 	}

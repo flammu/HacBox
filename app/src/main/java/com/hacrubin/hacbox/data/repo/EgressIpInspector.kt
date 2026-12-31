@@ -22,6 +22,8 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 enum class EgressIpType {
     RESIDENTIAL,
@@ -80,7 +82,8 @@ data class EgressIpUiState(
  * - Fixes FlClash #2990 misclassification by preferring IP-level `company.type` over coarse ASN flags.
  */
 object EgressIpInspector {
-    private const val DEFAULT_STAGE1_TIMEOUT_MS = 2400L
+    private const val DEFAULT_STAGE1_TIMEOUT_MS = 1600L
+    private const val DEFAULT_STAGE_RACE_TIMEOUT_MS = 2500L
     private val json = Json { ignoreUnknownKeys = true }
     private val scoreNumberRegex = Regex("""^\s*(\d+(?:\.\d+)?)(%?)(?:\s|$)""")
     private val leadingAsnRegex = Regex("""^AS\d+\s+""", RegexOption.IGNORE_CASE)
@@ -187,15 +190,21 @@ object EgressIpInspector {
         nowMs: Long = System.currentTimeMillis(),
         isDirectOverride: Boolean? = null,
         outboundFetcher: ((url: String) -> Result<String>)? = null,
+        outboundFetcherWithCancel: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)? = null,
         stage1TimeoutMs: Long = DEFAULT_STAGE1_TIMEOUT_MS,
+        stageRaceTimeoutMs: Long = DEFAULT_STAGE_RACE_TIMEOUT_MS,
     ): Result<EgressIpInfo> = withContext(Dispatchers.IO) {
-        val isDirect = isDirectOverride ?: (proxyPort == null && outboundFetcher == null)
-        val client = if (outboundFetcher == null) clientFor(proxyPort) else null
+        val effectiveFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)? =
+            outboundFetcherWithCancel ?: outboundFetcher?.let { legacy ->
+                { url, _ -> legacy(url) }
+            }
+        val isDirect = isDirectOverride ?: (proxyPort == null && effectiveFetcher == null)
+        val client = if (effectiveFetcher == null) clientFor(proxyPort) else null
 
         val stage1 = raceScoredEndpoints(
             endpoints = scoredEndpoints,
             client = client,
-            outboundFetcher = outboundFetcher,
+            outboundFetcher = effectiveFetcher,
             isDirect = isDirect,
             nowMs = nowMs,
             timeoutMs = stage1TimeoutMs,
@@ -208,14 +217,28 @@ object EgressIpInspector {
             return@withContext Result.success(stage1Backup)
         }
 
-        val stage2 = raceEndpoints(fallbackRichEndpoints, client, outboundFetcher, isDirect, nowMs)
+        val stage2 = raceEndpoints(
+            endpoints = fallbackRichEndpoints,
+            client = client,
+            outboundFetcher = effectiveFetcher,
+            isDirect = isDirect,
+            nowMs = nowMs,
+            timeoutMs = stageRaceTimeoutMs,
+        )
         if (stage2.isSuccess) return@withContext stage2
 
         if (stage1Backup != null) {
             return@withContext Result.success(stage1Backup)
         }
 
-        val stage3 = raceEndpoints(fallbackBasicEndpoints, client, outboundFetcher, isDirect, nowMs)
+        val stage3 = raceEndpoints(
+            endpoints = fallbackBasicEndpoints,
+            client = client,
+            outboundFetcher = effectiveFetcher,
+            isDirect = isDirect,
+            nowMs = nowMs,
+            timeoutMs = stageRaceTimeoutMs,
+        )
         if (stage3.isSuccess) return@withContext stage3
 
         Result.failure(
@@ -229,7 +252,7 @@ object EgressIpInspector {
     private suspend fun raceScoredEndpoints(
         endpoints: List<Endpoint>,
         client: OkHttpClient?,
-        outboundFetcher: ((url: String) -> Result<String>)?,
+        outboundFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)?,
         isDirect: Boolean,
         nowMs: Long,
         timeoutMs: Long,
@@ -278,9 +301,10 @@ object EgressIpInspector {
     private suspend fun raceEndpoints(
         endpoints: List<Endpoint>,
         client: OkHttpClient?,
-        outboundFetcher: ((url: String) -> Result<String>)?,
+        outboundFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)?,
         isDirect: Boolean,
         nowMs: Long,
+        timeoutMs: Long,
     ): Result<EgressIpInfo> = coroutineScope {
         val channel = Channel<Result<EgressIpInfo>>(capacity = endpoints.size)
         val jobs = endpoints.map { ep ->
@@ -293,12 +317,14 @@ object EgressIpInspector {
         var lastError: Throwable? = null
         var winner: EgressIpInfo? = null
         try {
-            for (i in endpoints.indices) {
-                val result = channel.receive()
-                result.exceptionOrNull()?.let { lastError = it }
-                val candidate = result.getOrNull() ?: continue
-                winner = candidate
-                break
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                for (i in endpoints.indices) {
+                    val result = channel.receive()
+                    result.exceptionOrNull()?.let { lastError = it }
+                    val candidate = result.getOrNull() ?: continue
+                    winner = candidate
+                    break
+                }
             }
         } finally {
             jobs.forEach { it.cancel() }
@@ -316,7 +342,7 @@ object EgressIpInspector {
     private suspend fun fetchEndpoint(
         ep: Endpoint,
         client: OkHttpClient?,
-        outboundFetcher: ((url: String) -> Result<String>)?,
+        outboundFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)?,
         isDirect: Boolean,
         nowMs: Long,
     ): Result<EgressIpInfo> = suspendCancellableCoroutine { cont ->
@@ -326,14 +352,26 @@ object EgressIpInspector {
                 .header("Accept", "application/json")
                 .build(),
         )
-        cont.invokeOnCancellation { call?.cancel() }
+        val cancelHook = AtomicReference<(() -> Unit)?>(null)
+        val cancelled = AtomicBoolean(false)
+        fun registerCancel(cb: () -> Unit) {
+            cancelHook.set(cb)
+            if (cancelled.get()) {
+                cancelHook.getAndSet(null)?.let { runCatching { it() } }
+            }
+        }
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+            call?.cancel()
+            cancelHook.getAndSet(null)?.let { runCatching { it() } }
+        }
         // DNS and JNI can block until their own I/O timeout. Never hold up the
         // winner while cancelling them or start another probe on timeout.
         Dispatchers.IO.dispatch(cont.context) {
-            if (!cont.isActive) return@dispatch
+            if (!cont.isActive || cancelled.get()) return@dispatch
             cont.resume(runCatching {
                 val body = if (outboundFetcher != null) {
-                    outboundFetcher(ep.url).getOrThrow()
+                    outboundFetcher(ep.url, ::registerCancel).getOrThrow()
                 } else {
                     checkNotNull(call).execute().use { response ->
                         if (!response.isSuccessful) throw IOException("${ep.id}: HTTP ${response.code}")

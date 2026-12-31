@@ -9,9 +9,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +23,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -143,6 +147,7 @@ internal fun filterNodeModeProfiles(
     return sorted to hiddenCount
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProxiesScreen(
     groups: List<ProxyGroupEntity>,
@@ -318,6 +323,12 @@ fun ProxiesScreen(
     val density = LocalDensity.current
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
+    val listBottomPadding = if (searchVisible && imeVisible) {
+        24.dp
+    } else {
+        navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp
+    }
     var headerHeightPx by remember { mutableIntStateOf(0) }
     val showGroupTabBar = if (isPolicyView) groupTabItems.size > 1 else groupTabItems.isNotEmpty()
     val fallbackHeaderTop = statusBarTop + PrismHeaderDefaults.ContentHeight +
@@ -348,6 +359,11 @@ fun ProxiesScreen(
         ) {
             if (groups.isEmpty()) {
                 if (isPolicyView) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (searchVisible) Modifier.imePadding() else Modifier),
+                    ) {
                     PolicyGroupsContent(
                         models = rememberPolicyGroupModels(
                             persistedGroups = policyGroups.filter { it.originGroupId == 0L },
@@ -373,7 +389,7 @@ fun ProxiesScreen(
                         activeGroupTag = primaryPolicyTag,
                         onActiveVisibleChanged = { activeItemVisibleInViewport = it },
                         contentTopPadding = contentTopPadding,
-                        contentBottomPadding = navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp,
+                        contentBottomPadding = listBottomPadding,
                         isEnglish = isEnglish,
                         hideTimeoutNodes = hideTimeoutNodes,
                         onToggleHideTimeoutNodes = onToggleHideTimeoutNodes,
@@ -407,6 +423,7 @@ fun ProxiesScreen(
                         onDeleteProfile = onDeleteProfile,
                         onDirectModeTapHint = onDirectModeTapHint,
                     )
+                    }
                 } else {
                     Box(
                         modifier = Modifier
@@ -440,20 +457,22 @@ fun ProxiesScreen(
                     beyondViewportPageCount = 1,
                     userScrollEnabled = groups.size > 1,
                     key = { page -> groups.getOrNull(page)?.id ?: page.toLong() },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (searchVisible) Modifier.imePadding() else Modifier),
                 ) { page ->
                     val pageGroup = groups.getOrNull(page)
                     val pageGroupId = pageGroup?.id ?: -1L
-                    if (isPolicyView) {
-                        // Only compose the current page at rest. Keep the outgoing
-                        // page through the spring's last few pixels of movement.
-                        val visible by remember(pagerState, page) {
-                            derivedStateOf {
-                                page == pagerState.currentPage || (pagerState.isScrollInProgress &&
-                                    (page == pagerState.settledPage ||
-                                        pagerState.layoutInfo.visiblePagesInfo.any { it.index == page }))
-                            }
+                    // Only compose the current page at rest. Keep the outgoing
+                    // page through the spring's last few pixels of movement.
+                    val visible by remember(pagerState, page) {
+                        derivedStateOf {
+                            page == pagerState.currentPage || (pagerState.isScrollInProgress &&
+                                (page == pagerState.settledPage ||
+                                    pagerState.layoutInfo.visiblePagesInfo.any { it.index == page }))
                         }
+                    }
+                    if (isPolicyView) {
                         if (!visible) return@HorizontalPager
                         val isPageActive = pageGroupId == activeSubGroupId
                         val pageOriginId = remember(pageGroup, policyGroups) {
@@ -493,7 +512,7 @@ fun ProxiesScreen(
                                 }
                             },
                             contentTopPadding = contentTopPadding,
-                            contentBottomPadding = navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp,
+                            contentBottomPadding = listBottomPadding,
                             isEnglish = isEnglish,
                             hideTimeoutNodes = hideTimeoutNodes,
                             onToggleHideTimeoutNodes = onToggleHideTimeoutNodes,
@@ -539,24 +558,28 @@ fun ProxiesScreen(
                             onDirectModeTapHint = onDirectModeTapHint,
                         )
                     } else {
+                    val gridState = rememberLazyGridState()
+                    if (!visible) return@HorizontalPager
                     val pageRawProfiles = remember(profilesByGroup, pageGroup?.id) {
                         if (pageGroup != null) profilesByGroup[pageGroup.id].orEmpty() else emptyList()
                     }
+                    val filterSelectedId = if (hideTimeoutNodes) selectedProfileId else -1L
+                    val filterTestingIds = if (hideTimeoutNodes) testingProfileIds else emptySet()
                     val (displayedProfiles, hiddenTimeoutCount) = remember(
                         pageRawProfiles,
                         searchQuery,
                         sortMode,
                         hideTimeoutNodes,
-                        selectedProfileId,
-                        testingProfileIds,
+                        filterSelectedId,
+                        filterTestingIds,
                     ) {
                         filterNodeModeProfiles(
                             profiles = pageRawProfiles,
                             searchQuery = searchQuery,
                             sortMode = sortMode,
                             hideTimeoutNodes = hideTimeoutNodes,
-                            selectedProfileId = selectedProfileId,
-                            testingProfileIds = testingProfileIds,
+                            selectedProfileId = filterSelectedId,
+                            testingProfileIds = filterTestingIds,
                         )
                     }
                     val showHiddenBanner = hideTimeoutNodes && hiddenTimeoutCount > 0
@@ -566,7 +589,6 @@ fun ProxiesScreen(
                         it.protocolEnum != com.hacrubin.hacbox.data.model.ProxyProtocol.CUSTOM &&
                             it.protocolEnum != com.hacrubin.hacbox.data.model.ProxyProtocol.SHADOWTLS
                     }
-                    val gridState = rememberLazyGridState()
                     var locatedId by remember { mutableStateOf<Long?>(null) }
                     var locatedFlashSeq by remember { mutableIntStateOf(0) }
                     val gridLeadOffset = (if (showHiddenBanner) 1 else 0) + (if (showCard) 1 else 0)
@@ -616,13 +638,27 @@ fun ProxiesScreen(
                     } else {
                         null
                     }
-                    LaunchedEffect(page, pagerState.currentPage, activeGridItemKey, pageGroup?.id, activeSubGroupId, gridState) {
+                    val dockOccludedPx = if (searchVisible && imeVisible) {
+                        0
+                    } else {
+                        with(density) { (navBarBottom + 78.dp).roundToPx() }
+                    }
+                    LaunchedEffect(page, pagerState.currentPage, activeGridItemKey, pageGroup?.id, activeSubGroupId, gridState, dockOccludedPx) {
                         if (page == pagerState.currentPage) {
                             if (pageGroup?.id != activeSubGroupId || activeGridItemKey == null) {
                                 activeItemVisibleInViewport = false
                             } else {
                                 snapshotFlow {
-                                    gridState.layoutInfo.visibleItemsInfo.any { it.key == activeGridItemKey }
+                                    val info = gridState.layoutInfo
+                                    val item = info.visibleItemsInfo.firstOrNull { it.key == activeGridItemKey }
+                                        ?: return@snapshotFlow false
+                                    val visibleBottom = (info.viewportEndOffset - dockOccludedPx).coerceAtLeast(1)
+                                    val itemTop = item.offset.y
+                                    val itemHeight = item.size.height.coerceAtLeast(1)
+                                    val itemBottom = itemTop + itemHeight
+                                    val visibleOverlap = (minOf(itemBottom, visibleBottom) - maxOf(itemTop, 0)).coerceAtLeast(0)
+                                    val minVisible = minOf((itemHeight * 0.65f).toInt(), (visibleBottom * 0.4f).toInt()).coerceAtLeast(1)
+                                    visibleOverlap >= minVisible
                                 }.collect { activeItemVisibleInViewport = it }
                             }
                         }
@@ -690,7 +726,7 @@ fun ProxiesScreen(
                                 start = 16.dp,
                                 end = 16.dp,
                                 top = contentTopPadding,
-                                bottom = navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp,
+                                bottom = listBottomPadding,
                             ),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -702,6 +738,7 @@ fun ProxiesScreen(
                             item(
                                 key = "hidden-timeout-banner-${pageGroup?.id}",
                                 span = { GridItemSpan(maxLineSpan) },
+                                contentType = "timeout_banner",
                             ) {
                                 HiddenTimeoutBanner(
                                     hiddenCount = hiddenTimeoutCount,
@@ -709,9 +746,12 @@ fun ProxiesScreen(
                                 )
                             }
                         }
-                        if (showCard && pageGroup != null) item(key = "smart-${pageGroup.id}") {
+                        if (showCard && pageGroup != null) item(
+                            key = "smart-${pageGroup.id}",
+                            contentType = "smart_card",
+                        ) {
                             SmartNodeCard(
-                                settings = smartMode,
+                                settings = smartMode.effectiveForGroup(pageGroup.id),
                                 active = smartActive,
                                 located = smartActive && locatedId != null,
                                 group = runtimeGroups.firstOrNull { it.type == "smart" && it.tag == "proxy" },
@@ -723,7 +763,17 @@ fun ProxiesScreen(
                                 running = isCoreRunning,
                             )
                         }
-                        items(displayedProfiles, key = { it.id }) { profile ->
+                        items(
+                            items = displayedProfiles,
+                            key = { it.id },
+                            contentType = {
+                                if (it.protocolEnum == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN) {
+                                    "chain_card"
+                                } else {
+                                    "node_card"
+                                }
+                            },
+                        ) { profile ->
                     var menuOpen by remember { mutableStateOf(false) }
                     val isSelected = !smartActive && !isDirectMode && profile.id == selectedProfileId
                     val isTesting = testingProfileIds.contains(profile.id)
@@ -845,27 +895,43 @@ fun ProxiesScreen(
                                     if (isChainProfile) decodeConfig(profile) else null
                                 }
                                 val missingLabel = if (isEnglish) "Missing node" else "已失效节点"
-                                val hasMissingHop = isChainProfile && chainCfg != null && chainCfg.chainHops.any { hop ->
-                                    val t = hop.trim()
-                                    t.startsWith("node:") && t.removePrefix("node:").toLongOrNull()?.let { profileById[it] } == null
-                                }
-                                val chainSubText = if (isChainProfile && chainCfg != null && chainCfg.chainHops.isNotEmpty()) {
-                                    chainCfg.chainHops.joinToString(" → ") { hop ->
-                                        val t = hop.trim()
-                                        when {
-                                            t.startsWith("node:") -> t.removePrefix("node:").toLongOrNull()
-                                                ?.let { profileById[it]?.name }
-                                                ?.let { com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(it, stripGroupEmojis) }
-                                                ?: missingLabel
-                                            t.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
-                                                t.removePrefix("pg:"),
-                                                stripGroupEmojis,
-                                            )
-                                            else -> t
+                                val chainLookupProfiles = if (isChainProfile) profileById else null
+                                val (hasMissingHop, chainSubText) = remember(
+                                    chainCfg,
+                                    chainLookupProfiles,
+                                    stripGroupEmojis,
+                                    missingLabel,
+                                    isChainProfile,
+                                ) {
+                                    if (!isChainProfile || chainCfg == null || chainCfg.chainHops.isEmpty()) {
+                                        false to ""
+                                    } else {
+                                        var missing = false
+                                        val text = chainCfg.chainHops.joinToString(" → ") { hop ->
+                                            val t = hop.trim()
+                                            when {
+                                                t.startsWith("node:") -> {
+                                                    val resolved = t.removePrefix("node:").toLongOrNull()
+                                                        ?.let { chainLookupProfiles?.get(it)?.name }
+                                                    if (resolved == null) {
+                                                        missing = true
+                                                        missingLabel
+                                                    } else {
+                                                        com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
+                                                            resolved,
+                                                            stripGroupEmojis,
+                                                        )
+                                                    }
+                                                }
+                                                t.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
+                                                    t.removePrefix("pg:"),
+                                                    stripGroupEmojis,
+                                                )
+                                                else -> t
+                                            }
                                         }
+                                        missing to text
                                     }
-                                } else {
-                                    ""
                                 }
                                 if (gridColumns == 1) {
                                     val subText = if (isChainProfile) chainSubText else profile.displayAddress()
@@ -1317,31 +1383,30 @@ fun ProxiesScreen(
                     enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.85f, animationSpec = tween(180)),
                     exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.85f, animationSpec = tween(150)),
                 ) {
-                    val locateBg = if (surfaces.isDark) surfaces.block else surfaces.card.copy(alpha = 0.96f)
                     Surface(
                         shape = CircleShape,
-                        color = locateBg,
+                        color = primary,
                         modifier = Modifier
                             .size(46.dp)
                             .shadow(
-                                elevation = if (surfaces.isDark) 8.dp else 10.dp,
+                                elevation = if (surfaces.isDark) 8.dp else 11.dp,
                                 shape = CircleShape,
                                 clip = false,
-                                ambientColor = Color.Black.copy(alpha = 0.05f),
-                                spotColor = Color.Black.copy(alpha = 0.11f),
+                                ambientColor = primary.copy(alpha = 0.24f),
+                                spotColor = primary.copy(alpha = 0.36f),
                             )
                             .clip(CircleShape)
-                            .semantics { contentDescription = strings.locateCurrentNode }
                             .prismPressable(scaleDown = 0.90f) {
                                 HacHaptics.selectTick(view)
                                 onLocateCurrent()
-                            },
+                            }
+                            .semantics { contentDescription = strings.locateCurrentNode },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             HacIcon(
                                 glyph = HacGlyph.Locate,
                                 size = 20.dp,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = onPrimary,
                             )
                         }
                     }

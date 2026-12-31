@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +26,8 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -82,6 +85,7 @@ import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
@@ -134,6 +138,7 @@ internal fun policyRegexesForSave(
  * PrismGroupedCard + PrismDropdownRow (zero segmented tab clutter), labeled PrismTextField,
  * direct Routing Rule binding row, collapsed Advanced options, and white-circle primary Check button.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PolicyGroupEditorScreen(
     initial: PolicyGroupDto,
@@ -310,6 +315,7 @@ fun PolicyGroupEditorScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
 
     val listState = rememberLazyListState()
     val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
@@ -329,12 +335,13 @@ fun PolicyGroupEditorScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
-                    bottom = navBarBottom + 40.dp,
+                    bottom = 32.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {

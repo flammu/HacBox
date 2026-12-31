@@ -211,6 +211,9 @@ func TestCatalogAndRedaction(t *testing.T) {
 	for _, tool := range tools {
 		for _, a := range tool.actions {
 			args := object{"action": a.name}
+			if a.name == "smart-set" {
+				args["enabled"] = true
+			}
 			for _, key := range strings.Fields(a.required) {
 				args[key] = "x"
 				switch key {
@@ -446,5 +449,68 @@ func TestOverrideArgumentsAndEmptyArrays(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatal("privileged patch reached handler")
+	}
+}
+
+func TestManagerReloadKeepsLocalListenerAndEpoch(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	url := "http://" + ln.Addr().String() + "/mcp"
+	_ = ln.Close()
+
+	keys := credentials(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	validAfterReload := make(chan bool, 1)
+	m := New(func(c *Call) (any, error) {
+		entered <- struct{}{}
+		<-release
+		validAfterReload <- c.Valid()
+		return object{"ok": true}, nil
+	})
+	defer m.Close()
+
+	cfg := Config{Android: true, Local: true, LocalPort: port, Permission: "control"}
+	if err := m.Configure(cfg, keys, nil); err != nil {
+		t.Fatal(err)
+	}
+	epochBefore := m.auth.Load().epoch
+	loopBefore := m.loop
+
+	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 3 * time.Second}
+	done := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", url, strings.NewReader(readStatus))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+keys.BearerToken)
+		resp, err := client.Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		defer resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+
+	<-entered
+	// Simulate a core reload with unchanged MCP auth/config (same cfg + keys).
+	if err := m.Configure(cfg, keys, nil); err != nil {
+		t.Fatal(err)
+	}
+	if m.auth.Load().epoch != epochBefore {
+		t.Fatalf("epoch changed across same-auth reload: %d -> %d", epochBefore, m.auth.Load().epoch)
+	}
+	if m.loop != loopBefore {
+		t.Fatal("local listener was torn down across same-auth reload")
+	}
+	close(release)
+	if !<-validAfterReload {
+		t.Fatal("in-flight call invalidated by same-auth reload")
+	}
+	if code := <-done; code != 200 {
+		t.Fatalf("expected HTTP 200 across reload, got %d", code)
 	}
 }

@@ -42,9 +42,10 @@ func (s *Server) agentStatus(snap model.StateSnapshot, scope string) map[string]
 
 func (s *Server) agentDiagnostics(method string, raw json.RawMessage) (any, error) {
 	var p struct {
-		URL, Method, Domain, Server, Outbound, Peer, Keyword string
-		Limit, Offset                                        int
-		FailuresOnly                                         bool
+		URL, Method, Domain, Server, Outbound, Peer, Keyword, Direction string
+		Limit, Offset, DurationSec, Streams                             int
+		Bytes, UploadBytes                                              int64
+		FailuresOnly                                                    bool
 	}
 	if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
 		return nil, agent.ErrInvalid
@@ -65,6 +66,20 @@ func (s *Server) agentDiagnostics(method string, raw json.RawMessage) (any, erro
 			p.Outbound = s.engine.PrimaryTag()
 		}
 		return agentmcp.WebProbe(ctx, inst, p.Outbound, p.URL, p.Method, method == "agent/diag/egress")
+	}
+	if method == "agent/diag/bandwidth" {
+		if p.Outbound == "" {
+			p.Outbound = s.engine.PrimaryTag()
+		}
+		return agentmcp.BandwidthTest(ctx, inst, agentmcp.BandwidthOptions{
+			Outbound:    p.Outbound,
+			Direction:   p.Direction,
+			Bytes:       p.Bytes,
+			UploadBytes: p.UploadBytes,
+			DurationSec: p.DurationSec,
+			Streams:     p.Streams,
+			URL:         p.URL,
+		})
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

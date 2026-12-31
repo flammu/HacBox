@@ -446,10 +446,11 @@ class HacBoxRepository(
                         gid in groups && byId[pid]?.groupId == gid
                     }
                     val preferred = cur.selectedGroupId.takeIf { it in groups } ?: groups.firstOrNull() ?: -1L
-                    val smartFallback = if (cur.smartMode.active) {
+                    val prunedSmart = cur.smartMode.withoutGroupsMissingFrom(groups)
+                    val smartFallback = if (prunedSmart.active) {
                         evaluateSmartCandidatesOrNull(
-                            cur.smartMode,
-                            remaining.filter { it.groupId == cur.smartMode.activeGroupId },
+                            prunedSmart.effectiveForGroup(prunedSmart.activeGroupId),
+                            remaining.filter { it.groupId == prunedSmart.activeGroupId },
                         )?.firstOrNull()
                     } else null
                     val selected = byId[cur.selectedProfileId]
@@ -459,9 +460,9 @@ class HacBoxRepository(
                     val groupId = selected?.groupId ?: preferred
                     val nextSettings = cur.copy(
                         selectedProfileId = selected?.id ?: -1L,
-                        smartMode = if (cur.smartMode.active && (smartFallback == null || groupId != cur.smartMode.activeGroupId)) {
-                            cur.smartMode.deselect()
-                        } else cur.smartMode,
+                        smartMode = if (prunedSmart.active && (smartFallback == null || groupId != prunedSmart.activeGroupId)) {
+                            prunedSmart.deselect()
+                        } else prunedSmart,
                         selectedGroupId = groupId,
                         lastProfileByGroup = if (selected == null) remembered else remembered + (groupId to selected.id),
                         expandedProfileGroupIds = cur.expandedProfileGroupIds.intersect(groups),
@@ -1161,6 +1162,12 @@ class HacBoxRepository(
                     ),
                 ) { "No supported proxy nodes or policy groups found" }
                 selectFirstIfNeeded(summary.groupId)
+                if (summary.groupCount > 0) {
+                    settings.update { cur ->
+                        if (cur.policyGroupsEnabled || cur.smartMode.active) cur
+                        else cur.copy(policyGroupsEnabled = true)
+                    }
+                }
                 return@runCatching summary
             }
 
@@ -1389,6 +1396,12 @@ class HacBoxRepository(
                     )
                     if (summary != null) {
                         selectFirstIfNeeded(summary.groupId)
+                        if (summary.groupCount > 0) {
+                            settings.update { cur ->
+                                if (cur.policyGroupsEnabled || cur.smartMode.active) cur
+                                else cur.copy(policyGroupsEnabled = true)
+                            }
+                        }
                         resolvedName to summary.nodeCount
                     } else {
                         require(fetched.parsed.isNotEmpty())
@@ -1413,6 +1426,8 @@ class HacBoxRepository(
     data class RefreshOutcome(
         val nodeCount: Int,
         val activeOutboundChanged: Boolean,
+        val policyGroupCount: Int = 0,
+        val autoEnabledPolicyGroups: Boolean = false,
     )
 
     suspend fun refreshSubscription(group: ProxyGroupEntity): Result<Int> =
@@ -1421,6 +1436,7 @@ class HacBoxRepository(
     suspend fun refreshSubscriptionDetailed(
         group: ProxyGroupEntity,
         beforeCommit: () -> Unit = {},
+        autoEnablePolicyGroups: Boolean = false,
         beforeChange: suspend () -> Unit = {},
     ): Result<RefreshOutcome> =
         withContext(Dispatchers.IO) {
@@ -1490,6 +1506,7 @@ class HacBoxRepository(
                             ?: curSettings.selectedGroupId
 
                         var insertedCount = 0
+                        var insertedPolicyGroups = 0
                         var updatedProfiles: List<ProxyProfileEntity> = emptyList()
                         var activeChainOrDetourAffected = false
                         var appliedFullConfig = false
@@ -1531,6 +1548,7 @@ class HacBoxRepository(
                                     fullConfigArtifactsChanged = fullRes.artifactsChanged
                                     oldGroupIdSet = fullRes.oldGroupIdSet
                                     insertedCount = fullRes.nodeCount
+                                    insertedPolicyGroups = fullRes.groupCount
                                     updatedProfiles = db.profileDao().getByGroup(verifiedGroup.id)
                                     activeChainOrDetourAffected = fullRes.activeChainOrDetourAffected
                                     profileIdRemap = fullRes.profileIdRemap
@@ -1645,6 +1663,22 @@ class HacBoxRepository(
                                 lastUpdatedMs = System.currentTimeMillis(),
                             ),
                         )
+                        val effectivePolicyGroupCount = if (appliedFullConfig) {
+                            maxOf(insertedPolicyGroups, db.policyGroupDao().getByOriginGroup(verifiedGroup.id).size)
+                        } else {
+                            0
+                        }
+                        var autoEnabledPolicy = false
+                        if (autoEnablePolicyGroups && effectivePolicyGroupCount > 0 && !curSettings.policyGroupsEnabled) {
+                            settings.update { cur ->
+                                if (cur.policyGroupsEnabled || cur.smartMode.active) {
+                                    cur
+                                } else {
+                                    autoEnabledPolicy = true
+                                    cur.copy(policyGroupsEnabled = true)
+                                }
+                            }
+                        }
                         val activeChanged = shouldReloadAfterSubscriptionRefresh(
                             settings = curSettings,
                             refreshedGroupId = currentGroup.id,
@@ -1659,10 +1693,12 @@ class HacBoxRepository(
                             activePolicyGroups = preRemapScope.activePolicyGroups,
                             activeRoutingRules = preRemapScope.activeRoutingRules,
                             activeFinalOutbound = preRemapScope.activeFinalOutbound,
-                        )
+                        ) || autoEnabledPolicy
                         RefreshOutcome(
                             nodeCount = insertedCount,
                             activeOutboundChanged = activeChanged,
+                            policyGroupCount = effectivePolicyGroupCount,
+                            autoEnabledPolicyGroups = autoEnabledPolicy,
                         )
                     }
                 }
@@ -2660,7 +2696,7 @@ class HacBoxRepository(
         getAllProfiles().map { p ->
             onProfile?.invoke(p)
             TopologyProfileInputDto(p.id, p.groupId, p.name, p.protocol, decodeConfig(p), p.orderIndex,
-                ownedPolicyOnly = p.groupId in scoped)
+                ownedPolicyOnly = p.groupId in scoped, latencyMs = p.latencyMs)
         }
     }
 
@@ -4273,16 +4309,16 @@ class HacBoxRepository(
         }
 
         private val INFO_NODE_KEYWORDS = listOf(
-            "剩余流量", "套餐到期", "过期时间", "到期时间", "重置流量",
-            "官网", "网址", "防失联", "最新地址", "公告", "群组",
-            "traffic", "expire", "remaining",
+            "剩余流量", "过期时间", "套餐到期", "到期时间", "距离下次重置", "重置流量",
+            "官网", "网址", "最新地址", "备用地址", "防失联", "客服", "续费", "公告", "群组",
+            "traffic", "expire", "remaining", "reset day", "official",
         )
         private val LOOPBACK_HOSTS = setOf("127.0.0.1", "0.0.0.0", "::1", "localhost", "example.com")
 
         fun isLikelyInfoNode(profile: ProxyProfileEntity): Boolean {
-            val host = profile.server.trim().lowercase()
+            val host = profile.server.trim().lowercase().trim('[', ']')
             if (host in LOOPBACK_HOSTS) return true
-            val name = profile.name.lowercase()
+            val name = profile.name.trim().lowercase()
             return INFO_NODE_KEYWORDS.any { name.contains(it) }
         }
 

@@ -21,7 +21,7 @@ var (
 
 func AllowedSetting(key string) bool {
 	switch key {
-	case "localDnsDomainSuffixes", "bypassLanCidrs", "mixedPort", "tunMtu", "urlTestConcurrency", "systemProxyEnabled", "tunEnabled", "winBridgeEnabled", "allowLan", "strictRoute", "sniffEnabled", "resolveDestination", "bypassLan", "bypassLanInCore", "enableDnsRouting", "enableFakeDns", "perAppEnabled", "policyGroupsEnabled", "ipv6Mode", "tunStack", "ruleSetSource", "remoteDns", "directDns", "remoteDnsStrategy", "directDnsStrategy", "serverDomainStrategy", "tailscaleDetourMode", "tailscaleAcceptRoutes", "tailscaleExitNodeAllowLanAccess":
+	case "localDnsDomainSuffixes", "bypassLanCidrs", "mixedPort", "tunMtu", "urlTestConcurrency", "systemProxyEnabled", "tunEnabled", "winBridgeEnabled", "allowLan", "strictRoute", "sniffEnabled", "resolveDestination", "bypassLan", "bypassLanInCore", "enableDnsRouting", "enableFakeDns", "perAppEnabled", "policyGroupsEnabled", "ipv6Mode", "tunStack", "ruleSetSource", "coreLogLevel", "remoteDns", "directDns", "remoteDnsStrategy", "directDnsStrategy", "serverDomainStrategy", "tailscaleDetourMode", "tailscaleAcceptRoutes", "tailscaleExitNodeAllowLanAccess":
 		return true
 	}
 	return false
@@ -133,6 +133,13 @@ func PatchSettings(current model.AppSettings, patch map[string]json.RawMessage) 
 	}
 	if patch["ruleSetSource"] != nil && !slices.Contains([]string{"JSDELIVR_FIRST", "GITHUB_FIRST"}, next.RuleSetSource) {
 		return current, ErrConfig
+	}
+	if patch["coreLogLevel"] != nil {
+		rawLevel := strings.ToLower(strings.TrimSpace(next.CoreLogLevel))
+		if !slices.Contains([]string{"disabled", "silent", "none", "off", "error", "warn", "warning", "info", "debug"}, rawLevel) {
+			return current, ErrConfig
+		}
+		next.CoreLogLevel = model.NormalizeCoreLogLevel(rawLevel)
 	}
 	for k, v := range map[string]string{"remoteDns": next.RemoteDns, "directDns": next.DirectDns} {
 		if patch[k] != nil {

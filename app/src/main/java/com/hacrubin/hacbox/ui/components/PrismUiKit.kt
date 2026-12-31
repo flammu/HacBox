@@ -19,6 +19,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -28,7 +29,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -40,17 +40,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,6 +75,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,6 +120,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.ExperimentalHazeApi
 import dev.chrisbanes.haze.HazeInputScale
@@ -177,6 +181,16 @@ object HacHaptics {
             HapticFeedbackConstants.CLOCK_TICK
         }
         view.performHapticFeedback(fallback)
+    }
+
+    /** Whisper-light micro-tick tailored for compact bottom sheets (no heavy edge thud). */
+    fun sheetOverscrollTick(view: View) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+        } else {
+            HapticFeedbackConstants.CLOCK_TICK
+        }
+        view.performHapticFeedback(code)
     }
 }
 
@@ -1185,7 +1199,61 @@ fun <T> PrismSegmentedControl(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+/**
+ * Native single-stage `BringIntoViewSpec` for Compose `ContentInViewNode` (`LazyColumn` /
+ * `verticalScroll`):
+ * - While the keyboard is closed (`imeShrink == 0`), behaves identically to Compose's default
+ *   spec so tapping a field near the bottom never pre-jumps before the keyboard rises.
+ * - As the soft keyboard animates up (`WindowInsets.ime`), smoothly ramps a 30dp bottom
+ *   clearance buffer (covering `PrismTextField`'s 12dp inner pill padding + 18dp breathing room)
+ *   so Compose's native `ContentInViewNode` glides the entire rounded input pill cleanly above
+ *   the keyboard in ONE continuous 120Hz motion — zero delayed second-stage jump.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun rememberPrismBringIntoViewSpec(): BringIntoViewSpec {
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val maxBottomBufferPx = with(density) { 30.dp.toPx() }
+    val imeRampPx = with(density) { 40.dp.toPx() }
+    return remember(view, maxBottomBufferPx, imeRampPx) {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(
+                offset: Float,
+                size: Float,
+                containerSize: Float,
+            ): Float {
+                val rootHeight = view.height.takeIf { it > 0 }?.toFloat() ?: containerSize
+                val navBottom = ViewCompat.getRootWindowInsets(view)
+                    ?.getInsets(WindowInsetsCompat.Type.navigationBars())
+                    ?.bottom
+                    ?.toFloat() ?: 0f
+                val imeShrink = (rootHeight - navBottom - containerSize).coerceAtLeast(0f)
+                val imeFactor = (imeShrink / imeRampPx).coerceIn(0f, 1f)
+                val bottomBuffer = maxBottomBufferPx * imeFactor
+                val effectiveContainer = (containerSize - bottomBuffer).coerceAtLeast(size)
+                val leadingEdge = offset
+                val trailingEdge = offset + size
+                return when {
+                    leadingEdge >= 0f && trailingEdge <= effectiveContainer -> 0f
+                    leadingEdge < 0f && trailingEdge > effectiveContainer -> 0f
+                    abs(leadingEdge) < abs(trailingEdge - effectiveContainer) -> leadingEdge
+                    else -> trailingEdge - effectiveContainer
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Monotonic bottom inset padding combining soft keyboard (`ime`) and gesture navigation bar
+ * (`navigationBars`) so `LazyColumn` viewports transition smoothly without a 1-frame snap when
+ * `WindowInsets.isImeVisible` flips.
+ */
+@Composable
+fun Modifier.prismImeAndNavPadding(): Modifier =
+    this.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+
 @Composable
 fun PrismTextField(
     value: String,
@@ -1206,23 +1274,13 @@ fun PrismTextField(
     val surfaces = LocalPrismSurfaces.current
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    val imeVisible = WindowInsets.isImeVisible
     val borderColor by animateColorAsState(
         targetValue = if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
         animationSpec = tween(160),
         label = "inputBorder",
     )
 
-    // Trigger bringIntoView only when IME opens on a focused field (never per-pixel during IME hide/swipe-back).
-    LaunchedEffect(focused, imeVisible) {
-        if (focused && imeVisible) {
-            delay(80L)
-            runCatching { bringIntoViewRequester.bringIntoView() }
-        }
-    }
-
-    Column(modifier = modifier.bringIntoViewRequester(bringIntoViewRequester)) {
+    Column(modifier = modifier) {
         if (!label.isNullOrBlank()) {
             Text(
                 text = label,
@@ -1294,7 +1352,6 @@ fun PrismTextField(
  * Seamless inset text field designed to sit inside a Prism grouped card (`surfaces.block` / `surfaces.card`)
  * separated by hairline dividers — matches native Prism dropdown/switch rows with zero nested box clutter.
  */
-@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun PrismGroupedTextFieldRow(
     value: String,
@@ -1310,8 +1367,6 @@ fun PrismGroupedTextFieldRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    val imeVisible = WindowInsets.isImeVisible
     val labelColor by animateColorAsState(
         targetValue = if (focused) {
             MaterialTheme.colorScheme.primary
@@ -1322,17 +1377,9 @@ fun PrismGroupedTextFieldRow(
         label = "groupedInputLabel",
     )
 
-    LaunchedEffect(focused, imeVisible) {
-        if (focused && imeVisible) {
-            delay(80L)
-            runCatching { bringIntoViewRequester.bringIntoView() }
-        }
-    }
-
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .bringIntoViewRequester(bringIntoViewRequester)
             .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
         Text(

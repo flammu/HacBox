@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,6 +25,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,13 +49,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hacrubin.hacbox.data.model.CoreLogEntry
+import com.hacrubin.hacbox.data.model.normalizeCoreLogLevel
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.HacGlyph
+import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMotion
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
 import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
+import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
@@ -66,6 +72,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun LogsScreen(
     logsFlow: StateFlow<List<CoreLogEntry>>,
+    coreLogLevel: String = "info",
+    onEnableCoreLogs: (() -> Unit)? = null,
     onAttachLogs: () -> Unit = {},
     onDetachLogs: () -> Unit = {},
     onClearLogs: () -> Unit,
@@ -76,6 +84,7 @@ fun LogsScreen(
     val surfaces = LocalPrismSurfaces.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val isLoggingDisabled = normalizeCoreLogLevel(coreLogLevel) == "disabled"
     val levels = remember { listOf("ALL", "ERROR", "WARN", "INFO", "DEBUG") }
     val pagerState = rememberPagerState(
         initialPage = 0,
@@ -85,8 +94,12 @@ fun LogsScreen(
 
     // Hydrate from Go's O(1) ring buffer & subscribe immediately while foregrounded
     // without blocking initial display on the 460ms page settle delay.
-    var logs by remember { mutableStateOf(logsFlow.value) }
-    LaunchedEffect(logsFlow, lifecycleOwner) {
+    var logs by remember { mutableStateOf(if (isLoggingDisabled) emptyList() else logsFlow.value) }
+    LaunchedEffect(logsFlow, lifecycleOwner, isLoggingDisabled) {
+        if (isLoggingDisabled) {
+            logs = emptyList()
+            return@LaunchedEffect
+        }
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             onAttachLogs()
             try {
@@ -132,6 +145,73 @@ fun LogsScreen(
                 .background(surfaces.page)
                 .hazeSource(state = headerHazeState),
         ) {
+            if (isLoggingDisabled) {
+                LaunchedEffect(Unit) { headerNeedsBlur = false }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = 20.dp,
+                            end = 20.dp,
+                            top = contentTopPadding,
+                            bottom = navBarBottom + 32.dp,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PrismGroupedCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 22.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(surfaces.block),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                HacIcon(
+                                    glyph = HacGlyph.Logs,
+                                    size = 20.dp,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = strings.coreLogsDisabledTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = strings.coreLogsDisabledHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (onEnableCoreLogs != null) {
+                                Spacer(Modifier.height(4.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .prismPressable(onClick = onEnableCoreLogs),
+                                ) {
+                                    Text(
+                                        text = strings.coreLogsEnableBtn,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             HorizontalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
@@ -233,10 +313,11 @@ fun LogsScreen(
                     }
                 }
             }
+            }
         }
 
         PrismSecondaryHeader(
-            title = "${strings.coreLogsPageTitle} ($activeCount)",
+            title = if (isLoggingDisabled) strings.coreLogsPageTitle else "${strings.coreLogsPageTitle} ($activeCount)",
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
             onBack = onBack,
@@ -246,42 +327,80 @@ fun LogsScreen(
                 PrismTopIconButton(
                     glyph = HacGlyph.Copy,
                     contentDescription = null,
-                    enabled = logs.isNotEmpty(),
+                    enabled = !isLoggingDisabled && activeCount > 0,
                     onClick = {
-                        val dump = logs.joinToString("\n") {
-                            "[${FormatUtils.formatTime(it.timestampMs)}] [${it.levelTag}] ${it.message}"
+                        val filtered = logsByLevel[selectedLevel].orEmpty()
+                        if (filtered.isNotEmpty()) {
+                            onCopyLogs(formatLogsForClipboard(filtered))
                         }
-                        onCopyLogs(dump)
                     },
                 )
                 PrismTopIconButton(
                     glyph = HacGlyph.Delete,
                     contentDescription = null,
-                    enabled = logs.isNotEmpty(),
+                    enabled = !isLoggingDisabled && logs.isNotEmpty(),
                     onClick = onClearLogs,
                 )
             },
-            subHeader = {
-                PrismSegmentedControl(
-                    options = levels,
-                    selected = selectedLevel,
-                    labelOf = { if (it == "ALL") strings.levelAll else it },
-                    onSelect = { level ->
-                        val target = levels.indexOf(level).coerceAtLeast(0)
-                        scope.launch {
-                            pagerState.animateScrollToPage(
-                                page = target,
-                                animationSpec = spring(dampingRatio = 0.90f, stiffness = 420f),
-                            )
-                        }
-                    },
-                    trackColor = if (surfaces.isDark) surfaces.block else surfaces.inset,
-                    pagePositionProvider = {
-                        pagerState.currentPage + pagerState.currentPageOffsetFraction
-                    },
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                )
+            subHeader = if (isLoggingDisabled) null else {
+                {
+                    PrismSegmentedControl(
+                        options = levels,
+                        selected = selectedLevel,
+                        labelOf = { if (it == "ALL") strings.levelAll else it },
+                        onSelect = { level ->
+                            val target = levels.indexOf(level).coerceAtLeast(0)
+                            scope.launch {
+                                pagerState.animateScrollToPage(
+                                    page = target,
+                                    animationSpec = spring(dampingRatio = 0.90f, stiffness = 420f),
+                                )
+                            }
+                        },
+                        trackColor = if (surfaces.isDark) surfaces.block else surfaces.inset,
+                        pagePositionProvider = {
+                            pagerState.currentPage + pagerState.currentPageOffsetFraction
+                        },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
             },
         )
     }
+}
+
+internal const val MAX_CLIPBOARD_LOGS_UTF8_BYTES = 200_000
+
+/**
+ * Formats the currently visible filtered log tab (already ordered newest-first) for clipboard
+ * export, keeping the newest entries at the top and capping payload size safely below Android's
+ * Binder IPC transaction limit so pasting always reveals the latest logs.
+ */
+internal fun formatLogsForClipboard(
+    entriesNewestFirst: List<CoreLogEntry>,
+    maxBytes: Int = MAX_CLIPBOARD_LOGS_UTF8_BYTES,
+): String {
+    if (entriesNewestFirst.isEmpty() || maxBytes <= 0) return ""
+    val out = StringBuilder()
+    var usedBytes = 0
+    for ((index, entry) in entriesNewestFirst.withIndex()) {
+        val line = "[${FormatUtils.formatTime(entry.timestampMs)}] [${entry.levelTag}] ${entry.message}"
+        val bytes = line.encodeToByteArray()
+        val separator = if (index == 0) 0 else 1
+        if (usedBytes + separator + bytes.size > maxBytes) {
+            if (index == 0) {
+                // Back up to a UTF-8 boundary before decoding a partial first entry.
+                var end = maxBytes
+                while (end > 0 && (bytes[end].toInt() and 0xc0) == 0x80) end--
+                return bytes.decodeToString(endIndex = end)
+            }
+            val note = "\n... (${entriesNewestFirst.size - index} older entries omitted)"
+            if (usedBytes + note.encodeToByteArray().size <= maxBytes) out.append(note)
+            break
+        }
+        if (index > 0) out.append('\n')
+        out.append(line)
+        usedBytes += separator + bytes.size
+    }
+    return out.toString()
 }

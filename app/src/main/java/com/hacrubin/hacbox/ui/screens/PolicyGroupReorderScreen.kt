@@ -38,7 +38,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -101,9 +100,10 @@ fun PolicyGroupReorderScreen(
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var lastDragPointerY by remember { mutableFloatStateOf(0f) }
     var listCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val itemHeights = remember { mutableStateMapOf<Long, Float>() }
-    val rowTopY = remember { mutableStateMapOf<Long, Float>() }
-    val handleCoords = remember { mutableStateMapOf<Long, LayoutCoordinates>() }
+    val itemHeights = remember { HashMap<Long, Float>() }
+    val rowTopY = remember { HashMap<Long, Float>() }
+    val handleCoords = remember { HashMap<Long, LayoutCoordinates>() }
+    val rowShape = remember { RoundedCornerShape(14.dp) }
     val handleLeftSlopPx = with(density) { 2.dp.toPx() }
     val handleRightSlopPx = with(density) { 12.dp.toPx() }
     val handleVertSlopPx = with(density) { 8.dp.toPx() }
@@ -332,7 +332,6 @@ fun PolicyGroupReorderScreen(
                             }
                             val isDragging = draggedId == group.id
                             val rowBg = if (isDragging) surfaces.block else Color.Transparent
-                            val rowShape = RoundedCornerShape(14.dp)
 
                             Row(
                                 modifier = Modifier

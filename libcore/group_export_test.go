@@ -162,4 +162,19 @@ func TestSmartCandidateIDsMobileBridge(t *testing.T) {
 	if err != nil || ids != "[]" {
 		t.Fatalf("empty result must be a JSON array: %q %v", ids, err)
 	}
+	// Regression: an active group override embedded in the payload must never
+	// overwrite the caller-resolved top-level filter or mask an invalid regex.
+	ids, err = SmartCandidateIDsJSON(
+		`{"activeGroupId":1,"includeRegex":"^HK","groupOverrides":{"1":{"includeRegex":"^US"}}}`,
+		nodes,
+	)
+	if err != nil || ids != "[6]" {
+		t.Fatalf("activeGroupId override leaked into resolved filter: %q %v", ids, err)
+	}
+	if _, err := SmartCandidateIDsJSON(
+		`{"activeGroupId":1,"includeRegex":"[","groupOverrides":{"1":{"includeRegex":"^US"}}}`,
+		"[]",
+	); err == nil {
+		t.Fatal("invalid top-level regex masked by activeGroupId override")
+	}
 }

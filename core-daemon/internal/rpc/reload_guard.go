@@ -304,7 +304,7 @@ func (s *Server) deletedProfilesAffectRunningCoreLocked(
 		if prevSt.SmartMode.Active != nextSt.SmartMode.Active || prevSt.SmartMode.ActiveGroupID != nextSt.SmartMode.ActiveGroupID {
 			return true, nil, nil
 		}
-		eligible, err := nextSt.SmartMode.CandidateFilter()
+		eligible, err := nextSt.SmartMode.EffectiveForGroup(nextSt.SmartMode.ActiveGroupID).CandidateFilter()
 		if err != nil {
 			return true, nil, nil
 		}

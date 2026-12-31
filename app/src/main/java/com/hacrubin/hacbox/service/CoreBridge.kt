@@ -17,6 +17,7 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
 import com.hacrubin.hacbox.data.model.TopologyCompileResultDto
 import com.hacrubin.hacbox.libcore.AndroidPlatform
+import com.hacrubin.hacbox.libcore.CancelHandle
 import com.hacrubin.hacbox.libcore.Libcore
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -71,6 +72,9 @@ object CoreBridge {
 
     @Volatile
     private var desiredLogStreamEnabled = false
+
+    @Volatile
+    private var desiredScreenInteractive = true
 
     @Volatile
     internal var preInitLogListener: ((level: Int, message: String) -> Unit)? = null
@@ -212,6 +216,9 @@ object CoreBridge {
                     if (desiredLogStreamEnabled) {
                         runCatching { Libcore.setLogStreamEnabled(true) }
                     }
+                    if (!desiredScreenInteractive) {
+                        runCatching { Libcore.setScreenInteractive(false) }
+                    }
                 },
             )
         }
@@ -272,6 +279,15 @@ object CoreBridge {
         RemoteMcp.stopped()
         if (!libcoreInitialized) return@runCatching
         Libcore.stop()
+    }
+
+    /**
+     * Stops sing-box for an immediate reload while keeping the local 127.0.0.1 MCP listener
+     * alive so on-device MCP clients (e.g. Muse) do not drop connections during rule edits.
+     */
+    fun stopForReload(): Result<Unit> = runCatching {
+        if (!libcoreInitialized) return@runCatching
+        Libcore.stopForReload()
     }
 
     fun isRunning(): Boolean {
@@ -361,6 +377,12 @@ object CoreBridge {
         runCatching { Libcore.setEagerConnectionOwnerLookup(enabled) }
     }
 
+    fun setScreenInteractive(active: Boolean) {
+        desiredScreenInteractive = active
+        if (!libcoreInitialized) return
+        runCatching { Libcore.setScreenInteractive(active) }
+    }
+
     fun appendLog(level: Int, message: String) {
         appendLogInternal(level, message)
     }
@@ -402,10 +424,15 @@ object CoreBridge {
         return true
     }
 
+    internal fun decodeStatsJson(raw: String): CoreStatsSnapshot =
+        runCatching {
+            json.decodeFromString<CoreStatsSnapshot>(raw)
+        }.getOrDefault(CoreStatsSnapshot())
+
     fun getStats(): CoreStatsSnapshot {
         if (!libcoreInitialized) return CoreStatsSnapshot()
         return runCatching {
-            json.decodeFromString<CoreStatsSnapshot>(Libcore.getStatsJson())
+            decodeStatsJson(Libcore.getStatsJson())
         }.getOrDefault(CoreStatsSnapshot())
     }
 
@@ -435,10 +462,15 @@ object CoreBridge {
         Libcore.logoutTailscale()
     }
 
+    internal fun decodeConnectionsJson(raw: String): List<ActiveConnection> =
+        runCatching {
+            json.decodeFromString<List<ActiveConnection>>(raw)
+        }.getOrDefault(emptyList())
+
     fun getConnections(): List<ActiveConnection> {
         if (!libcoreInitialized) return emptyList()
         return runCatching {
-            json.decodeFromString<List<ActiveConnection>>(Libcore.getConnectionsJson())
+            decodeConnectionsJson(Libcore.getConnectionsJson())
         }.getOrDefault(emptyList())
     }
 
@@ -571,8 +603,9 @@ object CoreBridge {
         profiles: List<ProxyProfileEntity>,
     ): List<ProxyProfileEntity> {
         ensureInitialized()
+        val flat = mode.copy(activeGroupId = 0L, groupOverrides = emptyMap())
         val nodes = profiles.map { SmartCandidate(it.id, it.name, it.protocol) }
-        val ids = Libcore.smartCandidateIDsJSON(json.encodeToString(mode), json.encodeToString(nodes))
+        val ids = Libcore.smartCandidateIDsJSON(json.encodeToString(flat), json.encodeToString(nodes))
         val eligible = json.decodeFromString<Set<Long>>(ids)
         return profiles.filter { it.id in eligible }
     }
@@ -791,6 +824,11 @@ object CoreBridge {
         return runCatching { Libcore.isOutboundDirect(outboundTag) }.getOrDefault(false)
     }
 
+    fun newCancelHandle(): CancelHandle? {
+        if (!libcoreInitialized) return null
+        return runCatching { Libcore.newCancelHandle() }.getOrNull()
+    }
+
     fun httpGetViaOutbound(
         outboundTag: String,
         url: String,
@@ -798,5 +836,27 @@ object CoreBridge {
     ): Result<String> = runCatching {
         ensureInitialized()
         Libcore.httpGetViaOutbound(outboundTag, url, timeoutMs)
+    }
+
+    fun httpGetViaOutboundWithHandle(
+        handle: CancelHandle?,
+        outboundTag: String,
+        url: String,
+        timeoutMs: Int = 5000,
+    ): Result<String> = runCatching {
+        ensureInitialized()
+        Libcore.httpGetViaOutboundWithHandle(handle, outboundTag, url, timeoutMs)
+    }
+
+    fun httpGetViaOutboundCancellable(
+        outboundTag: String,
+        url: String,
+        timeoutMs: Int = 5000,
+        registerCancel: (() -> Unit) -> Unit,
+    ): Result<String> = runCatching {
+        ensureInitialized()
+        val handle = Libcore.newCancelHandle()
+        registerCancel { runCatching { handle.cancel() } }
+        Libcore.httpGetViaOutboundWithHandle(handle, outboundTag, url, timeoutMs)
     }
 }

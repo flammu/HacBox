@@ -7,6 +7,7 @@ import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.ServiceMode
+import com.hacrubin.hacbox.data.model.normalizeCoreLogLevel
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
@@ -58,6 +59,18 @@ internal fun JsonArrayBuilder.addRuleSetDefinition(tag: String, path: String?) {
  */
 object SingBoxConfigBuilder {
     private val prettyJson = Json { prettyPrint = true }
+
+    private fun JsonObjectBuilder.putCoreLogObject(settings: AppSettings) {
+        val level = normalizeCoreLogLevel(settings.coreLogLevel)
+        putJsonObject("log") {
+            if (level == "disabled") {
+                put("disabled", true)
+            } else {
+                put("level", level)
+                put("timestamp", false)
+            }
+        }
+    }
 
     fun effectiveTunIpv6Enabled(
         mode: com.hacrubin.hacbox.data.model.Ipv6Mode,
@@ -163,10 +176,7 @@ object SingBoxConfigBuilder {
         val serverStrat = settings.serverDomainStrategy.singBoxValue
 
         val root = buildJsonObject {
-            putJsonObject("log") {
-                put("level", "info")
-                put("timestamp", false)
-            }
+            putCoreLogObject(settings)
 
             // Persist FakeIP & RDRC mappings in cache.db so reconnects keep active FakeIP domains,
             // but leave store_dns disabled to avoid per-query bbolt fdatasync flash writes on mobile
@@ -1980,10 +1990,7 @@ object SingBoxConfigBuilder {
         }
 
         val root = buildJsonObject {
-            putJsonObject("log") {
-                put("level", "info")
-                put("timestamp", false)
-            }
+            putCoreLogObject(settings)
 
             // Always keep store_dns=false on Android to avoid per-query bbolt fdatasync flash writes.
             if (useFakeIp || compiled.multiGroupMode) {

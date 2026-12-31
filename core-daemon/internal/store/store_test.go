@@ -141,7 +141,7 @@ func TestOpenDefaultsAutoCheckUpdateTrueForLegacyStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Settings().SmartMode != model.DefaultAppSettings().SmartMode {
+	if !s.Settings().SmartMode.Equal(model.DefaultAppSettings().SmartMode) {
 		t.Fatal("legacy state must receive the same Smart defaults as a fresh installation")
 	}
 	if !s.Settings().AutoCheckUpdate {

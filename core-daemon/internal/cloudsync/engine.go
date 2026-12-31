@@ -3554,10 +3554,11 @@ func reconcileSelectedSettings(
 	newGroups []model.ProxyGroup,
 	newProfiles []model.ProxyProfile,
 ) {
+	dst.SmartMode = dst.SmartMode.RemapGroups(groupRec.remapOriginGroupID)
 	if smart := &dst.SmartMode; smart.Active {
 		mapped, ok := groupRec.remapOriginGroupID(smart.ActiveGroupID)
 		smart.Active, smart.ActiveGroupID = false, 0
-		eligible, err := smart.CandidateFilter()
+		eligible, err := smart.EffectiveForGroup(mapped).CandidateFilter()
 		if ok && err == nil {
 			for _, p := range newProfiles {
 				if p.ID > 0 && p.GroupID == mapped && eligible(p.Name, string(p.Protocol)) {

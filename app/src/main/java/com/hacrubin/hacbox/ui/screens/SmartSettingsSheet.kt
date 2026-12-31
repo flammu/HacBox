@@ -3,6 +3,7 @@ package com.hacrubin.hacbox.ui.screens
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,10 +54,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.model.OutboundGroupSnapshot
+import com.hacrubin.hacbox.data.model.SmartGroupConfig
 import com.hacrubin.hacbox.data.model.SmartModeSettings
+import com.hacrubin.hacbox.ui.components.CountryFlagIcon
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismBottomSheet
 import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDialogActionMode
 import com.hacrubin.hacbox.ui.components.PrismDropdownRow
@@ -64,16 +69,20 @@ import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
+import com.hacrubin.hacbox.ui.components.PrismOverscrollStyle
 import com.hacrubin.hacbox.ui.components.PrismPopoverMenu
+import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.QuietLatencyText
+import com.hacrubin.hacbox.ui.components.inferCountryCodeFromNodeName
 import com.hacrubin.hacbox.ui.components.neutralizeRegionFlagsForDisplay
 import com.hacrubin.hacbox.ui.components.prismCombinedPressable
 import com.hacrubin.hacbox.ui.components.prismPressable
+import com.hacrubin.hacbox.ui.components.prismRowClickable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.HacBoxStrings
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
@@ -331,6 +340,9 @@ private data class SmartFieldEditor(
 @Composable
 fun SmartSettingsScreen(
     initial: SmartModeSettings,
+    targetGroupId: Long = 0L,
+    targetGroupName: String = "",
+    groupProfiles: List<ProxyProfileEntity> = emptyList(),
     isSmartActiveAndRunning: Boolean,
     onSave: (SmartModeSettings) -> Unit,
     onProbeNow: (onFinished: () -> Unit) -> Unit,
@@ -342,14 +354,19 @@ fun SmartSettingsScreen(
     val view = LocalView.current
     val primary = MaterialTheme.colorScheme.primary
 
-    var draft by remember(initial) { mutableStateOf(initial) }
+    var draftEnabled by remember(initial, targetGroupId) { mutableStateOf(initial.enabled) }
+    var draft by remember(initial, targetGroupId) {
+        val base = initial.effectiveGroupConfig(targetGroupId)
+        mutableStateOf(if (base.probeIntervalSec < 60) base.copy(probeIntervalSec = 60) else base)
+    }
     var strategyMenuOpen by remember { mutableStateOf(false) }
     var activeEditor by remember { mutableStateOf<SmartFieldEditor?>(null) }
+    var showExcludedPicker by remember { mutableStateOf(false) }
     var probingNow by remember { mutableStateOf(false) }
     var resettingNow by remember { mutableStateOf(false) }
 
-    val canSave = !draft.enabled || (
-        draft.probeIntervalSec >= 15 &&
+    val canSave = !draftEnabled || (
+        draft.probeIntervalSec >= 60 &&
             (!draft.stickySession || draft.stickyTtlSec > 0) &&
             (draft.strategy != "custom" || draft.latencyWeight > 0 || draft.stabilityWeight > 0 || draft.throughputWeight > 0)
         )
@@ -404,15 +421,24 @@ fun SmartSettingsScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // Card 1: Enable switch + footer note
+                // Card 1: Enable switch + subscription scope + footer note
                 item(key = "smart_enable") {
                     Column {
                         PrismGroupedCard {
                             PrismSwitchRow(
                                 title = s.smartModeTitle,
-                                checked = draft.enabled,
-                                onCheckedChange = { draft = draft.copy(enabled = it) },
+                                checked = draftEnabled,
+                                onCheckedChange = { draftEnabled = it },
                             )
+                            if (draftEnabled && targetGroupName.isNotBlank()) {
+                                PrismHairlineDivider()
+                                PrismSettingRow(
+                                    title = s.smartSubscriptionScope,
+                                    valueText = targetGroupName,
+                                    showChevron = false,
+                                    onClick = {},
+                                )
+                            }
                         }
                         Text(
                             text = s.smartNote,
@@ -423,7 +449,7 @@ fun SmartSettingsScreen(
                     }
                 }
 
-                if (draft.enabled) {
+                if (draftEnabled) {
                     // Card 2: Strategy + optional Custom weights
                     item(key = "smart_strategy") {
                         Column {
@@ -523,7 +549,7 @@ fun SmartSettingsScreen(
                                     title = s.smartInterval,
                                     valueText = "${draft.probeIntervalSec} s",
                                     onClick = {
-                                        openNumberEditor(s.smartInterval, draft.probeIntervalSec, 15) {
+                                        openNumberEditor(s.smartInterval, draft.probeIntervalSec, 60) {
                                             draft = draft.copy(probeIntervalSec = it)
                                         }
                                     },
@@ -541,6 +567,16 @@ fun SmartSettingsScreen(
                                     title = s.smartExclude,
                                     checked = draft.excludeInfoNodes,
                                     onCheckedChange = { draft = draft.copy(excludeInfoNodes = it) },
+                                )
+                                PrismHairlineDivider()
+                                PrismSettingRow(
+                                    title = s.smartManualExclude,
+                                    valueText = if (draft.excludedNodeNames.isEmpty()) {
+                                        s.localDnsSuffixesNotSet
+                                    } else {
+                                        s.smartManualExcludeCount(draft.excludedNodeNames.size)
+                                    },
+                                    onClick = { showExcludedPicker = true },
                                 )
                                 PrismHairlineDivider()
                                 PrismSettingRow(
@@ -652,7 +688,7 @@ fun SmartSettingsScreen(
                     enabled = canSave,
                     onClick = {
                         HacHaptics.actionConfirm(view)
-                        onSave(draft)
+                        onSave(initial.withGroupConfig(targetGroupId, draft, enabled = draftEnabled))
                     },
                 )
             },
@@ -697,6 +733,241 @@ fun SmartSettingsScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFFFF3B30),
                 )
+            }
+        }
+    }
+
+    if (showExcludedPicker) {
+        SmartExcludedNodesPickerSheet(
+            profiles = groupProfiles,
+            excludedNames = draft.excludedNodeNames,
+            onUpdateExcluded = { next -> draft = draft.copy(excludedNodeNames = next) },
+            onDismiss = { showExcludedPicker = false },
+        )
+    }
+}
+
+@Composable
+private fun SmartExcludedNodesPickerSheet(
+    profiles: List<ProxyProfileEntity>,
+    excludedNames: List<String>,
+    onUpdateExcluded: (List<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val s = LocalStrings.current
+    val surfaces = LocalPrismSurfaces.current
+    val primary = MaterialTheme.colorScheme.primary
+    val view = LocalView.current
+    var query by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    val excludedSet = remember(excludedNames) {
+        excludedNames.mapNotNullTo(LinkedHashSet()) { it.trim().takeIf(String::isNotEmpty) }
+    }
+    val filteredProfiles = remember(profiles, query) {
+        val q = query.trim()
+        if (q.isEmpty()) profiles
+        else profiles.filter {
+            it.name.contains(q, ignoreCase = true) || it.protocol.contains(q, ignoreCase = true)
+        }
+    }
+    val rowShape = remember { RoundedCornerShape(16.dp) }
+
+    PrismBottomSheet(
+        onDismiss = onDismiss,
+        containerColor = surfaces.page,
+        maxHeightFraction = 0.86f,
+        canScrollBackward = { listState.canScrollBackward },
+        useImePadding = true,
+        header = { requestDismiss ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (excludedSet.isEmpty()) {
+                            s.smartManualExclude
+                        } else {
+                            "${s.smartManualExclude} (${excludedSet.size})"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (excludedSet.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(surfaces.block)
+                                    .prismPressable(scaleDown = 0.94f) {
+                                        HacHaptics.selectTick(view)
+                                        onUpdateExcluded(emptyList())
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = s.smartManualExcludeClear,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = primary,
+                                )
+                            }
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(surfaces.block)
+                                .prismPressable(scaleDown = 0.88f, onClick = requestDismiss),
+                        ) {
+                            HacIcon(
+                                glyph = HacGlyph.Close,
+                                size = 15.dp,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                if (profiles.isNotEmpty()) {
+                    PrismSearchBar(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = s.smartManualExcludeSearch,
+                        modifier = Modifier.fillMaxWidth().padding(end = 4.dp),
+                    )
+                }
+            }
+        },
+    ) { headerPadding, bottomPadding, allowTopOverscroll ->
+        if (filteredProfiles.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = headerPadding + 36.dp, bottom = bottomPadding + 36.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = s.smartManualExcludeEmpty,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .prismVerticalOverscroll(
+                        style = PrismOverscrollStyle.SHEET,
+                        allowTopOverscroll = allowTopOverscroll(),
+                    ),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = headerPadding + 6.dp,
+                    bottom = bottomPadding + 12.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(filteredProfiles, key = { it.id }) { profile ->
+                    val trimmedName = profile.name.trim()
+                    val isExcluded = trimmedName in excludedSet
+                    val countryCode = remember(profile.name) { inferCountryCodeFromNodeName(profile.name) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(rowShape)
+                            .background(surfaces.card)
+                            .prismRowClickable {
+                                HacHaptics.selectTick(view)
+                                val next = LinkedHashSet(excludedSet)
+                                if (isExcluded) next.remove(trimmedName) else next.add(trimmedName)
+                                onUpdateExcluded(next.toList())
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CountryFlagIcon(
+                            countryCode = countryCode,
+                            width = 24.dp,
+                            height = 16.dp,
+                            cornerRadius = 3.dp,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = neutralizeRegionFlagsForDisplay(profile.name),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = if (isExcluded) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = profile.protocol,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                    maxLines = 1,
+                                )
+                                if (profile.latencyMs > 0 || profile.latencyMs == -2) {
+                                    QuietLatencyText(
+                                        latencyMs = profile.latencyMs,
+                                        testing = false,
+                                        timeoutLabel = s.timeout,
+                                        fallbackText = "",
+                                        fontSizeSp = 11f,
+                                    )
+                                }
+                            }
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(if (isExcluded) primary else Color.Transparent)
+                                .then(
+                                    if (isExcluded) Modifier
+                                    else Modifier.border(
+                                        width = 1.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant,
+                                        shape = CircleShape,
+                                    ),
+                                ),
+                        ) {
+                            if (isExcluded) {
+                                HacIcon(
+                                    glyph = HacGlyph.Check,
+                                    size = 13.dp,
+                                    tint = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

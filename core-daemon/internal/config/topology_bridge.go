@@ -38,6 +38,7 @@ func TopologyProfiles(profiles []model.ProxyProfile) []topology.ProfileInput {
 			Protocol:        proto,
 			Config:          p.Config.TopologyConfig(),
 			OrderIndex:      p.OrderIndex,
+			LatencyMs:       p.LatencyMs,
 		}
 	}
 	return out
@@ -378,10 +379,7 @@ func BuildRuntimeConfigWithScopedTopology(
 	clientInbounds := runtimeClientInbounds(settings.TunEnabled)
 
 	root := map[string]any{
-		"log": map[string]any{
-			"level":     "info",
-			"timestamp": false,
-		},
+		"log": buildLogObject(settings),
 	}
 
 	if useFakeIp || settings.TunEnabled || compiled.MultiGroupMode {

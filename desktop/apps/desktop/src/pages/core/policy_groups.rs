@@ -4,11 +4,11 @@
 mod projection;
 pub(crate) use projection::{PolicyProjectionCache, RuntimeGroups};
 use projection::{Projection, Scope, Section, group_ref, node_id, protocol};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup, ProxyProfile};
+use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup, ProxyProfile, RoutingRule};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
     empty_state, flag_text_inline, format_latency_ms, hac_icon, latency_colors, prism_pill_button,
@@ -542,6 +542,7 @@ fn build_header(
     projection: &Projection,
     scope: Scope,
     visible_ids: &[i64],
+    bound_rule_counts: &HashMap<String, usize>,
     reorder_active: bool,
     expanded: bool,
     is_gpu: bool,
@@ -602,6 +603,14 @@ fn build_header(
         header_left = header_left.child(
             tiny_tag_pill(theme, s.primary_group_badge, Some(t.primary))
                 .key(format!("pg-primary-badge-{tag}")),
+        );
+    }
+
+    let bound_count = bound_rule_counts.get(tag).copied().unwrap_or(0);
+    if bound_count > 0 {
+        header_left = header_left.child(
+            tiny_tag_pill(theme, s.bound_rules_count(bound_count), None)
+                .key(format!("pg-rules-{tag}")),
         );
     }
 
@@ -1065,6 +1074,110 @@ fn expansion_version(state: &HacAppState, scope: Scope) -> u64 {
     h.finish()
 }
 
+fn routing_profile_id_matches(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    a == b || (a.eq_ignore_ascii_case("default") && b.eq_ignore_ascii_case("default"))
+}
+
+fn active_routing_profile_id_for_scope(state: &HacAppState) -> String {
+    let active_group_id = state.active_outbound_group_id();
+    if let Some(bound_id) = state
+        .groups
+        .iter()
+        .find(|g| g.id == active_group_id)
+        .and_then(|g| g.routing_profile_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        && let Some(found) = state
+            .routing_profiles
+            .iter()
+            .find(|p| routing_profile_id_matches(&p.id, bound_id))
+    {
+        return found.id.trim().to_string();
+    }
+    let raw = state
+        .settings
+        .active_routing_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("default");
+    if let Some(found) = state
+        .routing_profiles
+        .iter()
+        .find(|p| routing_profile_id_matches(&p.id, raw))
+    {
+        return found.id.trim().to_string();
+    }
+    raw.to_string()
+}
+
+fn active_scope_enabled_rules(state: &HacAppState, scope: Scope) -> Option<Vec<&RoutingRule>> {
+    let origin = state.routing_origin();
+    if scope.origin != origin.unwrap_or(0) {
+        return None;
+    }
+    let active_pid = active_routing_profile_id_for_scope(state);
+    Some(
+        state
+            .rules
+            .iter()
+            .filter(|r| {
+                if !r.enabled {
+                    return false;
+                }
+                if origin.is_some() || r.origin_group_id.unwrap_or(0) > 0 {
+                    return r.origin_group_id == origin;
+                }
+                match r.profile_id.as_deref().map(str::trim) {
+                    None | Some("") => active_pid.eq_ignore_ascii_case("default"),
+                    Some(pid) => routing_profile_id_matches(pid, &active_pid),
+                }
+            })
+            .collect(),
+    )
+}
+
+fn compute_bound_rule_counts(
+    state: &HacAppState,
+    scope: Scope,
+    projection: &Projection,
+) -> HashMap<String, usize> {
+    let Some(rules) = active_scope_enabled_rules(state, scope) else {
+        return HashMap::new();
+    };
+    let primary_tag = projection
+        .sections
+        .first()
+        .map(|sec| sec.tag.as_str())
+        .unwrap_or("");
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for r in rules {
+        let ob = r.outbound.trim();
+        let target_tag = if let Some(tag) = ob.strip_prefix("pg:") {
+            tag.trim()
+        } else if ob.eq_ignore_ascii_case("proxy") {
+            primary_tag
+        } else if ["direct", "block", "reject", "tailscale"]
+            .iter()
+            .any(|v| ob.eq_ignore_ascii_case(v))
+            || ob.starts_with("node:")
+            || ob
+                .strip_prefix("node_")
+                .is_some_and(|v| v.parse::<i64>().is_ok_and(|id| id > 0))
+        {
+            ""
+        } else {
+            ob
+        };
+        if !target_tag.is_empty() {
+            *counts.entry(target_tag.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 fn display_version(state: &HacAppState, scope: Scope) -> u64 {
     let mut h = DefaultHasher::new();
     state
@@ -1094,6 +1207,14 @@ fn display_version(state: &HacAppState, scope: Scope) -> u64 {
     for pg in state.policy_groups.iter().filter(|g| scope.contains(g)) {
         pg.group_type.hash(&mut h);
         pg.selected.hash(&mut h);
+    }
+    if let Some(rules) = active_scope_enabled_rules(state, scope) {
+        rules.len().hash(&mut h);
+        for r in rules {
+            r.outbound.trim().hash(&mut h);
+        }
+    } else {
+        0usize.hash(&mut h);
     }
     state.runtime_groups.hash_display(&mut h);
     for p in &state.profiles {
@@ -1130,6 +1251,7 @@ fn build_row(
     s: &'static UiStrings,
     scope: Scope,
     visible_ids: &[i64],
+    bound_rule_counts: &HashMap<String, usize>,
     reorder_active: bool,
     item: GridSectionItem,
     cell_w: f32,
@@ -1146,6 +1268,7 @@ fn build_row(
                 projection,
                 scope,
                 visible_ids,
+                bound_rule_counts,
                 reorder_active,
                 is_expanded(state, projection, idx),
                 is_gpu,
@@ -1305,10 +1428,12 @@ pub fn view_policy_groups(
                 GridSection::new(count).header_height(height)
             });
         let visible_ids = Rc::new(visible_persisted_ids(state, scope));
+        let bound_rule_counts = Rc::new(compute_bound_rule_counts(state, scope, &projection));
         let reorder_active = state.policy_reorder_mode && visible_ids.len() >= 2;
         let keys = Rc::clone(&projection);
         let rows = Rc::clone(&projection);
         let row_visible_ids = Rc::clone(&visible_ids);
+        let row_bound_counts = Rc::clone(&bound_rule_counts);
         let theme_row = theme.clone();
         let grid = col()
             .key("policy-groups-grid")
@@ -1327,6 +1452,7 @@ pub fn view_policy_groups(
                         s,
                         scope,
                         &row_visible_ids,
+                        &row_bound_counts,
                         reorder_active,
                         item,
                         cell_w,

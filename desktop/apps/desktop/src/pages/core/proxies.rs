@@ -727,10 +727,11 @@ fn smart_card(
     } else {
         t.card
     };
+    let eff_group = cfg.effective_group_config(gid);
     let summary = if selected && let Some((p, _)) = st.smart_target() {
         p.name.clone()
     } else {
-        match cfg.strategy.as_str() {
+        match eff_group.strategy.as_str() {
             "low_latency" => s.smart_latency,
             "throughput" => s.smart_throughput,
             "stability" => s.smart_stability,

@@ -891,7 +891,17 @@ internal fun PolicyGroupsContent(
             val tag = activeGroupTag ?: return@derivedStateOf true
             val idx = activeFocusIndex ?: return@derivedStateOf true
             if (idx < 0) return@derivedStateOf false
-            listState.layoutInfo.visibleItemsInfo.any { it.index == idx || it.key == "group:$tag" }
+            val info = listState.layoutInfo
+            val item = info.visibleItemsInfo.firstOrNull { it.index == idx || it.key == "group:$tag" }
+                ?: return@derivedStateOf false
+            val dockOccluded = (info.afterContentPadding * 3) / 4
+            val visibleBottom = (info.viewportEndOffset - dockOccluded).coerceAtLeast(1)
+            val itemTop = item.offset
+            val itemHeight = item.size.coerceAtLeast(1)
+            val itemBottom = itemTop + itemHeight
+            val visibleOverlap = (minOf(itemBottom, visibleBottom) - maxOf(itemTop, 0)).coerceAtLeast(0)
+            val minVisible = minOf((itemHeight * 0.65f).toInt(), (visibleBottom * 0.4f).toInt()).coerceAtLeast(1)
+            visibleOverlap >= minVisible
         }
     }
     LaunchedEffect(activeVisible) { onActiveVisibleChanged(activeVisible) }
@@ -1186,14 +1196,26 @@ private fun PolicyAccordionCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        FlagSafeText(
-                            text = group.displayName,
-                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.5.sp),
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FlagSafeText(
+                                text = group.displayName,
+                                style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.5.sp),
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (group.ruleCount > 0) {
+                                TinyPolicyPill(
+                                    text = strings.routingProfileRuleCount(group.ruleCount),
+                                    tone = PillTone.NEUTRAL,
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(4.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,

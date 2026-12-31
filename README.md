@@ -104,7 +104,7 @@ HacBox 提供两种代理模式，可在设置中随时切换：
 | 平台 | 安装包 | 说明 |
 | :--- | :--- | :--- |
 | **Android** | `HacBox-v*-arm64-v8a.apk` | 支持 Android 8.0 及以上系统 |
-| **Windows** | `HacBox-v*-win-x64.zip` | 支持 Windows 10 / 11 (x64)，解压即用，支持应用内原地更新 |
+| **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | 支持 Windows 10 / 11 (x64)，提供 MSI 安装包与便携 ZIP，支持应用内原地更新 |
 | **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | 支持主流 Linux x64 发行版 |
 
 ---

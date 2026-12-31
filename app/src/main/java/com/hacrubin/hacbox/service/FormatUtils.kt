@@ -1,10 +1,16 @@
 package com.hacrubin.hacbox.service
 
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object FormatUtils {
+    private val TIME_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+    private val DATE_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+
     fun formatBytes(bytes: Long): String {
         val v = bytes.coerceAtLeast(0L).toDouble()
         return when {
@@ -27,11 +33,11 @@ object FormatUtils {
 
     fun formatTime(timestampMs: Long): String {
         if (timestampMs <= 0L) return "--:--:--"
-        return SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(timestampMs))
+        return TIME_FORMATTER.format(Instant.ofEpochMilli(timestampMs).atZone(ZoneId.systemDefault()))
     }
 
     fun formatDate(timestampMs: Long): String {
         if (timestampMs <= 0L) return "Never"
-        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(timestampMs))
+        return DATE_FORMATTER.format(Instant.ofEpochMilli(timestampMs).atZone(ZoneId.systemDefault()))
     }
 }

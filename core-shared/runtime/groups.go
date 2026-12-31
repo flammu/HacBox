@@ -94,6 +94,32 @@ type SmartInspector interface {
 	ResolvedTag() string
 }
 
+// SmartActiveLeaf returns the cached active leaf tag when Smart mode owns "proxy",
+// or "" otherwise. Uses a lock-free atomic read on Smart without running rank().
+func SmartActiveLeaf(instance *box.Box) string {
+	if instance == nil || instance.Outbound() == nil {
+		return ""
+	}
+	ob, ok := instance.Outbound().Outbound("proxy")
+	if !ok || ob == nil {
+		return ""
+	}
+	smart, isSmart := ob.(*outboundgroup.Smart)
+	if !isSmart {
+		return ""
+	}
+	return smart.ActiveLeaf()
+}
+
+func SmartRunning(instance *box.Box) bool {
+	if instance == nil || instance.Outbound() == nil {
+		return false
+	}
+	ob, _ := instance.Outbound().Outbound("proxy")
+	_, ok := ob.(*outboundgroup.Smart)
+	return ok
+}
+
 func SmartAction(instance *box.Box, reset bool) error {
 	if instance != nil {
 		ob, _ := instance.Outbound().Outbound("proxy")
@@ -176,6 +202,7 @@ func SelectOutbound(instance *box.Box, groupTag, targetTag string) error {
 	if !sel.SelectOutbound(targetTag) {
 		return fmt.Errorf("target %q not found in group %q", targetTag, groupTag)
 	}
+	outboundgroup.BumpGroupsRevision()
 	return nil
 }
 
@@ -189,15 +216,21 @@ func ApplySelections(instance *box.Box, selections map[string]string) {
 	if om == nil {
 		return
 	}
+	changed := false
 	for gTag, targetTag := range selections {
 		if strings.TrimSpace(gTag) == "" || strings.TrimSpace(targetTag) == "" {
 			continue
 		}
 		if ob, ok := om.Outbound(gTag); ok {
 			if sel, isSel := ob.(*group.Selector); isSel {
-				_ = sel.SelectOutbound(targetTag)
+				if sel.SelectOutbound(targetTag) {
+					changed = true
+				}
 			}
 		}
+	}
+	if changed {
+		outboundgroup.BumpGroupsRevision()
 	}
 }
 
@@ -327,6 +360,7 @@ func refreshAutoGroups(om adapter.OutboundManager, history *urltest.HistoryStora
 	if history != nil {
 		history.NotifyUpdated()
 	}
+	outboundgroup.BumpGroupsRevision()
 }
 
 // ProbeStatusOK checks the response promised by connectivity-check URLs.
@@ -700,6 +734,12 @@ func HttpGetViaOutbound(parentCtx context.Context, instance *box.Box, outboundTa
 	if instance == nil {
 		return "", errors.New("core is not running")
 	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return "", err
+	}
 	dialer := ResolveProxyDialer(instance, outboundTag)
 	if dialer == nil {
 		return "", fmt.Errorf("outbound not found: %s", outboundTag)
@@ -707,11 +747,33 @@ func HttpGetViaOutbound(parentCtx context.Context, instance *box.Box, outboundTa
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, time.Duration(timeoutMs)*time.Millisecond)
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
+	var (
+		connMu      sync.Mutex
+		activeConns []net.Conn
+	)
+	closeTrackedConns := func() {
+		connMu.Lock()
+		conns := activeConns
+		activeConns = nil
+		connMu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
+	stopAfter := context.AfterFunc(ctx, closeTrackedConns)
+	defer func() {
+		stopAfter()
+		closeTrackedConns()
+	}()
+
 	tr := &http.Transport{
-		DisableKeepAlives: true,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
 		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 			host, portStr, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -724,7 +786,22 @@ func HttpGetViaOutbound(parentCtx context.Context, instance *box.Box, outboundTa
 			if err := WaitForEndpointWithManagers(dialCtx, dialer, instance.Outbound(), instance.Endpoint()); err != nil {
 				return nil, err
 			}
-			return dialer.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddrHostPort(host, uint16(port)))
+			conn, err := dialer.DialContext(dialCtx, N.NetworkTCP, M.ParseSocksaddrHostPort(host, uint16(port)))
+			if err != nil {
+				return nil, err
+			}
+			if deadline, ok := ctx.Deadline(); ok {
+				_ = conn.SetDeadline(deadline)
+			}
+			connMu.Lock()
+			if ctx.Err() != nil {
+				connMu.Unlock()
+				_ = conn.Close()
+				return nil, ctx.Err()
+			}
+			activeConns = append(activeConns, conn)
+			connMu.Unlock()
+			return conn, nil
 		},
 	}
 	defer tr.CloseIdleConnections()
@@ -736,7 +813,10 @@ func HttpGetViaOutbound(parentCtx context.Context, instance *box.Box, outboundTa
 	req.Header.Set("User-Agent", "HacBox/1.0")
 	req.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Transport: tr}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

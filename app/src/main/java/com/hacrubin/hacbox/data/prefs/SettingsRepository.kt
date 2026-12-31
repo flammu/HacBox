@@ -17,6 +17,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.hacrubin.hacbox.data.model.AppLanguage
 import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.normalizeCoreLogLevel
 import com.hacrubin.hacbox.data.model.CloudSyncProvider
 import com.hacrubin.hacbox.data.model.DashboardStyle
 import com.hacrubin.hacbox.data.model.DomainStrategyOption
@@ -44,6 +45,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val REMOTE_MCP = stringPreferencesKey("remote_mcp")
         val OUTBOUND_MODE = stringPreferencesKey("outbound_mode")
+        val CORE_LOG_LEVEL = stringPreferencesKey("core_log_level")
         val SERVICE_MODE = stringPreferencesKey("service_mode")
         val MIXED_PORT = intPreferencesKey("mixed_port")
         val CONTROLLER_ENABLED = booleanPreferencesKey("controller_enabled")
@@ -171,6 +173,7 @@ class SettingsRepository(private val context: Context) {
             outboundMode = prefs[Keys.OUTBOUND_MODE]
                 ?.let { runCatching { OutboundMode.valueOf(it) }.getOrNull() }
                 ?: OutboundMode.RULE,
+            coreLogLevel = normalizeCoreLogLevel(prefs[Keys.CORE_LOG_LEVEL]),
             serviceMode = prefs[Keys.SERVICE_MODE]
                 ?.let { runCatching { ServiceMode.valueOf(it) }.getOrNull() }
                 ?: ServiceMode.VPN,
@@ -315,7 +318,7 @@ class SettingsRepository(private val context: Context) {
                 ?: ProxySortMode.DEFAULT,
             hideTimeoutNodes = prefs[Keys.HIDE_TIMEOUT_NODES] ?: false,
             smartMode = prefs[Keys.SMART_MODE]?.let {
-                runCatching { smartJson.decodeFromString<SmartModeSettings>(it) }.getOrNull()
+                runCatching { smartJson.decodeFromString<SmartModeSettings>(it).normalizeProbeIntervals() }.getOrNull()
             } ?: SmartModeSettings(),
             policyGroupsEnabled = prefs[Keys.POLICY_GROUPS_ENABLED] ?: false,
             stripGroupEmojis = prefs[Keys.STRIP_GROUP_EMOJIS] ?: true,
@@ -410,6 +413,7 @@ class SettingsRepository(private val context: Context) {
                 "DIRECT"
             }
             prefs[Keys.OUTBOUND_MODE] = updated.outboundMode.name
+            prefs[Keys.CORE_LOG_LEVEL] = normalizeCoreLogLevel(updated.coreLogLevel)
             prefs[Keys.SERVICE_MODE] = updated.serviceMode.name
             prefs[Keys.MIXED_PORT] = updated.mixedPort
             prefs[Keys.APPEND_HTTP_PROXY] = updated.appendHttpProxy

@@ -185,6 +185,7 @@ type ProfileInput struct {
 	Protocol        string      `json:"protocol"`
 	Config          ProxyConfig `json:"config"`
 	OrderIndex      int         `json:"orderIndex"`
+	LatencyMs       int         `json:"latencyMs,omitempty"`
 	OwnedPolicyOnly bool        `json:"ownedPolicyOnly,omitempty"`
 }
 

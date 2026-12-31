@@ -919,8 +919,24 @@ private fun FullScreenPlushGlassBackdrop(
     val analogDeep = palette.analogDeep
     val isDark = palette.isDark
 
-    // Calm volume-preserving buoyancy cycle (auto-paused when screen is not resumed)
-    val floatPhaseState = if (animate) {
+    // Settle buoyancy after initial entry or active checking so 5-layer Haze panels do not
+    // continuously re-rasterize at 120fps when UpdateScreen is idle.
+    var introMotionActive by remember { mutableStateOf(true) }
+    LaunchedEffect(animate) {
+        if (animate && introMotionActive) {
+            delay(3200L)
+            introMotionActive = false
+        }
+    }
+    val wantFloat = animate && (checking || introMotionActive)
+    val floatAmpState = animateFloatAsState(
+        targetValue = if (wantFloat) 1f else 0f,
+        animationSpec = tween(durationMillis = 700, easing = FastOutSlowInEasing),
+        label = "plushFloatAmp",
+    )
+    val runFloat = wantFloat || floatAmpState.value > 0.001f
+
+    val floatPhaseState = if (runFloat) {
         val transition = rememberInfiniteTransition(label = "plushGlassFloat")
         transition.animateFloat(
             initialValue = 0f,
@@ -984,13 +1000,14 @@ private fun FullScreenPlushGlassBackdrop(
             rimHighlight = if (isDark) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.82f),
             modifier = Modifier.graphicsLayer {
                 val p = floatPhaseState?.value ?: 0f
+                val amp = floatAmpState.value
                 val b = bounceAnim.value
                 val pager = pagerPositionProvider().coerceIn(0f, 1f)
                 val scroll = (scrollOffsetProvider() * 0.18f).coerceIn(0f, 180f)
-                val breath = sin(p)
-                translationX = -wPx * 0.22f + cos(p) * 10.dp.toPx() - pager * wPx * 0.16f
+                val breath = sin(p) * amp
+                translationX = -wPx * 0.22f + cos(p) * 10.dp.toPx() * amp - pager * wPx * 0.16f
                 translationY = hPx * 0.04f + breath * 12.dp.toPx() - scroll - b * 10.dp.toPx()
-                rotationZ = -14f + sin(p + 0.6f) * 2.8f - b * 3.5f
+                rotationZ = -14f + sin(p + 0.6f) * 2.8f * amp - b * 3.5f
                 scaleX = 1f + breath * 0.032f + b * 0.075f
                 scaleY = 1f - breath * 0.025f - b * 0.055f
             },
@@ -1005,13 +1022,14 @@ private fun FullScreenPlushGlassBackdrop(
             rimHighlight = if (isDark) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.80f),
             modifier = Modifier.graphicsLayer {
                 val p = floatPhaseState?.value ?: 0f
+                val amp = floatAmpState.value
                 val b = bounceAnim.value
                 val pager = pagerPositionProvider().coerceIn(0f, 1f)
                 val scroll = (scrollOffsetProvider() * 0.22f).coerceIn(0f, 220f)
-                val breath = cos(p + 0.8f)
-                translationX = wPx * 0.56f + sin(p) * 11.dp.toPx() - pager * wPx * 0.24f
+                val breath = cos(p + 0.8f) * amp
+                translationX = wPx * 0.56f + sin(p) * 11.dp.toPx() * amp - pager * wPx * 0.24f
                 translationY = hPx * 0.34f + breath * 14.dp.toPx() - scroll + b * 12.dp.toPx()
-                rotationZ = 18f + cos(p) * 3.2f + b * 4.2f
+                rotationZ = 18f + cos(p) * 3.2f * amp + b * 4.2f
                 scaleX = 1f - breath * 0.030f - b * 0.050f
                 scaleY = 1f + breath * 0.036f + b * 0.078f
             },
@@ -1026,13 +1044,14 @@ private fun FullScreenPlushGlassBackdrop(
             rimHighlight = if (isDark) Color.White.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.78f),
             modifier = Modifier.graphicsLayer {
                 val p = floatPhaseState?.value ?: 0f
+                val amp = floatAmpState.value
                 val b = bounceAnim.value
                 val pager = pagerPositionProvider().coerceIn(0f, 1f)
                 val scroll = (scrollOffsetProvider() * 0.14f).coerceIn(0f, 150f)
-                val breath = sin(p + 2.1f)
-                translationX = -wPx * 0.16f + sin(p + 1.2f) * 9.dp.toPx() + pager * wPx * 0.18f
+                val breath = sin(p + 2.1f) * amp
+                translationX = -wPx * 0.16f + sin(p + 1.2f) * 9.dp.toPx() * amp + pager * wPx * 0.18f
                 translationY = hPx * 0.65f + breath * 11.dp.toPx() - scroll - b * 8.dp.toPx()
-                rotationZ = 24f + sin(p + 1.5f) * 2.5f - b * 3.0f
+                rotationZ = 24f + sin(p + 1.5f) * 2.5f * amp - b * 3.0f
                 scaleX = 1f + breath * 0.028f + b * 0.062f
                 scaleY = 1f - breath * 0.022f - b * 0.044f
             },
@@ -1192,8 +1211,23 @@ private fun HacBoxBouncyAssemblyEmblem(
         }
     }
 
-    // Ultra-calm idle breathing keeping both squares cleanly assembled
-    val idleBreathState = if (animate) {
+    // Settle emblem breathing after initial assembly or active checking (zero idle 120fps wakeups).
+    var introBreathActive by remember { mutableStateOf(true) }
+    LaunchedEffect(animate) {
+        if (animate && introBreathActive) {
+            delay(3200L)
+            introBreathActive = false
+        }
+    }
+    val wantBreath = animate && (checking || introBreathActive)
+    val breathAmpState = animateFloatAsState(
+        targetValue = if (wantBreath) 1f else 0f,
+        animationSpec = tween(durationMillis = 600, easing = FastOutSlowInEasing),
+        label = "emblemBreathAmp",
+    )
+    val runBreath = wantBreath || breathAmpState.value > 0.001f
+
+    val idleBreathState = if (runBreath) {
         val transition = rememberInfiniteTransition(label = "emblemIdleBreath")
         transition.animateFloat(
             initialValue = 0f,
@@ -1279,7 +1313,7 @@ private fun HacBoxBouncyAssemblyEmblem(
             modifier = Modifier
                 .size(116.dp)
                 .graphicsLayer {
-                    val breath = sin(idleBreathState?.value ?: 0f)
+                    val breath = sin(idleBreathState?.value ?: 0f) * breathAmpState.value
                     val s = 1f + breath * 0.03f
                     scaleX = s
                     scaleY = s
@@ -1294,7 +1328,7 @@ private fun HacBoxBouncyAssemblyEmblem(
                 .graphicsLayer {
                     val split = backSplit.value
                     val sq = tapSquash.value
-                    val breath = sin(idleBreathState?.value ?: 0f)
+                    val breath = sin(idleBreathState?.value ?: 0f) * breathAmpState.value
                     // Final assembled offset sits upper-right (+10dp, -10dp), matching ic_launcher_foreground
                     translationX = (10f + split * 15f).dp.toPx()
                     translationY = (-10f - split * 12f + breath * 1.4f - sq * 4f).dp.toPx()
@@ -1333,7 +1367,7 @@ private fun HacBoxBouncyAssemblyEmblem(
                 .graphicsLayer {
                     val split = frontSplit.value
                     val sq = tapSquash.value
-                    val breath = sin(idleBreathState?.value ?: 0f)
+                    val breath = sin(idleBreathState?.value ?: 0f) * breathAmpState.value
                     // Final assembled offset sits lower-left (-11dp, +10dp), overlapping Square 1 cleanly
                     translationX = (-11f - split * 16f).dp.toPx()
                     translationY = (10f + split * 13f - breath * 1.4f - sq * 2f).dp.toPx()

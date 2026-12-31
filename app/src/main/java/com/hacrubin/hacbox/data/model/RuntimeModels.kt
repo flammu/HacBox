@@ -22,6 +22,8 @@ data class CoreStatsSnapshot(
     val memoryBytes: Long = 0L,
     val goroutines: Int = 0,
     val logCount: Int = 0,
+    val groupsRevision: Long = 0L,
+    val smartLeaf: String = "",
 )
 
 data class TrafficSample(
@@ -50,6 +52,13 @@ data class ActiveConnection(
     val upload: Long = 0L,
     val download: Long = 0L,
     val isDirect: Boolean = false,
+    val inbound: String = "",
+    val chains: List<String> = emptyList(),
+    val outboundType: String = "",
+    val originDestination: String = "",
+    val fakeIp: Boolean = false,
+    val uid: Int = -1,
+    val pid: Int = 0,
 ) {
     val displayHost: String
         get() = domain.ifBlank { destination }
@@ -134,6 +143,7 @@ data class TopologyProfileInputDto(
     val config: ProxyConfig,
     val orderIndex: Int = 0,
     val ownedPolicyOnly: Boolean = false,
+    val latencyMs: Int = -1,
 )
 
 @Serializable

@@ -2195,7 +2195,7 @@ func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
 		p, g := next.Profiles[0], next.Groups[0]
 		wantSmart := local.Settings.SmartMode
 		wantSmart.ActiveGroupID = g.ID
-		if next.Settings.SmartMode != wantSmart || len(next.Profiles) != 1 {
+		if !next.Settings.SmartMode.Equal(wantSmart) || len(next.Profiles) != 1 {
 			t.Fatal("restore changed local Smart settings or real node count")
 		}
 		if p.LatencyMs != 35 || p.TxBytes != 123 || p.RxBytes != 456 || p.CreatedAt != 889 || g.LastUpdatedMs != 999 || g.TotalBytes != 9999 || g.ExpireMs != 12345 || g.UploadBytes != 123 || g.DownloadBytes != 456 {

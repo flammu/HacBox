@@ -178,15 +178,20 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	if opts.Log == nil {
 		opts.Log = &option.LogOptions{}
 	}
-	opts.Log.DisableColor = true
-	opts.Log.Output = nullLogOutput()
-	maxLogLevel := log.LevelInfo
-	if opts.Log.Level != "" {
-		if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
-			maxLogLevel = parsed
+	logDisabled := opts.Log.Disabled
+	if logDisabled {
+		e.logHub.Clear()
+	} else {
+		opts.Log.DisableColor = true
+		opts.Log.Output = nullLogOutput()
+		maxLogLevel := log.LevelInfo
+		if opts.Log.Level != "" {
+			if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
+				maxLogLevel = parsed
+			}
 		}
+		e.logHub.SetMaxLevel(maxLogLevel)
 	}
-	e.logHub.SetMaxLevel(maxLogLevel)
 
 	if err := external.Apply(&opts); err != nil {
 		cancel()
@@ -201,6 +206,8 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	// native Windows/macOS TUN, DefaultInterfaceMonitor, and OS process searcher!
 	// Omit PlatformLogWriter from box.Options so sing-box skips spawning an unused duplicate
 	// trafficcontrol.Manager (1000 closed connection metadata cache).
+	// When opts.Log.Disabled is true, skip AttachPlatformWriter so sing-box runs on NewNOPFactory()
+	// with zero hot-path formatting/allocations.
 	instance, err := box.New(box.Options{
 		Context: ctx,
 		Options: opts,
@@ -210,7 +217,7 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 		return E.Cause(err, "create sing-box instance")
 	}
 	lf := service.FromContext[log.Factory](ctx)
-	if lf != nil {
+	if lf != nil && !logDisabled {
 		lf.AttachPlatformWriter(e.logHub)
 	}
 	if err := coreruntime.AttachClashModeIfNeeded(ctx, opts, lf); err != nil {
@@ -378,12 +385,7 @@ func (e *Engine) SmartAction(reset bool) error {
 
 func (e *Engine) SmartRunning() bool {
 	_, instance := e.AgentRuntime()
-	if instance == nil {
-		return false
-	}
-	proxy, _ := instance.Outbound().Outbound("proxy")
-	_, ok := proxy.(coreruntime.SmartInspector)
-	return ok
+	return coreruntime.SmartRunning(instance)
 }
 
 func (e *Engine) RemoveSmartCandidates(tags []string) bool {

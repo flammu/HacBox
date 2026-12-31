@@ -20,6 +20,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalOverscrollConfiguration
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -77,14 +78,19 @@ import com.hacrubin.hacbox.data.repo.isAppUpdateAvailable
 import com.hacrubin.hacbox.data.repo.nextRuleOrder
 import com.hacrubin.hacbox.data.repo.resolveRoutingProfileId
 import com.hacrubin.hacbox.data.repo.validateCandidateConfig
+import com.hacrubin.hacbox.data.repo.validateRuleOutboundScope
 import com.hacrubin.hacbox.ui.components.FloatingGlassNavigationDock
 import com.hacrubin.hacbox.ui.components.GlassDockItem
 import com.hacrubin.hacbox.ui.components.HacGlyph
+import com.hacrubin.hacbox.ui.components.LocalPrismOverlayHost
 import com.hacrubin.hacbox.ui.components.PrismHomeDepthContainer
 import com.hacrubin.hacbox.ui.components.PrismMotion
+import com.hacrubin.hacbox.ui.components.PrismOverlayHost
+import com.hacrubin.hacbox.ui.components.PrismOverlayHostState
 import com.hacrubin.hacbox.ui.components.PrismSecondaryPageContainer
 import com.hacrubin.hacbox.ui.components.PrismToastHost
 import com.hacrubin.hacbox.ui.components.StartupUpdatePromptDialog
+import com.hacrubin.hacbox.ui.components.rememberPrismBringIntoViewSpec
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
 import com.hacrubin.hacbox.ui.screens.AppProxyScreen
@@ -111,7 +117,9 @@ import com.hacrubin.hacbox.ui.theme.HacBoxTheme
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -144,6 +152,13 @@ private enum class TopTab {
     PROFILES,
     TOOLS,
 }
+
+@androidx.compose.runtime.Immutable
+private data class RootUpdateSummary(
+    val appRelease: com.hacrubin.hacbox.data.repo.AppReleaseInfo? = null,
+    val downloadPhase: DownloadPhase = DownloadPhase.IDLE,
+    val readyToInstall: Boolean = false,
+)
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -345,14 +360,35 @@ private fun HacBoxRoot(
             policyGroups.filter { it.originGroupId == 0L }
         }
     }
-    val routingPolicyGroups = when {
-        !settings.policyGroupsEnabled -> emptyList()
-        activeRuleOriginGroupId > 0L -> activeScopedPolicyGroups.filter { it.originGroupId == activeRuleOriginGroupId }
-        else -> activeScopedPolicyGroups
+    val routingPolicyGroups = remember(settings.policyGroupsEnabled, activeRuleOriginGroupId, activeScopedPolicyGroups) {
+        when {
+            !settings.policyGroupsEnabled -> emptyList()
+            activeRuleOriginGroupId > 0L -> activeScopedPolicyGroups.filter { it.originGroupId == activeRuleOriginGroupId }
+            else -> activeScopedPolicyGroups
+        }
     }
     val coreStateRoot by app.coreController.coreState.collectAsStateWithLifecycle()
     val activeControllerStatusRoot by app.coreController.activeControllerStatus.collectAsStateWithLifecycle()
-    val updateSnapshotRoot by app.updates.state.collectAsStateWithLifecycle()
+    val initialRootUpdateSummary = remember(app.updates) {
+        val snap = app.updates.state.value
+        RootUpdateSummary(
+            appRelease = snap.result?.app,
+            downloadPhase = snap.download.phase,
+            readyToInstall = snap.download.phase == DownloadPhase.READY &&
+                app.updates.readyFileFor(snap.download) != null,
+        )
+    }
+    val rootUpdateSummaryFlow = remember(app.updates) {
+        app.updates.state.map { snap ->
+            RootUpdateSummary(
+                appRelease = snap.result?.app,
+                downloadPhase = snap.download.phase,
+                readyToInstall = snap.download.phase == DownloadPhase.READY &&
+                    app.updates.readyFileFor(snap.download) != null,
+            )
+        }.distinctUntilChanged()
+    }
+    val updateSummaryRoot by rootUpdateSummaryFlow.collectAsStateWithLifecycle(initialValue = initialRootUpdateSummary)
     var settingsLoaded by remember { mutableStateOf(false) }
     var sessionDismissedUpdateVersion by rememberSaveable { mutableStateOf("") }
 
@@ -661,8 +697,10 @@ private fun HacBoxRoot(
 
     fun copyToClipboard(label: String, text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
-        scope.launch { snackbarHostState.showSnackbar(strings.copiedToClipboard) }
+        val copied = runCatching { requireNotNull(cm).setPrimaryClip(ClipData.newPlainText(label, text)) }.isSuccess
+        scope.launch {
+            snackbarHostState.showSnackbar(if (copied) strings.copiedToClipboard else strings.copyFailed)
+        }
     }
 
     val selectedProfile = remember(allProfiles, settings.selectedProfileId) {
@@ -731,10 +769,15 @@ private fun HacBoxRoot(
         allProfiles.groupingBy { it.groupId }.eachCount()
     }
 
+    val overlayHostState = remember { PrismOverlayHostState() }
+    val bringIntoViewSpec = rememberPrismBringIntoViewSpec()
+
     CompositionLocalProvider(
         LocalStrings provides strings,
         // Disable default stretch EdgeEffect overscroll app-wide so custom spring overscroll stays consistent.
         LocalOverscrollConfiguration provides null,
+        LocalBringIntoViewSpec provides bringIntoViewSpec,
+        LocalPrismOverlayHost provides overlayHostState,
     ) {
         HacBoxTheme(
             themeMode = settings.themeMode,
@@ -833,11 +876,15 @@ private fun HacBoxRoot(
                                     TopTab.DASHBOARD -> {
                                         val smartActiveDash = !isDirectMode &&
                                             settings.smartMode.forGroup(activeGroupId, settings.policyGroupsEnabled) != null
+                                        val smartLeafTagDash = if (smartActiveDash) {
+                                            app.coreController.smartLeaf.collectAsStateWithLifecycle().value
+                                        } else ""
                                         val smartSnapDash = if (smartActiveDash) {
                                             app.coreController.runtimeGroups.collectAsStateWithLifecycle().value
                                                 .firstOrNull { it.type == "smart" && it.tag == "proxy" }
                                         } else null
-                                        val smartLeafDash = smartSnapDash?.resolved?.removePrefix("node_")?.toLongOrNull()
+                                        val effectiveSmartLeafTag = smartLeafTagDash.ifBlank { smartSnapDash?.resolved.orEmpty() }
+                                        val smartLeafDash = effectiveSmartLeafTag.removePrefix("node_").toLongOrNull()
                                             ?.let { id -> allProfiles.firstOrNull { it.id == id } }
                                         DashboardScreen(
                                         coreController = app.coreController,
@@ -1254,8 +1301,13 @@ private fun HacBoxRoot(
                                                     val notDirect = settings.outboundMode != OutboundMode.DIRECT
                                                     val isRuleMode = settings.outboundMode == OutboundMode.RULE
                                                     if (modeChanged && updated.importMode.equals("FULL_CONFIG", true) && updated.subscriptionUrl.isNotBlank()) {
-                                                        val refRes = app.repository.refreshSubscriptionDetailed(updated)
-                                                        if (notDirect && (refRes.getOrNull()?.activeOutboundChanged == true ||
+                                                        val refRes = app.repository.refreshSubscriptionDetailed(
+                                                            group = updated,
+                                                            autoEnablePolicyGroups = true,
+                                                        )
+                                                        val outcome = refRes.getOrNull()
+                                                        if (notDirect && (outcome?.activeOutboundChanged == true ||
+                                                                outcome?.autoEnabledPolicyGroups == true ||
                                                                 (updated.id == activeGroupId && (settings.policyGroupsEnabled || isRuleMode)))
                                                         ) {
                                                             app.coreController.reloadIfRunning(context)
@@ -1328,7 +1380,7 @@ private fun HacBoxRoot(
                                         activeControllerStatus = activeControllerStatusRoot,
                                         tailscaleStatusFlow = app.coreController.tailscaleStatus,
                                         coreVersion = app.coreController.coreVersion,
-                                        hasAppUpdate = updateSnapshotRoot.result?.app?.let { info ->
+                                        hasAppUpdate = updateSummaryRoot.appRelease?.let { info ->
                                             isAppUpdateAvailable(
                                                 info = info,
                                                 versionName = BuildConfig.VERSION_NAME,
@@ -1446,6 +1498,16 @@ private fun HacBoxRoot(
                                             originGroupId = origin,
                                             profileId = targetProfileId,
                                         )
+                                        val scopeErr = validateRuleOutboundScope(
+                                            rule = rule,
+                                            policyGroups = app.repository.getAllPolicyGroups().map(app.repository::decodePolicyGroup),
+                                            profileIds = app.repository.getAllProfiles().mapTo(HashSet()) { it.id },
+                                            strings = strings,
+                                        )
+                                        if (scopeErr != null) {
+                                            snackbarHostState.showSnackbar(scopeErr)
+                                            return@launch
+                                        }
                                         val (rules, final) = app.repository.effectiveRoutingForGroup(
                                             resolvedDashActiveGroupId, settings.policyGroupsEnabled, settings.activeRoutingProfileId,
                                         )
@@ -1475,6 +1537,12 @@ private fun HacBoxRoot(
                         PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
                             LogsScreen(
                                 logsFlow = app.coreController.logs,
+                                coreLogLevel = settings.coreLogLevel,
+                                onEnableCoreLogs = {
+                                    app.coreController.updateSettingsAndReload(context) {
+                                        it.copy(coreLogLevel = AppSettings.DEFAULT_CORE_LOG_LEVEL)
+                                    }
+                                },
                                 onAttachLogs = { app.coreController.attachLogObserver() },
                                 onDetachLogs = { app.coreController.detachLogObserver() },
                                 onClearLogs = { app.coreController.clearLogs() },
@@ -2049,6 +2117,16 @@ private fun HacBoxRoot(
                                             snackbarHostState.showSnackbar(e.message ?: "Rule validation failed")
                                             return@launch
                                         }
+                                        val scopeErr = validateRuleOutboundScope(
+                                            rule = candidate,
+                                            policyGroups = app.repository.getAllPolicyGroups().map(app.repository::decodePolicyGroup),
+                                            profileIds = app.repository.getAllProfiles().mapTo(HashSet()) { it.id },
+                                            strings = strings,
+                                        )
+                                        if (scopeErr != null) {
+                                            snackbarHostState.showSnackbar(scopeErr)
+                                            return@launch
+                                        }
                                         val resolvedGrpId = selectedProfile?.groupId?.takeIf { it > 0L }
                                             ?: settings.selectedGroupId.takeIf { it > 0L }
                                             ?: groups.firstOrNull()?.id
@@ -2135,9 +2213,17 @@ private fun HacBoxRoot(
                     }
 
                     composable("smart_settings") { entry ->
+                        val smartTargetGroupId = effectiveViewingGroupId.takeIf { it > 0L } ?: activeGroupId
+                        val smartTargetGroup = groups.firstOrNull { it.id == smartTargetGroupId }
+                        val smartTargetProfiles = remember(allProfiles, smartTargetGroupId) {
+                            allProfiles.filter { it.groupId == smartTargetGroupId }
+                        }
                         PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
                             com.hacrubin.hacbox.ui.screens.SmartSettingsScreen(
                                 initial = settings.smartMode,
+                                targetGroupId = smartTargetGroupId,
+                                targetGroupName = smartTargetGroup?.name.orEmpty(),
+                                groupProfiles = smartTargetProfiles,
                                 isSmartActiveAndRunning = coreStateRoot == CoreState.RUNNING &&
                                     settings.smartMode.forGroup(activeGroupId, settings.policyGroupsEnabled) != null,
                                 onSave = { next ->
@@ -2473,8 +2559,8 @@ private fun HacBoxRoot(
                 }
 
                 val currentRoute = currentNavEntry?.destination?.route.orEmpty()
-                val startupRelease = updateSnapshotRoot.result?.app
-                val updateDownloadPhase = updateSnapshotRoot.download.phase
+                val startupRelease = updateSummaryRoot.appRelease
+                val updateDownloadPhase = updateSummaryRoot.downloadPhase
                 val showStartupUpdatePrompt = settingsLoaded &&
                     settings.autoCheckUpdate &&
                     !currentRoute.startsWith("updates/") &&
@@ -2497,8 +2583,7 @@ private fun HacBoxRoot(
                         currentVersion = BuildConfig.VERSION_NAME,
                         latestVersion = release.latestVersion,
                         releaseNotes = release.releaseNotes,
-                        isReadyToInstall = updateDownloadPhase == DownloadPhase.READY &&
-                            app.updates.readyFileFor(updateSnapshotRoot.download) != null,
+                        isReadyToInstall = updateSummaryRoot.readyToInstall,
                         onUpdateNow = {
                             sessionDismissedUpdateVersion = release.latestVersion
                             navigateSingleTop("updates/app")
@@ -2516,6 +2601,8 @@ private fun HacBoxRoot(
                         },
                     )
                 }
+
+                PrismOverlayHost(state = overlayHostState)
 
                 PrismToastHost(
                     hostState = snackbarHostState,

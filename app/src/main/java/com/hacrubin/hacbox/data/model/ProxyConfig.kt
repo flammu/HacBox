@@ -395,6 +395,24 @@ data class RemoteMcpSettings(
 }
 
 @Serializable
+data class SmartGroupConfig(
+    val strategy: String = "balanced",
+    val latencyWeight: Int = 45,
+    val stabilityWeight: Int = 40,
+    val throughputWeight: Int = 15,
+    val stickySession: Boolean = true,
+    val stickyTtlSec: Int = 900,
+    val toleranceMs: Int = 100,
+    val fastFailover: Boolean = true,
+    val probeIntervalSec: Int = 300,
+    val excludeInfoNodes: Boolean = true,
+    val includeRegex: String = "",
+    val excludeRegex: String = "",
+    val excludedNodeNames: List<String> = emptyList(),
+    val priorityRules: String = "",
+)
+
+@Serializable
 data class SmartModeSettings(
     val enabled: Boolean = false,
     val active: Boolean = false,
@@ -405,21 +423,151 @@ data class SmartModeSettings(
     val throughputWeight: Int = 15,
     val stickySession: Boolean = true,
     val stickyTtlSec: Int = 900,
-    val toleranceMs: Int = 50,
+    val toleranceMs: Int = 100,
     val fastFailover: Boolean = true,
     val probeIntervalSec: Int = 300,
     val excludeInfoNodes: Boolean = true,
     val includeRegex: String = "",
     val excludeRegex: String = "",
+    val excludedNodeNames: List<String> = emptyList(),
     val priorityRules: String = "",
+    val groupOverrides: Map<String, SmartGroupConfig> = emptyMap(),
 ) {
+    fun toGroupConfig(): SmartGroupConfig = SmartGroupConfig(
+        strategy = strategy,
+        latencyWeight = latencyWeight,
+        stabilityWeight = stabilityWeight,
+        throughputWeight = throughputWeight,
+        stickySession = stickySession,
+        stickyTtlSec = stickyTtlSec,
+        toleranceMs = toleranceMs,
+        fastFailover = fastFailover,
+        probeIntervalSec = probeIntervalSec,
+        excludeInfoNodes = excludeInfoNodes,
+        includeRegex = includeRegex,
+        excludeRegex = excludeRegex,
+        excludedNodeNames = excludedNodeNames.map(String::trim).filter(String::isNotEmpty).distinct(),
+        priorityRules = priorityRules,
+    )
+
+    fun effectiveGroupConfig(groupId: Long): SmartGroupConfig {
+        if (groupId > 0L) {
+            groupOverrides[groupId.toString()]?.let { return it }
+        }
+        return toGroupConfig()
+    }
+
+    fun effectiveForGroup(groupId: Long): SmartModeSettings {
+        val ov = if (groupId > 0L) groupOverrides[groupId.toString()] else null
+        return if (ov == null) {
+            this
+        } else {
+            copy(
+                strategy = ov.strategy,
+                latencyWeight = ov.latencyWeight,
+                stabilityWeight = ov.stabilityWeight,
+                throughputWeight = ov.throughputWeight,
+                stickySession = ov.stickySession,
+                stickyTtlSec = ov.stickyTtlSec,
+                toleranceMs = ov.toleranceMs,
+                fastFailover = ov.fastFailover,
+                probeIntervalSec = ov.probeIntervalSec,
+                excludeInfoNodes = ov.excludeInfoNodes,
+                includeRegex = ov.includeRegex,
+                excludeRegex = ov.excludeRegex,
+                excludedNodeNames = ov.excludedNodeNames,
+                priorityRules = ov.priorityRules,
+            )
+        }
+    }
+
+    fun withGroupConfig(groupId: Long, cfg: SmartGroupConfig, enabled: Boolean = this.enabled): SmartModeSettings {
+        val cleaned = cfg.copy(
+            excludedNodeNames = cfg.excludedNodeNames.map(String::trim).filter(String::isNotEmpty).distinct(),
+        )
+        return if (groupId > 0L) {
+            copy(
+                enabled = enabled,
+                groupOverrides = groupOverrides + (groupId.toString() to cleaned),
+            )
+        } else {
+            copy(
+                enabled = enabled,
+                strategy = cleaned.strategy,
+                latencyWeight = cleaned.latencyWeight,
+                stabilityWeight = cleaned.stabilityWeight,
+                throughputWeight = cleaned.throughputWeight,
+                stickySession = cleaned.stickySession,
+                stickyTtlSec = cleaned.stickyTtlSec,
+                toleranceMs = cleaned.toleranceMs,
+                fastFailover = cleaned.fastFailover,
+                probeIntervalSec = cleaned.probeIntervalSec,
+                excludeInfoNodes = cleaned.excludeInfoNodes,
+                includeRegex = cleaned.includeRegex,
+                excludeRegex = cleaned.excludeRegex,
+                excludedNodeNames = cleaned.excludedNodeNames,
+                priorityRules = cleaned.priorityRules,
+            )
+        }
+    }
+
+    fun withoutGroup(groupId: Long): SmartModeSettings {
+        val key = groupId.toString()
+        if (groupId <= 0L || key !in groupOverrides) return this
+        return copy(groupOverrides = groupOverrides - key)
+    }
+
+    fun withoutGroupsMissingFrom(validGroupIds: Set<Long>): SmartModeSettings {
+        if (groupOverrides.isEmpty()) return this
+        val kept = groupOverrides.filterKeys { k -> k.toLongOrNull()?.let { it in validGroupIds } == true }
+        return if (kept.size == groupOverrides.size) this else copy(groupOverrides = kept)
+    }
+
+    fun remapGroups(remap: (Long) -> Long?): SmartModeSettings {
+        if (groupOverrides.isEmpty()) return this
+        val next = LinkedHashMap<String, SmartGroupConfig>()
+        for ((k, ov) in groupOverrides) {
+            val oldId = k.toLongOrNull() ?: continue
+            val newId = remap(oldId) ?: continue
+            if (newId > 0L) next[newId.toString()] = ov
+        }
+        return copy(groupOverrides = next)
+    }
+
     fun forGroup(groupId: Long, policy: Boolean): SmartModeSettings? =
         takeIf { enabled && active && !policy && groupId > 0 && groupId == activeGroupId }
+            ?.effectiveForGroup(groupId)
+
+    // Upgrade all stored intervals together, including subscriptions not open in the editor.
+    fun normalizeProbeIntervals(): SmartModeSettings {
+        if (probeIntervalSec >= 60 && groupOverrides.values.all { it.probeIntervalSec >= 60 }) return this
+        return copy(
+            probeIntervalSec = probeIntervalSec.coerceAtLeast(60),
+            groupOverrides = groupOverrides.mapValues { (_, cfg) ->
+                cfg.copy(probeIntervalSec = cfg.probeIntervalSec.coerceAtLeast(60))
+            },
+        )
+    }
+
     fun deselect() = copy(active = false, activeGroupId = 0L)
+}
+
+/**
+ * Canonicalizes persisted or user-supplied sing-box core log level values.
+ * Accepted canonical values: "disabled", "error", "warn", "info", "debug".
+ * Legacy aliases: "warning" -> "warn", "silent" / "none" / "off" -> "disabled", unknown/empty -> "info".
+ */
+fun normalizeCoreLogLevel(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "disabled", "silent", "none", "off" -> "disabled"
+    "error" -> "error"
+    "warn", "warning" -> "warn"
+    "debug" -> "debug"
+    else -> "info"
 }
 
 data class AppSettings(
     val outboundMode: OutboundMode = OutboundMode.RULE,
+    val coreLogLevel: String = DEFAULT_CORE_LOG_LEVEL,
     val serviceMode: ServiceMode = ServiceMode.VPN,
     val mixedPort: Int = 2080,
     val externalController: ExternalControllerSettings = ExternalControllerSettings(),
@@ -519,6 +667,8 @@ data class AppSettings(
         }
 
     companion object {
+        const val DEFAULT_CORE_LOG_LEVEL = "info"
+        val CORE_LOG_LEVELS: List<String> = listOf("disabled", "error", "warn", "info", "debug")
         const val DEFAULT_SYNC_FILE_NAME = "hacbox-sync-v1.json"
         val DEFAULT_SYNC_MODULES: Set<String> = linkedSetOf(
             "subscriptions",

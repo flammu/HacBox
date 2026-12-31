@@ -246,6 +246,67 @@ pub fn resolve_egress_route(snap: &StateSnapshot, wanted_group: &str) -> EgressR
     }
 }
 
+/// Structured route identity used to detect Smart leaf-only shifts without string parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EgressRouteIdentity {
+    mode: String,
+    mixed_port: u16,
+    policy_enabled: bool,
+    target_group_tag: String,
+    expected_direct: bool,
+    smart_group_id: Option<i64>,
+    active_leaf: String,
+}
+
+impl EgressRouteIdentity {
+    fn from_snapshot(snap: &StateSnapshot, desc: &EgressRouteDescriptor) -> Self {
+        let mode = {
+            let m = snap.settings.outbound_mode.trim();
+            if m.is_empty() {
+                "RULE".to_string()
+            } else {
+                m.to_ascii_uppercase()
+            }
+        };
+        let smart_group_id = desc
+            .active_leaf
+            .starts_with("smart:")
+            .then_some(snap.settings.smart_mode.active_group_id);
+        Self {
+            mode,
+            mixed_port: snap.settings.mixed_port,
+            policy_enabled: snap.settings.policy_groups_enabled.unwrap_or(false),
+            target_group_tag: desc.target_group_tag.clone(),
+            expected_direct: desc.expected_direct,
+            smart_group_id,
+            active_leaf: desc.active_leaf.clone(),
+        }
+    }
+
+    fn is_smart_leaf_shift_from(&self, prev: &Self) -> bool {
+        prev.smart_group_id.is_some()
+            && prev.smart_group_id == self.smart_group_id
+            && prev.mode == self.mode
+            && prev.mixed_port == self.mixed_port
+            && prev.policy_enabled == self.policy_enabled
+            && prev.target_group_tag == self.target_group_tag
+            && prev.expected_direct == self.expected_direct
+            && prev.active_leaf != self.active_leaf
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InFlightEgressProbe {
+    key: String,
+    core_epoch: u64,
+    route_epoch: u64,
+    host_epoch: u64,
+    target_group_tag: String,
+    expected_direct: bool,
+    is_smart: bool,
+    hydrated_core_snapshot: bool,
+}
+
 /// Deterministic, lock-local egress IP probe state machine mirroring Android `CoreController.kt`
 /// and Electron `useAppStore.ts` (`EgressProbeScheduler`). Zero I/O runs while locked.
 #[derive(Debug)]
@@ -259,6 +320,17 @@ pub struct EgressProbeCore {
     pub last_success_at: Option<Instant>,
     pub last_error: Option<String>,
     pub in_flight_probe_key: Option<String>,
+    in_flight: Option<InFlightEgressProbe>,
+    // Tracks an `on_core_status(Running|Stopped)` transition whose accompanying `StateSnapshot`
+    // has not yet arrived so `on_snapshot` coalesces into Probe #1 instead of cancelling it.
+    pending_core_snapshot_state: Option<CoreState>,
+    // Core epoch of a scheduled pre-flight probe timer (before `prepare_scheduled_probe`).
+    pending_timer_core_epoch: Option<u64>,
+    // Set when a Smart leaf shifts while a Smart probe is already in flight; triggers a quiet
+    // follow-up once the in-flight probe settles instead of repeatedly cancelling it.
+    deferred_smart_followup: bool,
+    // Keep the current proxy IP visible while a quiet Smart leaf follow-up probe refreshes.
+    smart_followup_keep_ip: bool,
     // A deduplicated request must not cancel the probe it depends on.
     active_probe_seq: u64,
     // Includes deduplicated probes but excludes requests still waiting on a timer.
@@ -266,6 +338,7 @@ pub struct EgressProbeCore {
     pub last_probe_key: Option<String>,
     pub last_core_sig: Option<String>,
     pub last_route_sig: Option<String>,
+    last_route_id: Option<EgressRouteIdentity>,
     pub last_expected_direct: Option<bool>,
     pub selected_target_group: String,
     cache: HashMap<String, (Instant, EgressIpInfo)>,
@@ -283,11 +356,17 @@ impl EgressProbeCore {
             last_success_at: None,
             last_error: None,
             in_flight_probe_key: None,
+            in_flight: None,
+            pending_core_snapshot_state: None,
+            pending_timer_core_epoch: None,
+            deferred_smart_followup: false,
+            smart_followup_keep_ip: false,
             active_probe_seq: 0,
             prepared_probe_seq: 0,
             last_probe_key: None,
             last_core_sig: None,
             last_route_sig: None,
+            last_route_id: None,
             last_expected_direct: None,
             selected_target_group: String::new(),
             cache: HashMap::new(),
@@ -334,10 +413,13 @@ impl EgressProbeCore {
 
     pub fn on_snapshot(&mut self, snap: &StateSnapshot) -> Option<EgressTrigger> {
         let desc = resolve_egress_route(snap, &self.selected_target_group);
+        let route_id = EgressRouteIdentity::from_snapshot(snap, &desc);
         if self.last_core_sig.is_none() {
             self.last_core_sig = Some(desc.core_sig);
             self.last_route_sig = Some(desc.route_sig);
+            self.last_route_id = Some(route_id);
             self.last_expected_direct = Some(desc.expected_direct);
+            self.pending_timer_core_epoch = Some(self.core_epoch);
             return Some(EgressTrigger {
                 force: false,
                 delay_ms: 0,
@@ -347,14 +429,23 @@ impl EgressProbeCore {
 
         let core_moved = self.last_core_sig.as_deref() != Some(desc.core_sig.as_str());
         let route_moved = self.last_route_sig.as_deref() != Some(desc.route_sig.as_str());
+        let smart_leaf_shift = self
+            .last_route_id
+            .as_ref()
+            .is_some_and(|prev| route_id.is_smart_leaf_shift_from(prev));
         self.last_core_sig = Some(desc.core_sig);
         self.last_route_sig = Some(desc.route_sig);
+        self.last_route_id = Some(route_id);
 
         if core_moved && matches!(snap.status.state, CoreState::Running | CoreState::Stopped) {
             self.core_epoch += 1;
             if route_moved {
                 self.route_epoch += 1;
             }
+            self.pending_core_snapshot_state = None;
+            self.deferred_smart_followup = false;
+            self.smart_followup_keep_ip = false;
+            self.pending_timer_core_epoch = Some(self.core_epoch);
             let delay_ms = if snap.status.state == CoreState::Running {
                 80
             } else {
@@ -367,8 +458,58 @@ impl EgressProbeCore {
             });
         }
 
+        // Coalesce the StateSnapshot accompanying `CoreEvent::CoreState(Running|Stopped)`:
+        // `on_core_status` already bumped `core_epoch` and scheduled Probe #1; do NOT bump
+        // `route_epoch` and cancel Probe #1 when the matching snapshot hydrates `last_route_sig`.
+        if !core_moved && self.pending_core_snapshot_state == Some(snap.status.state) {
+            self.pending_core_snapshot_state = None;
+            if self.pending_timer_core_epoch == Some(self.core_epoch) && self.in_flight.is_none() {
+                return None;
+            }
+            if let Some(ref mut inflight) = self.in_flight
+                && inflight.core_epoch == self.core_epoch
+                && inflight.target_group_tag == desc.target_group_tag
+                && inflight.expected_direct == desc.expected_direct
+            {
+                inflight.hydrated_core_snapshot = true;
+                if desc.active_leaf.starts_with("smart:") {
+                    inflight.is_smart = true;
+                }
+                return None;
+            }
+        }
+
         if route_moved && !matches!(snap.status.state, CoreState::Starting | CoreState::Stopping) {
+            // Coalesce Smart cold-start leaf shifts so an in-flight probe is NOT repeatedly
+            // cancelled on initial Smart batches.
+            if smart_leaf_shift && snap.status.state == CoreState::Running {
+                if self.pending_timer_core_epoch == Some(self.core_epoch)
+                    && self.in_flight.is_none()
+                {
+                    return None;
+                }
+                if self.in_flight.as_ref().is_some_and(|f| {
+                    f.is_smart
+                        && f.core_epoch == self.core_epoch
+                        && f.expected_direct == desc.expected_direct
+                }) {
+                    self.deferred_smart_followup = true;
+                    return None;
+                }
+                self.route_epoch += 1;
+                self.smart_followup_keep_ip = true;
+                self.pending_timer_core_epoch = Some(self.core_epoch);
+                return Some(EgressTrigger {
+                    force: false,
+                    delay_ms: 400,
+                    retry_step: 0,
+                });
+            }
+
             self.route_epoch += 1;
+            self.deferred_smart_followup = false;
+            self.smart_followup_keep_ip = false;
+            self.pending_timer_core_epoch = Some(self.core_epoch);
             let delay_ms = if snap.status.state == CoreState::Running {
                 120
             } else {
@@ -393,6 +534,10 @@ impl EgressProbeCore {
         match status.state {
             CoreState::Running => {
                 self.core_epoch += 1;
+                self.pending_core_snapshot_state = Some(CoreState::Running);
+                self.pending_timer_core_epoch = Some(self.core_epoch);
+                self.deferred_smart_followup = false;
+                self.smart_followup_keep_ip = false;
                 Some(EgressTrigger {
                     force: false,
                     delay_ms: 80,
@@ -401,13 +546,20 @@ impl EgressProbeCore {
             }
             CoreState::Stopped if prev.is_some() => {
                 self.core_epoch += 1;
+                self.pending_core_snapshot_state = Some(CoreState::Stopped);
+                self.pending_timer_core_epoch = Some(self.core_epoch);
+                self.deferred_smart_followup = false;
+                self.smart_followup_keep_ip = false;
                 Some(EgressTrigger {
                     force: false,
                     delay_ms: 120,
                     retry_step: 0,
                 })
             }
-            _ => None,
+            _ => {
+                self.pending_core_snapshot_state = None;
+                None
+            }
         }
     }
 
@@ -424,6 +576,9 @@ impl EgressProbeCore {
             && (desc.target_group_tag.is_empty() || desc.target_group_tag == group_tag)
         {
             self.route_epoch += 1;
+            self.deferred_smart_followup = false;
+            self.smart_followup_keep_ip = false;
+            self.pending_timer_core_epoch = Some(self.core_epoch);
             return Some(EgressTrigger {
                 force: true,
                 delay_ms: 220,
@@ -436,6 +591,9 @@ impl EgressProbeCore {
     pub fn on_set_target_group(&mut self, tag: String) -> EgressTrigger {
         self.selected_target_group = tag;
         self.route_epoch += 1;
+        self.deferred_smart_followup = false;
+        self.smart_followup_keep_ip = false;
+        self.pending_timer_core_epoch = Some(self.core_epoch);
         EgressTrigger {
             force: true,
             delay_ms: 0,
@@ -448,8 +606,12 @@ impl EgressProbeCore {
         self.cache.clear();
         self.last_probe_key = None;
         self.in_flight_probe_key = None;
+        self.in_flight = None;
+        self.deferred_smart_followup = false;
+        self.smart_followup_keep_ip = false;
         if self.app_foreground && self.dashboard_visible {
             self.pending_resync = false;
+            self.pending_timer_core_epoch = Some(self.core_epoch);
             Some(EgressTrigger {
                 force: false,
                 delay_ms: 600,
@@ -539,6 +701,7 @@ impl EgressProbeCore {
         now: Instant,
     ) -> EgressPrepareOutcome {
         self.prepared_probe_seq = seq;
+        self.pending_timer_core_epoch = None;
         let outcome = self.prepare_probe(snap, force, now);
         match outcome {
             EgressPrepareOutcome::SkipAlreadyFresh
@@ -548,6 +711,7 @@ impl EgressProbeCore {
             EgressPrepareOutcome::Run { .. } => self.active_probe_seq = seq,
             _ => {
                 self.in_flight_probe_key = None;
+                self.in_flight = None;
                 self.active_probe_seq = seq;
             }
         }
@@ -567,7 +731,9 @@ impl EgressProbeCore {
         self.last_expected_direct = Some(desc.expected_direct);
         let key = self.probe_key(&desc);
         let route_changed = self.last_probe_key.as_deref() != Some(key.as_str());
-        let clear_stale_ip = path_flipped || (route_changed && desc.use_proxy);
+        let keep_ip_for_smart_refresh = std::mem::take(&mut self.smart_followup_keep_ip);
+        let clear_stale_ip =
+            path_flipped || (!keep_ip_for_smart_refresh && route_changed && desc.use_proxy);
 
         if !force && (!self.app_foreground || !self.dashboard_visible) {
             self.pending_resync = true;
@@ -581,6 +747,8 @@ impl EgressProbeCore {
             self.last_probe_key = Some(key.clone());
             self.last_error = None;
             self.pending_resync = false;
+            self.in_flight_probe_key = None;
+            self.in_flight = None;
             return EgressPrepareOutcome::CacheHit {
                 info,
                 probe_key: key,
@@ -603,6 +771,16 @@ impl EgressProbeCore {
         };
 
         self.in_flight_probe_key = Some(key.clone());
+        self.in_flight = Some(InFlightEgressProbe {
+            key: key.clone(),
+            core_epoch: self.core_epoch,
+            route_epoch: self.route_epoch,
+            host_epoch: self.host_epoch,
+            target_group_tag: desc.target_group_tag.clone(),
+            expected_direct: desc.expected_direct,
+            is_smart: desc.active_leaf.starts_with("smart:"),
+            hydrated_core_snapshot: false,
+        });
         self.pending_resync = false;
 
         EgressPrepareOutcome::Run {
@@ -617,6 +795,7 @@ impl EgressProbeCore {
     pub fn record_success(&mut self, key: &str, info: EgressIpInfo, now: Instant) {
         if self.in_flight_probe_key.as_deref() == Some(key) {
             self.in_flight_probe_key = None;
+            self.in_flight = None;
         }
         self.last_probe_key = Some(key.to_string());
         self.last_success_at = Some(now);
@@ -637,6 +816,7 @@ impl EgressProbeCore {
     pub fn record_failure(&mut self, key: &str, err: String, retry_step: u8) -> Option<(u64, u8)> {
         if self.in_flight_probe_key.as_deref() == Some(key) {
             self.in_flight_probe_key = None;
+            self.in_flight = None;
         }
         self.last_error = Some(err);
         if self.app_foreground && self.dashboard_visible {
@@ -652,7 +832,35 @@ impl EgressProbeCore {
     pub fn clear_in_flight(&mut self, key: &str) {
         if self.in_flight_probe_key.as_deref() == Some(key) {
             self.in_flight_probe_key = None;
+            self.in_flight = None;
         }
+    }
+
+    pub fn take_deferred_smart_followup(
+        &mut self,
+        snap: Option<&StateSnapshot>,
+        completed_key: &str,
+        succeeded: bool,
+    ) -> Option<EgressTrigger> {
+        if !std::mem::take(&mut self.deferred_smart_followup) {
+            return None;
+        }
+        let s = snap?;
+        if s.status.state != CoreState::Running {
+            return None;
+        }
+        let desc = resolve_egress_route(s, &self.selected_target_group);
+        if !desc.active_leaf.starts_with("smart:") || self.probe_key(&desc) == completed_key {
+            return None;
+        }
+        self.route_epoch += 1;
+        self.smart_followup_keep_ip = succeeded;
+        self.pending_timer_core_epoch = Some(self.core_epoch);
+        Some(EgressTrigger {
+            force: false,
+            delay_ms: if succeeded { 400 } else { 150 },
+            retry_step: 0,
+        })
     }
 
     pub fn accepts_probe(
@@ -663,7 +871,25 @@ impl EgressProbeCore {
     ) -> bool {
         snap.is_some_and(|s| {
             let desc = resolve_egress_route(s, &self.selected_target_group);
-            info.is_direct == desc.expected_direct && key == self.probe_key(&desc)
+            if info.is_direct != desc.expected_direct {
+                return false;
+            }
+            if key == self.probe_key(&desc) {
+                return true;
+            }
+            // Accept an in-flight probe on the exact same core/route/host epoch & target group
+            // when Smart cold-start shifted its leaf mid-flight or when the post-Connect snapshot
+            // hydrated runtime_groups after Probe #1 already started.
+            self.in_flight.as_ref().is_some_and(|f| {
+                f.key == key
+                    && f.core_epoch == self.core_epoch
+                    && f.route_epoch == self.route_epoch
+                    && f.host_epoch == self.host_epoch
+                    && f.target_group_tag == desc.target_group_tag
+                    && f.expected_direct == desc.expected_direct
+                    && ((f.is_smart && desc.active_leaf.starts_with("smart:"))
+                        || f.hydrated_core_snapshot)
+            })
         })
     }
 
@@ -3084,10 +3310,11 @@ impl RuntimeController {
                 if self.connections_visible.load(Ordering::Acquire)
                     && let Ok(conns) = self.core.connections_list()
                 {
+                    let now_ms = crate::app_state::current_unix_ms();
                     self.app_handle.update(move |st, _| {
                         if st.page == NavPage::Connections && st.status.state == CoreState::Running
                         {
-                            st.connections = conns;
+                            st.apply_connections(conns, now_ms);
                         }
                     });
                 }
@@ -4109,6 +4336,12 @@ impl RuntimeController {
                     if clear_stale_ip {
                         self.app_handle
                             .update(move |st, _| st.defer_egress_probe(seq));
+                    } else {
+                        self.app_handle.update(move |st, _| {
+                            if st.egress_probe_seq <= seq {
+                                st.egress_loading = false;
+                            }
+                        });
                     }
                     return;
                 }
@@ -4127,7 +4360,14 @@ impl RuntimeController {
                     });
                     return;
                 }
-                EgressPrepareOutcome::SkipAlreadyFresh => return,
+                EgressPrepareOutcome::SkipAlreadyFresh => {
+                    self.app_handle.update(move |st, _| {
+                        if st.egress_probe_seq <= seq {
+                            st.egress_loading = false;
+                        }
+                    });
+                    return;
+                }
                 EgressPrepareOutcome::Run {
                     probe_key,
                     target_group_tag,
@@ -4160,23 +4400,46 @@ impl RuntimeController {
 
         let mut result = self.core.egress_inspect(&target_group_tag);
         if result.is_err() && !force && retry_step == 0 {
-            // Two-stage silent confirm retry (1200ms) matching Android/Electron before surfacing error.
-            let deadline = Instant::now() + Duration::from_millis(EGRESS_CONFIRM_RETRY_MS);
-            while Instant::now() < deadline {
-                if self.shutdown_started.load(Ordering::Acquire)
-                    || self.egress_core.lock().unwrap().active_probe_seq != seq
-                {
-                    return;
+            // Skip confirm-retry sleep when a newer probe or a deferred Smart leaf shift is
+            // already waiting so we switch immediately to the fresher route.
+            let should_confirm_retry = {
+                let core = self.egress_core.lock().unwrap();
+                core.active_probe_seq == seq
+                    && !core.deferred_smart_followup
+                    && self.egress_probe_seq.load(Ordering::Acquire) <= seq
+            };
+            if should_confirm_retry {
+                // Two-stage silent confirm retry (1200ms) matching Android/Electron before surfacing error.
+                let deadline = Instant::now() + Duration::from_millis(EGRESS_CONFIRM_RETRY_MS);
+                let mut aborted = false;
+                while Instant::now() < deadline {
+                    if self.shutdown_started.load(Ordering::Acquire) {
+                        return;
+                    }
+                    {
+                        let core = self.egress_core.lock().unwrap();
+                        if core.active_probe_seq != seq {
+                            return;
+                        }
+                        if core.deferred_smart_followup
+                            || self.egress_probe_seq.load(Ordering::Acquire) > seq
+                        {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(rem.min(Duration::from_millis(50)));
                 }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(rem.min(Duration::from_millis(50)));
+                if !aborted {
+                    if self.shutdown_started.load(Ordering::Acquire)
+                        || self.egress_core.lock().unwrap().active_probe_seq != seq
+                    {
+                        return;
+                    }
+                    result = self.core.egress_inspect(&target_group_tag);
+                }
             }
-            if self.shutdown_started.load(Ordering::Acquire)
-                || self.egress_core.lock().unwrap().active_probe_seq != seq
-            {
-                return;
-            }
-            result = self.core.egress_inspect(&target_group_tag);
         }
 
         if self.shutdown_started.load(Ordering::Acquire) {
@@ -4185,38 +4448,69 @@ impl RuntimeController {
         match result {
             Ok(info) => {
                 let current = self.latest_snapshot.lock().unwrap().clone();
-                let mut core = self.egress_core.lock().unwrap();
-                if core.active_probe_seq != seq {
-                    return;
-                }
-                let accepted = info.is_direct == expected_direct
-                    && core.accepts_probe(current.as_ref(), &probe_key, &info);
-                if accepted {
-                    core.record_success(&probe_key, info.clone(), Instant::now());
-                } else {
-                    core.clear_in_flight(&probe_key);
-                }
-                drop(core);
+                let newer_scheduled = self.egress_probe_seq.load(Ordering::Acquire) > seq;
+                let (accepted, followup) = {
+                    let mut core = self.egress_core.lock().unwrap();
+                    if core.active_probe_seq != seq {
+                        return;
+                    }
+                    let accepted = info.is_direct == expected_direct
+                        && core.accepts_probe(current.as_ref(), &probe_key, &info);
+                    if accepted {
+                        core.record_success(&probe_key, info.clone(), Instant::now());
+                    } else {
+                        core.clear_in_flight(&probe_key);
+                    }
+                    let followup =
+                        core.take_deferred_smart_followup(current.as_ref(), &probe_key, accepted);
+                    (accepted, followup)
+                };
+                let keep_loading = newer_scheduled || followup.is_some();
                 self.app_handle.update(move |st, _| {
                     if st.egress_probe_seq != seq {
                         return;
                     }
                     if accepted {
                         st.apply_egress_result(info);
-                    } else {
+                    } else if !keep_loading {
                         st.egress_loading = false;
                     }
                 });
+                if let Some(trig) = followup {
+                    self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
+                }
             }
             Err(e) => {
                 let err_msg = e.to_string();
-                let next_backoff = {
+                let current = self.latest_snapshot.lock().unwrap().clone();
+                let newer_scheduled = self.egress_probe_seq.load(Ordering::Acquire) > seq;
+                let (followup, next_backoff) = {
                     let mut core = self.egress_core.lock().unwrap();
                     if core.active_probe_seq != seq {
                         return;
                     }
-                    core.record_failure(&probe_key, err_msg.clone(), retry_step)
+                    if let Some(trig) =
+                        core.take_deferred_smart_followup(current.as_ref(), &probe_key, false)
+                    {
+                        core.clear_in_flight(&probe_key);
+                        (Some(trig), None)
+                    } else if newer_scheduled {
+                        core.clear_in_flight(&probe_key);
+                        (None, None)
+                    } else {
+                        (
+                            None,
+                            core.record_failure(&probe_key, err_msg.clone(), retry_step),
+                        )
+                    }
                 };
+                if let Some(trig) = followup {
+                    self.schedule_egress_probe(trig.force, trig.delay_ms, trig.retry_step);
+                    return;
+                }
+                if newer_scheduled {
+                    return;
+                }
                 // Quiet inline error state on Dashboard (ZERO ToastTone::Error spam!).
                 self.app_handle.update(move |st, _| {
                     if st.egress_probe_seq != seq {
@@ -5700,6 +5994,135 @@ mod tests {
             .expect("fg+dashboard host network change schedules 600ms");
         assert_eq!(net_trig.delay_ms, 600);
         assert_eq!(core.cache_len(), 0);
+    }
+
+    #[test]
+    fn egress_connect_coalesces_core_status_with_accompanying_snapshot() {
+        let now = Instant::now();
+        let mut core = EgressProbeCore::new(true, true);
+
+        let stopped = make_snap(CoreState::Stopped, "RULE", false, 1);
+        assert!(core.on_snapshot(&stopped).is_some());
+        if let EgressPrepareOutcome::Run { probe_key, .. } =
+            core.prepare_scheduled_probe(1, &stopped, false, now)
+        {
+            core.record_success(&probe_key, make_egress("192.0.2.1", "CN", true), now);
+        }
+
+        // CoreState(Running) arrives first and schedules Probe #1 (delay=80ms).
+        let running = make_snap(CoreState::Running, "RULE", false, 1);
+        let t1 = core
+            .on_core_status(&running.status)
+            .expect("CoreState(Running) must schedule Probe #1");
+        assert_eq!(t1.delay_ms, 80);
+        let route_epoch_before = core.route_epoch;
+
+        // Accompanying StateSnapshot arrives before Probe #1 fires -> MUST coalesce without
+        // bumping route_epoch or scheduling Probe #2!
+        assert!(
+            core.on_snapshot(&running).is_none(),
+            "accompanying StateSnapshot must not cancel Probe #1"
+        );
+        assert_eq!(core.route_epoch, route_epoch_before);
+
+        // Probe #1 runs against the already-hydrated snapshot and succeeds cleanly.
+        match core.prepare_scheduled_probe(2, &running, false, now) {
+            EgressPrepareOutcome::Run {
+                probe_key,
+                expected_direct,
+                clear_stale_ip,
+                ..
+            } => {
+                assert!(!expected_direct);
+                assert!(clear_stale_ip);
+                assert!(core.accepts_probe(
+                    Some(&running),
+                    &probe_key,
+                    &make_egress("198.51.100.2", "JP", false)
+                ));
+                core.record_success(&probe_key, make_egress("198.51.100.2", "JP", false), now);
+            }
+            other => panic!("expected Run for Probe #1, got {other:?}"),
+        }
+
+        // A real subsequent route change (node switch p1 -> p2) still bumps route_epoch.
+        let switched = make_snap(CoreState::Running, "RULE", false, 2);
+        let t_sw = core
+            .on_snapshot(&switched)
+            .expect("subsequent node switch must re-probe");
+        assert_eq!(t_sw.delay_ms, 120);
+        assert_eq!(core.route_epoch, route_epoch_before + 1);
+    }
+
+    #[test]
+    fn egress_smart_cold_start_coalesces_in_flight_leaf_shifts_and_schedules_followup() {
+        let now = Instant::now();
+        let mut core = EgressProbeCore::new(true, true);
+
+        let make_smart_snap = |leaf: &str| {
+            let mut s = make_snap(CoreState::Running, "RULE", false, 1);
+            s.settings.smart_mode.enabled = true;
+            s.settings.smart_mode.active = true;
+            s.settings.smart_mode.active_group_id = 1;
+            s.runtime_groups = Some(vec![OutboundGroupSnapshot {
+                tag: "proxy".into(),
+                group_type: "smart".into(),
+                selected: leaf.into(),
+                resolved: leaf.into(),
+                ..Default::default()
+            }]);
+            s
+        };
+
+        let stopped = make_snap(CoreState::Stopped, "RULE", false, 1);
+        let _ = core.on_snapshot(&stopped);
+        let snap1 = make_smart_snap("node_1");
+        assert!(core.on_core_status(&snap1.status).is_some());
+        assert!(core.on_snapshot(&snap1).is_none());
+
+        // Probe #1 starts for node_1.
+        let probe1_key = match core.prepare_scheduled_probe(2, &snap1, false, now) {
+            EgressPrepareOutcome::Run { probe_key, .. } => probe_key,
+            other => panic!("expected Run for Smart Probe #1, got {other:?}"),
+        };
+        let route_epoch_during_flight = core.route_epoch;
+
+        // Smart shifts leaf twice during initial batches (node_1 -> node_5 -> node_9).
+        // Neither shift may cancel Probe #1 or bump route_epoch mid-flight!
+        let snap2 = make_smart_snap("node_5");
+        let snap3 = make_smart_snap("node_9");
+        assert!(core.on_snapshot(&snap2).is_none());
+        assert!(core.on_snapshot(&snap3).is_none());
+        assert_eq!(core.route_epoch, route_epoch_during_flight);
+
+        // Probe #1 finishes with valid proxy egress IP -> MUST be accepted immediately,
+        // and schedules a quiet 400ms follow-up for node_9 without clearing the displayed IP.
+        let info1 = make_egress("198.51.100.10", "HK", false);
+        assert!(
+            core.accepts_probe(Some(&snap3), &probe1_key, &info1),
+            "in-flight Smart probe must not be discarded on leaf drift"
+        );
+        core.record_success(&probe1_key, info1, now);
+        let followup = core
+            .take_deferred_smart_followup(Some(&snap3), &probe1_key, true)
+            .expect("must schedule follow-up after Smart leaf drifted mid-flight");
+        assert_eq!(followup.delay_ms, 400);
+        assert!(!followup.force);
+
+        match core.prepare_scheduled_probe(3, &snap3, false, now) {
+            EgressPrepareOutcome::Run {
+                clear_stale_ip,
+                expected_direct,
+                ..
+            } => {
+                assert!(!expected_direct);
+                assert!(
+                    !clear_stale_ip,
+                    "Smart follow-up refresh must keep current proxy IP visible"
+                );
+            }
+            other => panic!("expected Run for Smart follow-up, got {other:?}"),
+        }
     }
 
     #[test]

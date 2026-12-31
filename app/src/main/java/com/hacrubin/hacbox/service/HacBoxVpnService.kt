@@ -90,6 +90,28 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
+// A missing notification (for example, permission denied) does not establish demotion.
+internal inline fun recoverForegroundIfDemoted(
+    eligible: () -> Boolean,
+    notificationFlags: () -> Int?,
+    promote: () -> Unit,
+    onFailure: (String, Exception) -> Unit,
+) {
+    if (!eligible()) return
+    val flags = try {
+        notificationFlags()
+    } catch (e: Exception) {
+        onFailure("query", e)
+        return
+    } ?: return
+    if (flags and Notification.FLAG_FOREGROUND_SERVICE != 0 || !eligible()) return
+    try {
+        promote()
+    } catch (e: Exception) {
+        onFailure("promote", e)
+    }
+}
+
 // A late rejection can follow a successful subscription refresh or deletion.
 // The old live core can be restored, but its numeric IDs may no longer exist in Room.
 internal fun rollbackRuntimeSelection(
@@ -294,6 +316,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         private const val CHANNEL_ID = "hacbox_vpn_channel"
         private const val NOTIFICATION_ID = 1001
         private const val FG_POLL_INTERVAL_MS = 1000L
+        private const val FG_NOTIFICATION_MIN_INTERVAL_MS = 2500L
         private const val BG_SCREEN_ON_POLL_INTERVAL_MS = 2000L
         private const val BG_NOTIFICATION_MIN_INTERVAL_MS = 4000L
         private const val SCREEN_OFF_HEARTBEAT_MS = 60_000L
@@ -452,6 +475,15 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             }
             runCatching { context.startService(intent) }.onFailure { context.stopService(intent) }
         }
+
+        /**
+         * Restores foreground service promotion if an OEM ROM (e.g. ColorOS / Android 17)
+         * stripped `FLAG_FOREGROUND_SERVICE` while MainActivity was in the foreground.
+         * Called synchronously from MainActivity.onPause() before returning to the launcher.
+         */
+        fun ensureForegroundOnActivityPause() {
+            activeInstance?.ensureForegroundIfDemoted()
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -514,7 +546,11 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     @Volatile
     private var activeCoreIpv6Mode: Ipv6Mode = Ipv6Mode.ENABLE
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
+    private val foregroundEligible = AtomicBoolean(false)
     @Volatile private var activeNotificationTitle: String = "HacBox"
+    @Volatile private var lastNotifProxyLineCached: String = ""
+    @Volatile private var lastNotifDirectLineCached: String = ""
+    @Volatile private var lastNotifTotalSubCached: String = ""
     private var cachedProxyLabel: String = "Proxy"
     private var cachedDirectLabel: String = "Direct"
     private var cachedDisconnectLabel: String = "Disconnect"
@@ -557,6 +593,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                foregroundEligible.set(false)
                 startJob?.cancel()
                 reloads.cancelChildren()
                 serviceScope.launch {
@@ -569,6 +606,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 } else {
                     "Starting sing-box…"
                 }
+                foregroundEligible.set(true)
                 promoteToForeground(reloadTitle)
                 serviceScope.launch(reloads) {
                     try {
@@ -584,6 +622,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 }
             }
             ACTION_START, null -> {
+                foregroundEligible.set(true)
                 promoteToForeground("Starting sing-box…")
                 if (startJob?.isActive == true) return START_STICKY
                 startJob = serviceScope.launch {
@@ -602,6 +641,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     override fun onRevoke() {
+        foregroundEligible.set(false)
         startJob?.cancel()
         reloads.cancelChildren()
         serviceScope.launch {
@@ -611,6 +651,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     override fun onDestroy() {
+        foregroundEligible.set(false)
         val wasActive = activeInstance === this
         if (wasActive) activeInstance = null
         serviceScope.cancel()
@@ -1201,16 +1242,21 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             baseSingBoxJson
         }
 
-        val checkRes = CoreBridge.checkConfig(singBoxJson)
-        if (checkRes.isFailure) {
-            val msg = checkRes.exceptionOrNull()?.message ?: "Config validation error"
-            handlePreStopFailureLocked(
-                isReloadOnly = isReloadOnly,
-                attemptedSettings = effectiveSettings,
-                observedSettingsRev = observedSettingsRev,
-                failureMessage = "Config validation failed: $msg",
-            )
-            return
+        // On live reloads, validate candidate JSON before tearing down the active tunnel.
+        // On cold start (core already stopped), CoreBridge.start() performs the same validation
+        // directly, avoiding double box.New() compilation of large Smart/rule-set configs.
+        if (isReloadOnly || CoreBridge.isRunning()) {
+            val checkRes = CoreBridge.checkConfig(singBoxJson)
+            if (checkRes.isFailure) {
+                val msg = checkRes.exceptionOrNull()?.message ?: "Config validation error"
+                handlePreStopFailureLocked(
+                    isReloadOnly = isReloadOnly,
+                    attemptedSettings = effectiveSettings,
+                    observedSettingsRev = observedSettingsRev,
+                    failureMessage = "Config validation failed: $msg",
+                )
+                return
+            }
         }
 
         val safeController = effectiveSettings.externalController.withoutConflictingPort(effectiveSettings.mixedPort)
@@ -2220,7 +2266,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     val contentChanged = titleChanged || proxyLine != lastNotifProxyLine ||
                         directLine != lastNotifDirectLine ||
                         totalSub != lastNotifTotalSub
-                    if (contentChanged && (inForeground || titleChanged || nowMs - lastNotifPostMs >= BG_NOTIFICATION_MIN_INTERVAL_MS)) {
+                    val notifMinInterval = if (inForeground) FG_NOTIFICATION_MIN_INTERVAL_MS else BG_NOTIFICATION_MIN_INTERVAL_MS
+                    if (contentChanged && (titleChanged || nowMs - lastNotifPostMs >= notifMinInterval)) {
                         lastNotifTitle = activeNotificationTitle
                         lastNotifProxyLine = proxyLine
                         lastNotifDirectLine = directLine
@@ -2272,6 +2319,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     private suspend fun stopCoreAndSelfLocked() {
+        foregroundEligible.set(false)
         unregisterNetworkCallback()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
@@ -2708,7 +2756,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     private fun promoteToForeground(text: String) {
-        val notification = buildNotification(title = "HacBox", contentText = text)
+        promoteToForegroundNotification(buildNotification(title = "HacBox", contentText = text))
+    }
+
+    private fun promoteToForegroundNotification(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -2718,6 +2769,39 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun ensureForegroundIfDemoted() {
+        recoverForegroundIfDemoted(
+            eligible = { foregroundEligible.get() && CoreBridge.isRunning() },
+            notificationFlags = {
+                val manager = cachedNotificationManager ?: getSystemService(NotificationManager::class.java)
+                manager?.activeNotifications?.firstOrNull { it.id == NOTIFICATION_ID }?.notification?.flags
+            },
+            promote = { restoreForegroundNotification() },
+            onFailure = { step, error ->
+                android.util.Log.w("HacBoxVpnService", "Foreground $step failed (${error.javaClass.simpleName})")
+            },
+        )
+    }
+
+    private fun restoreForegroundNotification() {
+        val proxyLine = lastNotifProxyLineCached
+        val directLine = lastNotifDirectLineCached
+        val totalSub = lastNotifTotalSubCached
+        val notif = if (proxyLine.isNotBlank()) {
+            val detail = if (directLine.isNotBlank()) "$proxyLine\n$directLine" else proxyLine
+            buildNotification(
+                title = activeNotificationTitle,
+                contentText = proxyLine,
+                bigText = detail,
+                subText = totalSub.ifBlank { null },
+            )
+        } else {
+            buildNotification(title = activeNotificationTitle, contentText = cachedProxyLabel)
+        }
+        if (!foregroundEligible.get() || !CoreBridge.isRunning()) return
+        promoteToForegroundNotification(notif)
     }
 
     /**
@@ -2743,6 +2827,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         directLine: String,
         totalSub: String,
     ) {
+        lastNotifProxyLineCached = proxyLine
+        lastNotifDirectLineCached = directLine
+        lastNotifTotalSubCached = totalSub
         val detail = "$proxyLine\n$directLine"
         val nm = cachedNotificationManager ?: getSystemService(NotificationManager::class.java) ?: return
         nm.notify(

@@ -229,6 +229,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        com.hacrubin.hacbox.service.HacBoxVpnService.ensureForegroundOnActivityPause()
         (application as? HacBoxApp)?.coreController?.setAppForeground(false)
         super.onPause()
     }

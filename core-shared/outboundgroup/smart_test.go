@@ -3,6 +3,7 @@ package outboundgroup
 import (
 	"container/list"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 type smartTestNode struct {
@@ -30,6 +32,7 @@ type smartTestNode struct {
 }
 
 func (n smartTestNode) Tag() string       { return n.tag }
+func (n smartTestNode) Type() string      { return "shadowsocks" }
 func (n smartTestNode) Network() []string { return []string{"tcp", "udp"} }
 func smartTestPool(t *testing.T, size int) *Smart {
 	t.Helper()
@@ -945,5 +948,492 @@ func TestSmartPerGroupOverridesAndManualExclude(t *testing.T) {
 	pruned := remapped.WithoutGroup(42)
 	if len(pruned.GroupOverrides) != 0 {
 		t.Fatalf("WithoutGroup did not remove override: %+v", pruned.GroupOverrides)
+	}
+}
+
+type stubSmartCacheFile struct {
+	adapter.CacheFile
+	mu       sync.Mutex
+	selected map[string]string
+}
+
+func newStubSmartCacheFile() *stubSmartCacheFile {
+	return &stubSmartCacheFile{selected: make(map[string]string)}
+}
+
+func (c *stubSmartCacheFile) LoadSelected(group string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.selected[group]
+}
+
+func (c *stubSmartCacheFile) StoreSelected(group string, selected string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if selected == "" {
+		delete(c.selected, group)
+	} else {
+		c.selected[group] = selected
+	}
+	return nil
+}
+
+type stubSmartOutboundManager struct {
+	adapter.OutboundManager
+	outbounds map[string]adapter.Outbound
+}
+
+func (m *stubSmartOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
+	ob, ok := m.outbounds[tag]
+	return ob, ok
+}
+
+func TestSmartStaleSeededIncumbentFastFailover(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &Smart{
+		ctx:     ctx,
+		cancel:  cancel,
+		sites:   map[string]*list.Element{},
+		wake:    make(chan struct{}, 1),
+		history: urltest.NewHistoryStorage(),
+	}
+	s.opts.Settings = topology.DefaultSmartConfig()
+	s.opts.URL = srv.URL + "/generate_204"
+	s.weights = smartWeights(s.opts.Settings)
+	t.Cleanup(func() { s.Close(); s.history.Close() })
+
+	// Observe the published leaf without triggering ranking via NowTag.
+	release := make(chan struct{})
+	dead := &smartNode{
+		Outbound: smartProbeOutbound{
+			tag: "n_dead",
+			dial: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+				select {
+				case <-release:
+					return nil, errors.New("timeout")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		},
+		boost:     1,
+		seedDelay: 50,
+	}
+	live := &smartNode{
+		Outbound: smartProbeOutbound{
+			tag: "n_live",
+			dial: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, srv.Listener.Addr().String())
+			},
+		},
+		boost:     1,
+		seedDelay: 120,
+	}
+	s.nodes = []*smartNode{dead, live}
+	s.opts.Outbounds = []string{"n_dead", "n_live"}
+	s.primary = "n_dead"
+	s.setActiveLeaf(s.primary)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.probe(s.ctx)
+	}()
+
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if s.ActiveLeaf() == "n_live" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got := s.ActiveLeaf()
+	close(release)
+	<-done
+	if got != "n_live" {
+		t.Fatalf("expected live candidate before hanging incumbent finished, got %s", got)
+	}
+	s.mu.Lock()
+	deadFailed := dead.probeFailed
+	s.mu.Unlock()
+	if !deadFailed {
+		t.Fatal("expected dead node to be marked probeFailed after probe timeout")
+	}
+}
+
+func startSmartWithCache(t *testing.T, cache adapter.CacheFile, outbounds []string, initial map[string]int) *Smart {
+	t.Helper()
+	history := urltest.NewHistoryStorage()
+	t.Cleanup(func() { history.Close() })
+	mgr := &stubSmartOutboundManager{
+		outbounds: map[string]adapter.Outbound{
+			"n_1": smartTestNode{tag: "n_1"},
+			"n_2": smartTestNode{tag: "n_2"},
+			"n_3": smartTestNode{tag: "n_3"},
+		},
+	}
+
+	ctx := service.ContextWith[adapter.CacheFile](t.Context(), cache)
+	ctx = service.ContextWith[adapter.OutboundManager](ctx, mgr)
+	ctx = service.ContextWithPtr[urltest.HistoryStorage](ctx, history)
+	ob, err := NewSmart(ctx, nil, nil, "proxy", SmartOptions{
+		Outbounds:     outbounds,
+		Settings:      topology.DefaultSmartConfig(),
+		InitialDelays: initial,
+	})
+	if err != nil {
+		t.Fatalf("NewSmart: %v", err)
+	}
+	s := ob.(*Smart)
+	if err := s.Start(adapter.StartStateStart, nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	return s
+}
+
+func TestSmartCachePersistenceAndResetWipe(t *testing.T) {
+	cache := newStubSmartCacheFile()
+	// Session 1: live-verify n_2 as winner and close to flush cache.db.
+	s1 := startSmartWithCache(t, cache, []string{"n_1", "n_2", "n_3"}, nil)
+	now := time.Now()
+	s1.mu.Lock()
+	s1.nodes[0].sample(&adapter.URLTestHistory{Time: now, Delay: 260})
+	s1.nodes[1].sample(&adapter.URLTestHistory{Time: now, Delay: 75})
+	s1.nodes[2].sample(&adapter.URLTestHistory{Time: now, Delay: 150})
+	s1.recomputePrimaryLocked(now)
+	s1.mu.Unlock()
+	if got := s1.NowTag(); got != "n_2" {
+		t.Fatalf("session 1 expected n_2, got %s", got)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatalf("s1.Close: %v", err)
+	}
+	if raw := cache.LoadSelected("hacbox:smart:v1:proxy"); raw == "" {
+		t.Fatal("expected Smart Close() to persist state in cache.db")
+	}
+
+	// Session 2: cold restart restores n_2 as warm primary and seedDelay hints with count == 0.
+	s2 := startSmartWithCache(t, cache, []string{"n_1", "n_2", "n_3"}, map[string]int{"n_1": 90})
+	if got := s2.NowTag(); got != "n_2" {
+		t.Fatalf("session 2 expected restored warm primary n_2, got %s", got)
+	}
+	s2.mu.Lock()
+	n2Count := s2.nodes[1].count
+	n2Seed := s2.nodes[1].seedDelay
+	s2.mu.Unlock()
+	if n2Count != 0 || n2Seed != 75 {
+		t.Fatalf("expected unverified seedDelay=75 with count=0, got count=%d seed=%.0f", n2Count, n2Seed)
+	}
+
+	// ResetStats must wipe cache.db and subsequent Close() must not re-write cleared state.
+	s2.ResetStats()
+	if raw := cache.LoadSelected("hacbox:smart:v1:proxy"); raw != "" {
+		t.Fatalf("expected ResetStats to clear persisted cache entry, got %q", raw)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatalf("s2.Close: %v", err)
+	}
+	if raw := cache.LoadSelected("hacbox:smart:v1:proxy"); raw != "" {
+		t.Fatalf("Close after ResetStats unexpectedly re-persisted %q", raw)
+	}
+
+	// Expired persisted entries (>24h old) must be ignored cleanly.
+	expired, _ := json.Marshal(smartPersistedState{
+		Primary: "n_3",
+		Delays:  map[string]int{"n_3": 40},
+		SavedAt: time.Now().Add(-25 * time.Hour).Unix(),
+	})
+	_ = cache.StoreSelected("hacbox:smart:v1:proxy", string(expired))
+	s3 := startSmartWithCache(t, cache, []string{"n_1", "n_2", "n_3"}, nil)
+	defer s3.Close()
+	s3.mu.Lock()
+	n3Seed := s3.nodes[2].seedDelay
+	s3.mu.Unlock()
+	if n3Seed != 0 {
+		t.Fatalf("expected expired cache entry to be ignored, got n_3 seedDelay=%.0f", n3Seed)
+	}
+}
+
+func TestSmartChainedHedgeAndColdStartFiveCandidates(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &Smart{
+		ctx:     ctx,
+		cancel:  cancel,
+		sites:   map[string]*list.Element{},
+		wake:    make(chan struct{}, 1),
+		history: urltest.NewHistoryStorage(),
+	}
+	s.opts.Settings = topology.DefaultSmartConfig()
+	s.opts.Settings.FastFailover = true
+	s.weights = smartWeights(s.opts.Settings)
+	t.Cleanup(func() { s.Close(); s.history.Close() })
+
+	for i := range 6 {
+		s.nodes = append(s.nodes, &smartNode{
+			Outbound: smartTestNode{tag: fmt.Sprintf("n_%d", i+1)},
+			boost:    1,
+		})
+	}
+
+	// Unprobed cold-start pool expands candidate set to 5.
+	coldNodes, _, _ := s.rank("example.com", "tcp")
+	if len(coldNodes) != 5 {
+		t.Fatalf("expected 5 cold-start candidates, got %d", len(coldNodes))
+	}
+
+	// Chained hedging: n_1 and n_2 hang (blackholed), n_3 succeeds immediately.
+	// Must chain hedge to n_3 in <1.2s without waiting for dial timeout and cancel losers.
+	loser1, peer1 := net.Pipe()
+	defer peer1.Close()
+	loser2, peer2 := net.Pipe()
+	defer peer2.Close()
+	winner, other := net.Pipe()
+	defer other.Close()
+
+	start := time.Now()
+	c, flow, err := testSmartDial(t.Context(), s, func(ctx context.Context, n adapter.Outbound) (net.Conn, error) {
+		switch n.Tag() {
+		case "n_1":
+			<-ctx.Done()
+			return loser1, nil
+		case "n_2":
+			<-ctx.Done()
+			return loser2, nil
+		case "n_3":
+			return winner, nil
+		default:
+			return nil, errors.New("unexpected")
+		}
+	})
+	elapsed := time.Since(start)
+	if err != nil || c != winner || flow.node.Tag() != "n_3" {
+		t.Fatalf("chained hedge failed: err=%v node=%v", err, flow)
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("chained hedge took too long: %v", elapsed)
+	}
+	c.Close()
+	for i, peer := range []net.Conn{peer1, peer2} {
+		peer.SetReadDeadline(time.Now().Add(time.Second))
+		if _, e := peer.Read(make([]byte, 1)); e != io.EOF {
+			t.Fatalf("loser %d leaked: %v", i+1, e)
+		}
+	}
+
+	// Once top candidate is live-probed, steady-state pool stays bounded at 3.
+	s.mu.Lock()
+	s.nodes[2].sample(&adapter.URLTestHistory{Time: time.Now(), Delay: 60})
+	s.mu.Unlock()
+	steadyNodes, _, _ := s.rank("steady.example", "tcp")
+	if len(steadyNodes) != 3 {
+		t.Fatalf("expected steady-state pool bounded at 3, got %d", len(steadyNodes))
+	}
+}
+
+func TestSmartPriorityProbeOrderTestsSeededFirst(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &Smart{
+		ctx:     ctx,
+		cancel:  cancel,
+		sites:   map[string]*list.Element{},
+		wake:    make(chan struct{}, 1),
+		history: urltest.NewHistoryStorage(),
+	}
+	s.opts.Settings = topology.DefaultSmartConfig()
+	s.opts.URL = srv.URL + "/generate_204"
+	s.weights = smartWeights(s.opts.Settings)
+	t.Cleanup(func() { s.Close(); s.history.Close() })
+
+	// 18 unprobed hanging nodes at the front (> cold-start concurrency 16),
+	// plus seeded primary/warm nodes at the tail.
+	for i := range 18 {
+		tag := fmt.Sprintf("slow_%02d", i)
+		s.nodes = append(s.nodes, &smartNode{
+			Outbound: smartProbeOutbound{
+				tag: tag,
+				dial: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+					select {
+					case <-time.After(1800 * time.Millisecond):
+						return nil, errors.New("slow timeout")
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				},
+			},
+			boost: 1,
+		})
+	}
+	seededDial := func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	s.nodes = append(s.nodes,
+		&smartNode{Outbound: smartProbeOutbound{tag: "warm_tail", dial: seededDial}, boost: 1, seedDelay: 90},
+		&smartNode{Outbound: smartProbeOutbound{tag: "primary_tail", dial: seededDial}, boost: 1, seedDelay: 60},
+	)
+	s.primary = "primary_tail"
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.probe(s.ctx)
+	}()
+
+	// Tail seeded/primary nodes must be probed in the very first wave (<500ms),
+	// NOT stuck behind the 18 slow front nodes.
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		pCount := s.nodes[len(s.nodes)-1].count
+		wCount := s.nodes[len(s.nodes)-2].count
+		s.mu.Unlock()
+		if pCount > 0 && wCount > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	s.mu.Lock()
+	pCount := s.nodes[len(s.nodes)-1].count
+	wCount := s.nodes[len(s.nodes)-2].count
+	s.mu.Unlock()
+	cancel()
+	<-done
+	if pCount == 0 || wCount == 0 {
+		t.Fatalf("expected primary_tail and warm_tail to be probed in wave 1, got primary=%d warm=%d", pCount, wCount)
+	}
+}
+
+func TestSmartInterfaceUpdatedDemotesSamplesToSeed(t *testing.T) {
+	s := smartTestPool(t, 2)
+	s.mu.Lock()
+	s.nodes[0].samples[0] = 45
+	s.nodes[0].count = 1
+	s.nodes[1].samples[0] = 220
+	s.nodes[1].count = 1
+	s.recomputePrimaryLocked(time.Now())
+	s.mu.Unlock()
+
+	s.InterfaceUpdated(s.ctx)
+
+	s.mu.Lock()
+	c0, seed0 := s.nodes[0].count, s.nodes[0].seedDelay
+	c1, seed1 := s.nodes[1].count, s.nodes[1].seedDelay
+	s.mu.Unlock()
+	if c0 != 0 || c1 != 0 || math.Round(seed0) != 45 || math.Round(seed1) != 220 {
+		t.Fatalf("InterfaceUpdated should demote samples to seedDelay: n0=(%d,%.0f) n1=(%d,%.0f)", c0, seed0, c1, seed1)
+	}
+	// A fresh live sample on the new network for node_2 (180ms) must beat stale unverified seed node_1 (45ms).
+	s.mu.Lock()
+	s.nodes[1].sample(&adapter.URLTestHistory{Time: time.Now().Add(time.Millisecond), Delay: 180})
+	s.recomputePrimaryLocked(time.Now().Add(time.Millisecond))
+	s.mu.Unlock()
+	if got := s.NowTag(); got != "node_2" {
+		t.Fatalf("expected new-network live node_2 to beat stale seed node_1, got %s", got)
+	}
+}
+
+func TestSmartWarmFailoverBeforeSlowTail(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	for _, failureFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failureFirst=%t", failureFirst), func(t *testing.T) {
+			s := smartTestPool(t, 3)
+			s.opts.URL = srv.URL
+			first, second := s.nodes[0], s.nodes[1]
+			first.samples[0], second.samples[0], s.nodes[2].samples[0] = 5, 180, 260
+			gate := make(chan struct{})
+			for i, n := range s.nodes {
+				n.Outbound = smartProbeOutbound{tag: n.Tag(), dial: func(ctx context.Context, network string, _ M.Socksaddr) (net.Conn, error) {
+					if i == 2 {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					if (i == 1) == failureFirst {
+						select {
+						case <-gate:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					if i == 0 {
+						return nil, errors.New("offline")
+					}
+					var d net.Dialer
+					return d.DialContext(ctx, network, srv.Listener.Addr().String())
+				}}
+			}
+			if s.NowTag() != first.Tag() {
+				t.Fatal("wrong initial primary")
+			}
+			s.record(first, "sticky", 0, true, 5*time.Millisecond)
+			if _, sticky, _ := s.rank("sticky", "tcp"); !sticky {
+				t.Fatal("missing initial pin")
+			}
+			ctx, cancel := context.WithCancel(s.ctx)
+			done := make(chan struct{})
+			go func() { defer close(done); s.probeWithMode(ctx, true) }()
+			defer func() { cancel(); <-done }()
+			wait := func(ready func() bool) {
+				t.Helper()
+				deadline := time.Now().Add(time.Second)
+				for time.Now().Before(deadline) {
+					s.mu.Lock()
+					ok := ready()
+					s.mu.Unlock()
+					if ok {
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				t.Fatal("expected probe result before slow node finished")
+			}
+			wait(func() bool {
+				if failureFirst {
+					return first.probeFailed
+				}
+				return second.count > 1
+			})
+			close(gate)
+			wait(func() bool { return first.probeFailed && second.count > 1 })
+			if got := s.ActiveLeaf(); got != second.Tag() {
+				t.Errorf("published primary = %s, want %s", got, second.Tag())
+			}
+			for _, key := range []string{"sticky", ""} {
+				nodes, sticky, _ := s.rank(key, "tcp")
+				if sticky || nodes[0] != second {
+					t.Errorf("key=%q sticky=%t first=%s", key, sticky, nodes[0].Tag())
+				}
+			}
+		})
+	}
+}
+
+func TestSmartLiveResultBeatsBoostedHint(t *testing.T) {
+	s := smartTestPool(t, 2)
+	s.nodes[0].boost = maxPriorityBoost
+	s.InterfaceUpdated(s.ctx)
+	if s.NowTag() != "node_1" {
+		t.Fatal("expected warm start hint")
+	}
+	s.nodes[1].sample(&adapter.URLTestHistory{Time: s.nodes[1].sampled.Add(time.Second), Delay: 195})
+	if got := s.NowTag(); got != "node_2" {
+		t.Fatalf("unverified hint won: %s", got)
+	}
+	s.nodes[0].sample(&adapter.URLTestHistory{Time: s.nodes[0].sampled.Add(time.Second), Delay: 240})
+	if got := s.NowTag(); got != "node_1" {
+		t.Fatalf("lost priority between live nodes: %s", got)
 	}
 }

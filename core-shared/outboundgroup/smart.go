@@ -1,8 +1,10 @@
 package outboundgroup
 
 import (
+	"cmp"
 	"container/list"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -34,6 +36,7 @@ const minRateSampleBytes = 32 << 10
 const lossCostMs = 1200
 const cooldownCostMs = 100000
 const smartProbeTimeout = 5 * time.Second
+const smartColdProbeTimeout = 3500 * time.Millisecond
 const smartMetricTauSec = 300.0
 const maxDialSampleMs = 3000.0
 const maxTtfbSampleMs = 3000.0
@@ -41,8 +44,15 @@ const maxTtfbAcceptMs = 10000.0
 const maxRateBytesPerSec = 200 * 1024 * 1024
 const minRateTransferDur = 10 * time.Millisecond
 const neutralSpeedCost = 300.0
-const unprobedMeanMs = 1500.0
-const coldStartSettleWindow = 320 * time.Millisecond
+const unprobedSeedBaseMs = 1500.0
+const unprobedMeanMs = 3000.0
+const coldStartSettleWindow = 260 * time.Millisecond
+const maxHedgeInFlight = 3
+const chainHedgeInterval = 350 * time.Millisecond
+const smartCacheKeyPrefix = "hacbox:smart:v1:"
+const smartCacheMaxAge = 24 * time.Hour
+const smartCachePersistMinInterval = 30 * time.Second
+const maxPersistedSmartDelays = 16
 const udpBlackholeTimeout = 2 * time.Second
 const udpRetransmitBlackholeTimeout = 2500 * time.Millisecond
 const recentFailureWindow = 30 * time.Second
@@ -58,11 +68,20 @@ type SmartOptions struct {
 	URL           string                      `json:"url"`
 }
 
+type smartPersistedState struct {
+	Primary   string           `json:"p,omitempty"`
+	Delays    map[string]int   `json:"d,omitempty"`
+	SavedAt   int64            `json:"t,omitempty"` // latest sample, also used by older single-timestamp entries
+	SampledAt map[string]int64 `json:"a,omitempty"`
+}
+
 type smartNode struct {
 	// A ranked dial or queued probe can outlive membership in s.nodes.
 	removed atomic.Bool
 	adapter.Outbound
 	boost                  float64
+	seedDelay              float64 // unverified historical hint (cache.db or InitialDelays)
+	probeFailed            bool    // last probe failed, until a newer sample arrives
 	samples                [6]float64
 	next, count            int
 	sampled                time.Time
@@ -82,29 +101,34 @@ type siteEntry struct {
 // Smart chooses a proxy at dial time so it can use the destination site.
 type Smart struct {
 	outbound.Adapter
-	ctx         context.Context
-	cancel      context.CancelFunc
-	logger      log.Logger
-	opts        SmartOptions
-	weights     [3]float64
-	history     *urltest.HistoryStorage
-	pause       pause.Manager
-	nodes       []*smartNode
-	mu          sync.Mutex
-	primary     string
-	activeLeaf  atomic.Pointer[string]
-	probeCancel context.CancelFunc
-	probeSeq    uint64
-	sites       map[string]*list.Element
-	lru         list.List
-	recent      []dialFailure
-	netGen      atomic.Uint64
-	lastActive  atomic.Int64
-	lastProbeAt atomic.Int64
-	wake        chan struct{}
-	powerCh     chan struct{}
-	checking    atomic.Bool
-	wg          sync.WaitGroup
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	logger               log.Logger
+	opts                 SmartOptions
+	weights              [3]float64
+	history              *urltest.HistoryStorage
+	cache                adapter.CacheFile
+	pause                pause.Manager
+	nodes                []*smartNode
+	mu                   sync.Mutex
+	primary              string
+	cacheMu              sync.Mutex // serializes snapshots and writes without holding mu during disk I/O
+	lastPersistedPrimary string
+	lastPersistAt        time.Time
+	hasPersistedCache    bool
+	activeLeaf           atomic.Pointer[string]
+	probeCancel          context.CancelFunc
+	probeSeq             uint64
+	sites                map[string]*list.Element
+	lru                  list.List
+	recent               []dialFailure
+	netGen               atomic.Uint64
+	lastActive           atomic.Int64
+	lastProbeAt          atomic.Int64
+	wake                 chan struct{}
+	powerCh              chan struct{}
+	checking             atomic.Bool
+	wg                   sync.WaitGroup
 }
 type dialFailure struct {
 	tag, key string
@@ -164,6 +188,111 @@ func NewSmart(ctx context.Context, _ adapter.Router, logger log.ContextLogger, t
 	return &Smart{Adapter: outbound.NewAdapter(TypeSmart, tag, []string{N.NetworkTCP, N.NetworkUDP}, opts.Outbounds), ctx: ctx, cancel: cancel, opts: opts, weights: smartWeights(opts.Settings), logger: logger, sites: make(map[string]*list.Element), wake: make(chan struct{}, 1), powerCh: make(chan struct{}, 1)}, nil
 }
 
+func (s *Smart) cacheKey() string {
+	return smartCacheKeyPrefix + s.Tag()
+}
+
+func (s *Smart) loadPersistedState(now time.Time) (smartPersistedState, bool) {
+	if s.cache == nil {
+		return smartPersistedState{}, false
+	}
+	raw := strings.TrimSpace(s.cache.LoadSelected(s.cacheKey()))
+	if raw == "" {
+		return smartPersistedState{}, false
+	}
+	var state smartPersistedState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return smartPersistedState{}, true
+	}
+	if len(state.SampledAt) == 0 {
+		saved := time.Unix(state.SavedAt, 0)
+		if state.SavedAt <= 0 || saved.After(now) || now.Sub(saved) > smartCacheMaxAge {
+			return smartPersistedState{}, true
+		}
+	}
+	return state, true
+}
+
+func (s *Smart) persistState(force bool) {
+	if s.cache == nil {
+		return
+	}
+	// Take the snapshot after acquiring cacheMu. A concurrent clear or reset
+	// therefore always commits after any write that observed the old samples.
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	now := time.Now()
+	s.mu.Lock()
+	if !force && s.primary == s.lastPersistedPrimary && now.Sub(s.lastPersistAt) < smartCachePersistMinInterval {
+		s.mu.Unlock()
+		return
+	}
+	type entry struct {
+		tag     string
+		delay   int
+		sampled int64
+		live    bool
+	}
+	primary := s.primary
+	var entries []entry
+	for _, n := range s.nodes {
+		if n.probeFailed || now.Before(n.coolUntil) || n.sampled.IsZero() || n.sampled.After(now) || now.Sub(n.sampled) > smartCacheMaxAge {
+			continue
+		}
+		delay := int(math.Round(n.meanDelay()))
+		if delay > 0 && delay < 10000 {
+			entries = append(entries, entry{n.Tag(), delay, n.sampled.Unix(), n.count > 0})
+		}
+	}
+	s.mu.Unlock()
+
+	raw := ""
+	if len(entries) > 0 {
+		slices.SortStableFunc(entries, func(a, b entry) int {
+			if a.live != b.live {
+				if a.live {
+					return -1
+				}
+				return 1
+			}
+			if a.tag == primary && b.tag != primary {
+				return -1
+			}
+			if b.tag == primary && a.tag != primary {
+				return 1
+			}
+			return cmp.Compare(a.delay, b.delay)
+		})
+		entries = entries[:min(len(entries), maxPersistedSmartDelays)]
+		primary = entries[0].tag
+		state := smartPersistedState{
+			Primary:   primary,
+			Delays:    make(map[string]int, len(entries)),
+			SampledAt: make(map[string]int64, len(entries)),
+		}
+		for _, e := range entries {
+			state.Delays[e.tag] = e.delay
+			state.SampledAt[e.tag] = e.sampled
+			state.SavedAt = max(state.SavedAt, e.sampled)
+		}
+		payload, err := json.Marshal(state)
+		if err != nil {
+			return
+		}
+		raw = string(payload)
+	} else {
+		if !s.hasPersistedCache {
+			return
+		}
+		primary = ""
+	}
+	if s.cache.StoreSelected(s.cacheKey(), raw) == nil {
+		s.lastPersistedPrimary = primary
+		s.lastPersistAt = now
+		s.hasPersistedCache = raw != ""
+	}
+}
+
 func (s *Smart) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateStart:
@@ -171,10 +300,14 @@ func (s *Smart) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if s.history == nil {
 			return errors.New("smart: missing URL test history")
 		}
+		s.cache = service.FromContext[adapter.CacheFile](s.ctx)
 		s.pause = service.FromContext[pause.Manager](s.ctx)
 		manager := service.FromContext[adapter.OutboundManager](s.ctx)
 		factors := priorityFactors(s.opts.Settings.PriorityRules, s.opts.Names)
-		seedTime := time.Now().Add(-time.Second)
+		now := time.Now()
+		persisted, hasPersisted := s.loadPersistedState(now)
+		s.lastPersistedPrimary = persisted.Primary
+		s.hasPersistedCache = hasPersisted
 		for _, tag := range s.opts.Outbounds {
 			ob, ok := manager.Outbound(tag)
 			if !ok || ob.Type() == "direct" || ob.Type() == "block" || ob.Type() == "shadowtls" || ob == s {
@@ -185,14 +318,26 @@ func (s *Smart) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				boost = 1
 			}
 			node := &smartNode{Outbound: ob, boost: boost}
-			if d := s.opts.InitialDelays[tag]; d > 0 && d < 10000 {
-				node.sample(&adapter.URLTestHistory{Time: seedTime, Delay: uint16(d)})
+			// Cached measurements retain their age, but are hints on a new network.
+			stamp := persisted.SampledAt[tag]
+			if stamp == 0 {
+				stamp = persisted.SavedAt
+			}
+			sampled := time.Unix(stamp, 0)
+			if d := persisted.Delays[tag]; d > 0 && d < 10000 && stamp > 0 && !sampled.After(now) && now.Sub(sampled) <= smartCacheMaxAge {
+				node.seedDelay = float64(d)
+				node.sampled = sampled
+				if tag == persisted.Primary {
+					s.primary = tag
+				}
+			} else if d := s.opts.InitialDelays[tag]; d > 0 && d < 10000 {
+				node.seedDelay = float64(d)
 			}
 			s.nodes = append(s.nodes, node)
 		}
 		if len(s.nodes) > 0 {
 			s.mu.Lock()
-			s.recomputePrimaryLocked(time.Now())
+			s.recomputePrimaryLocked(now)
 			s.mu.Unlock()
 		}
 	case adapter.StartStateStarted:
@@ -215,6 +360,7 @@ func (s *Smart) Close() error {
 	s.cancel()
 	s.mu.Unlock()
 	s.wg.Wait()
+	s.persistState(true)
 	return nil
 }
 
@@ -308,8 +454,9 @@ func (s *Smart) reset(all bool) {
 		n.coolUntil = time.Time{}
 		n.failures = 0
 		n.hasFailures.Store(false)
+		n.probeFailed = false
 		if all {
-			n.sampled = time.Time{}
+			n.clearDelay()
 			n.dial = 0
 			n.dialAt = time.Time{}
 			n.ttfb = 0
@@ -317,10 +464,13 @@ func (s *Smart) reset(all bool) {
 			n.rate = 0
 			n.rateAt = time.Time{}
 			n.loss = 0
-			n.count = 0
-			n.next = 0
 			n.updated = time.Time{}
 			clearedTags = append(clearedTags, n.Tag())
+		} else if n.count > 0 {
+			// Keep sampled so history from before the switch stays unverified.
+			n.seedDelay = n.meanDelay()
+			n.count = 0
+			n.next = 0
 		}
 	}
 	if all && s.history != nil && len(clearedTags) > 0 {
@@ -328,6 +478,9 @@ func (s *Smart) reset(all bool) {
 	}
 	s.recomputePrimaryLocked(time.Now())
 	s.mu.Unlock()
+	if all {
+		s.persistState(true)
+	}
 	BumpGroupsRevision()
 	if all && s.history != nil && len(clearedTags) > 0 {
 		s.history.NotifyUpdated()
@@ -395,6 +548,7 @@ func (s *Smart) RemoveCandidates(tags []string) bool {
 	}
 	s.recomputePrimaryLocked(time.Now())
 	s.mu.Unlock()
+	s.persistState(true)
 	BumpGroupsRevision()
 	if s.history != nil {
 		s.history.NotifyUpdated()
@@ -416,9 +570,8 @@ func (s *Smart) RecordExternalDelay(tag string, delayMs int, h *adapter.URLTestH
 			n.sample(h)
 			n.recover()
 		} else {
-			n.count = 0
-			n.next = 0
-			n.sampled = time.Time{}
+			n.clearDelay()
+			n.probeFailed = true
 			n.penalize(time.Now())
 			if s.primary == tag {
 				s.primary = ""
@@ -453,9 +606,7 @@ func (s *Smart) ClearDelays(tags []string) {
 	cleared := false
 	for _, n := range s.nodes {
 		if clearSet[n.Tag()] {
-			n.count = 0
-			n.next = 0
-			n.sampled = time.Time{}
+			n.clearDelay()
 			cleared = true
 		}
 	}
@@ -464,6 +615,7 @@ func (s *Smart) ClearDelays(tags []string) {
 	}
 	s.mu.Unlock()
 	if cleared {
+		s.persistState(true)
 		BumpGroupsRevision()
 	}
 }
@@ -611,33 +763,54 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 	s.probeSeq++
 	mySeq := s.probeSeq
 	gen := s.netGen.Load()
-	nodes := slices.Clone(s.nodes)
-	// Determine whether we are in a cold start (no probed incumbent yet) so we can
-	// batch-commit fast responses once after a brief settle window instead of flipping
+	nowStart := time.Now()
+	// Determine whether we are in a cold start (no live-verified incumbent in this session/network)
+	// so we can batch-commit fast responses once after a brief settle window instead of flipping
 	// the active primary node on every individual goroutine completion.
 	coldStart := s.primary == ""
 	if !coldStart {
-		for _, n := range nodes {
+		for _, n := range s.nodes {
 			if n.Tag() == s.primary {
 				coldStart = n.count == 0
 				break
 			}
 		}
 	}
+	type probeItem struct {
+		node     *smartNode
+		tier     int
+		priority float64
+	}
+	ordered := make([]probeItem, len(s.nodes))
+	for i, n := range s.nodes {
+		tier := 2
+		prio := unprobedMeanMs
+		switch {
+		case n.Tag() == s.primary:
+			tier = 0
+			prio = n.score(s.weights, nowStart)
+		case nowStart.Before(n.coolUntil) || n.hasFailures.Load() || n.probeFailed:
+			tier = 3
+			prio = n.score(s.weights, nowStart)
+		case n.count > 0 || n.seedDelay > 0:
+			tier = 1
+			prio = n.score(s.weights, nowStart)
+		}
+		ordered[i] = probeItem{node: n, tier: tier, priority: prio}
+	}
+	slices.SortStableFunc(ordered, func(a, b probeItem) int {
+		if c := cmp.Compare(a.tier, b.tier); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.priority, b.priority)
+	})
+	nodes := make([]*smartNode, len(ordered))
+	for i, item := range ordered {
+		nodes[i] = item.node
+	}
 	s.mu.Unlock()
 
-	var (
-		settleMu    sync.Mutex
-		settleTimer *time.Timer
-		settleArmed bool
-	)
 	defer func() {
-		settleMu.Lock()
-		if settleTimer != nil {
-			settleTimer.Stop()
-			settleTimer = nil
-		}
-		settleMu.Unlock()
 		s.mu.Lock()
 		if s.probeSeq == mySeq {
 			s.probeCancel = nil
@@ -653,31 +826,46 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 	if link == "" {
 		link = defaultGroupProbeURL
 	}
-	concurrency := min(10, len(nodes))
+	maxConc := 10
+	probeTimeout := smartProbeTimeout
+	if coldStart {
+		maxConc = 16
+		probeTimeout = smartColdProbeTimeout
+	}
+	concurrency := min(maxConc, len(nodes))
 	sem := make(chan struct{}, concurrency)
 
 	var (
-		wg           sync.WaitGroup
-		resMu        sync.Mutex
-		failedNodes  []*smartNode
-		failedTags   []string
-		successCount atomic.Int32
+		wg sync.WaitGroup
+		// Probe results are updated under s.mu until wg.Wait returns.
+		failedNodes []*smartNode
+		hadSuccess  bool
+		settleTimer *time.Timer
+		settled     chan struct{}
 	)
+probeLoop:
 	for _, n := range nodes {
+		// Acquire semaphore before spawning so wave 1 strictly dispatches nodes in
+		// priority order (primary -> warm/seeded -> unprobed -> cooldown/failed)
+		// instead of letting the Go scheduler LIFO-scramble goroutines.
+		select {
+		case sem <- struct{}{}:
+		case <-probeCtx.Done():
+			break probeLoop
+		}
+		if n.removed.Load() {
+			<-sem
+			continue
+		}
 		n := n
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-probeCtx.Done():
-				return
-			}
+			defer func() { <-sem }()
 			if n.removed.Load() {
 				return
 			}
-			delay, err := ProbeDialerBounded(probeCtx, s.ctx, link, n.Outbound, smartProbeTimeout)
+			delay, err := ProbeDialerBounded(probeCtx, s.ctx, link, n.Outbound, probeTimeout)
 			if probeCtx.Err() != nil || s.ctx.Err() != nil || s.netGen.Load() != gen {
 				return
 			}
@@ -685,10 +873,15 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 				if s.logger != nil && err != nil {
 					s.logger.Debug("smart outbound ", n.Tag(), " unavailable: ", err)
 				}
-				resMu.Lock()
-				failedNodes = append(failedNodes, n)
-				failedTags = append(failedTags, n.Tag())
-				resMu.Unlock()
+				s.mu.Lock()
+				if !n.removed.Load() && s.netGen.Load() == gen && probeCtx.Err() == nil && s.ctx.Err() == nil {
+					failedNodes = append(failedNodes, n)
+					n.probeFailed = true
+					if hadSuccess && s.primary == n.Tag() {
+						s.recomputePrimaryLocked(time.Now())
+					}
+				}
+				s.mu.Unlock()
 				return
 			}
 			if s.logger != nil {
@@ -696,44 +889,50 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 			}
 			h := &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
 			s.mu.Lock()
-			updatedNode := false
+			firstSuccess := false
 			if !n.removed.Load() && s.netGen.Load() == gen && probeCtx.Err() == nil && s.ctx.Err() == nil {
 				if s.history != nil {
 					s.history.UpdateURLTestHistory(map[string]*adapter.URLTestHistory{n.Tag(): h}, nil)
 				}
 				n.sample(h)
 				n.recover()
-				successCount.Add(1)
-				updatedNode = true
+				firstSuccess = !hadSuccess
+				hadSuccess = true
+				// When failure won the race, release only the failed primary.
+				// An unrelated failure should not shorten the cold-start window.
+				if firstSuccess && slices.ContainsFunc(failedNodes, func(f *smartNode) bool { return f.probeFailed && f.Tag() == s.primary }) {
+					s.recomputePrimaryLocked(time.Now())
+				}
 			}
 			s.mu.Unlock()
-			if updatedNode && coldStart {
-				settleMu.Lock()
-				if !settleArmed {
-					settleArmed = true
-					settleTimer = time.AfterFunc(coldStartSettleWindow, func() {
-						if probeCtx.Err() != nil || s.ctx.Err() != nil || s.netGen.Load() != gen {
-							return
-						}
-						bumped := false
-						s.mu.Lock()
-						if s.netGen.Load() == gen && probeCtx.Err() == nil && s.ctx.Err() == nil {
-							bumped = s.recomputePrimaryLocked(time.Now())
-						}
+			if firstSuccess && coldStart {
+				// Only the first successful worker arms the timer. The round joins
+				// the callback before returning so it cannot outlive the cache.
+				settled = make(chan struct{})
+				settleTimer = time.AfterFunc(coldStartSettleWindow, func() {
+					defer close(settled)
+					s.mu.Lock()
+					if s.netGen.Load() != gen || probeCtx.Err() != nil || s.ctx.Err() != nil {
 						s.mu.Unlock()
-						if !bumped {
-							BumpGroupsRevision()
-						}
-						if s.history != nil && s.netGen.Load() == gen {
-							s.history.NotifyUpdated()
-						}
-					})
-				}
-				settleMu.Unlock()
+						return
+					}
+					bumped := s.recomputePrimaryLocked(time.Now())
+					s.mu.Unlock()
+					s.persistState(false)
+					if !bumped {
+						BumpGroupsRevision()
+					}
+					if s.history != nil && s.netGen.Load() == gen {
+						s.history.NotifyUpdated()
+					}
+				})
 			}
 		}()
 	}
 	wg.Wait()
+	if settleTimer != nil && !settleTimer.Stop() {
+		<-settled
+	}
 
 	if probeCtx.Err() != nil || s.ctx.Err() != nil || s.netGen.Load() != gen {
 		return
@@ -743,19 +942,23 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 	bumped := false
 	s.mu.Lock()
 	if s.netGen.Load() == gen && probeCtx.Err() == nil && s.ctx.Err() == nil {
-		if len(failedTags) > 0 {
-			if s.history != nil {
-				s.history.UpdateURLTestHistory(nil, failedTags)
+		var failedTags []string
+		for _, n := range failedNodes {
+			if n.removed.Load() || !n.probeFailed {
+				continue
 			}
-			if successCount.Load() > 0 {
-				for _, n := range failedNodes {
-					n.penalize(now)
-				}
+			failedTags = append(failedTags, n.Tag())
+			if hadSuccess {
+				n.penalize(now)
 			}
+		}
+		if len(failedTags) > 0 && s.history != nil {
+			s.history.UpdateURLTestHistory(nil, failedTags)
 		}
 		bumped = s.recomputePrimaryLocked(now)
 	}
 	s.mu.Unlock()
+	s.persistState(!hadSuccess)
 	if !bumped {
 		BumpGroupsRevision()
 	}
@@ -779,21 +982,39 @@ func (n *smartNode) sample(h *adapter.URLTestHistory) {
 	if h == nil || !h.Time.After(n.sampled) {
 		return
 	}
+	n.probeFailed = false
 	n.samples[n.next] = float64(h.Delay)
 	n.next = (n.next + 1) % len(n.samples)
 	n.count = min(n.count+1, len(n.samples))
 	n.sampled = h.Time
 }
 
-func (n *smartNode) score(w [3]float64, now time.Time) float64 {
-	mean, jitter := 0., 0.
-	for _, r := range n.samples[:n.count] {
-		mean += r
-	}
+func (n *smartNode) clearDelay() {
+	n.seedDelay = 0
+	n.count, n.next = 0, 0
+	n.sampled = time.Time{}
+	n.probeFailed = false
+}
+
+func (n *smartNode) meanDelay() float64 {
 	if n.count == 0 {
-		mean = unprobedMeanMs
-	} else {
-		mean /= float64(n.count)
+		return n.seedDelay
+	}
+	var sum float64
+	for _, r := range n.samples[:n.count] {
+		sum += r
+	}
+	return sum / float64(n.count)
+}
+
+func (n *smartNode) score(w [3]float64, now time.Time) float64 {
+	mean, jitter := n.meanDelay(), 0.
+	if n.count == 0 {
+		if n.seedDelay > 0 && !n.probeFailed {
+			mean = unprobedSeedBaseMs + min(n.seedDelay, 1000.0)
+		} else {
+			mean = unprobedMeanMs
+		}
 	}
 	for _, r := range n.samples[:n.count] {
 		jitter += math.Abs(r - mean)
@@ -874,32 +1095,37 @@ func (s *Smart) toleranceCost(n *smartNode) float64 {
 }
 
 func (s *Smart) hedgeDelay(n *smartNode) time.Duration {
-	estMs := 220.0
+	estMs := 160.0
 	probed := false
+	hasSeed := false
 	if n != nil {
 		s.mu.Lock()
 		if n.count > 0 {
-			sum := 0.
-			for _, r := range n.samples[:n.count] {
-				sum += r
-			}
-			estMs = sum / float64(n.count)
+			estMs = n.meanDelay()
 			probed = true
 		} else if n.dial > 0 {
 			estMs = min(n.dial, maxDialSampleMs)
+		} else if n.seedDelay > 0 && !n.probeFailed {
+			estMs = min(n.seedDelay, 600.0)
+			hasSeed = true
 		}
 		s.mu.Unlock()
 	}
-	d := time.Duration(estMs*2.5) * time.Millisecond
-	floor := 350 * time.Millisecond
+	if !probed && !hasSeed && estMs <= 160.0 {
+		return 280 * time.Millisecond
+	}
+	d := time.Duration(estMs*1.8) * time.Millisecond
+	floor := 250 * time.Millisecond
+	ceil := 600 * time.Millisecond
 	if probed {
-		floor = 250 * time.Millisecond
+		floor = 220 * time.Millisecond
+		ceil = 900 * time.Millisecond
 	}
 	if d < floor {
 		return floor
 	}
-	if d > 1000*time.Millisecond {
-		return 1000 * time.Millisecond
+	if d > ceil {
+		return ceil
 	}
 	return d
 }
@@ -961,11 +1187,19 @@ func (s *Smart) rankLocked(key, network string, now time.Time) ([]*smartNode, bo
 		site = s.site(key)
 	}
 	type score struct {
-		node *smartNode
-		cost float64
+		node     *smartNode
+		cost     float64
+		verified bool
 	}
-	// Keep only the primary and two alternates. Preserve input order on ties.
-	var top [3]score
+	// Priority and tolerance compare peers, never a historical hint against a healthy measurement.
+	better := func(a, b score) bool {
+		if a.verified != b.verified {
+			return a.verified
+		}
+		return a.cost < b.cost
+	}
+	// Keep top 3 in steady state and up to 5 during unverified cold start. Preserve input order on ties.
+	var top [5]score
 	var size int
 	var pinned score
 	var incumbent score
@@ -986,7 +1220,7 @@ func (s *Smart) rankLocked(key, network string, now time.Time) ([]*smartNode, bo
 		if s.history != nil {
 			n.sample(s.history.LoadURLTestHistory(n.Tag()))
 		}
-		v := score{n, n.score(s.weights, now)}
+		v := score{n, n.score(s.weights, now), n.count > 0 && !n.probeFailed && !now.Before(n.coolUntil)}
 		if !blocked {
 			if site != nil && s.opts.Settings.StickySession && site.pin == n.Tag() && now.Before(site.until) {
 				pinned = v
@@ -996,7 +1230,7 @@ func (s *Smart) rankLocked(key, network string, now time.Time) ([]*smartNode, bo
 			}
 		}
 		pos := size
-		for pos > 0 && top[pos-1].cost > v.cost {
+		for pos > 0 && better(v, top[pos-1]) {
 			pos--
 		}
 		if pos < len(top) {
@@ -1008,23 +1242,27 @@ func (s *Smart) rankLocked(key, network string, now time.Time) ([]*smartNode, bo
 	if size == 0 {
 		return nil, false, s.netGen.Load()
 	}
-	sticky := pinned.node != nil &&
-		!now.Before(pinned.node.coolUntil) &&
-		pinned.cost <= top[0].cost+s.toleranceCost(pinned.node)
+	withinTolerance := func(v score) bool {
+		return v.node != nil && v.verified == top[0].verified &&
+			!v.node.probeFailed && !now.Before(v.node.coolUntil) &&
+			v.cost <= top[0].cost+s.toleranceCost(v.node)
+	}
+	sticky := withinTolerance(pinned)
 	var primaryPick *smartNode
 	if !sticky {
-		incumbentHealthy := incumbent.node != nil &&
-			!now.Before(incumbent.node.coolUntil) &&
-			(incumbent.node.count > 0 || top[0].node.count == 0)
 		incumbentSiteBlocked := site != nil && s.primary != "" && now.Before(site.blocked[s.primary])
-		if incumbentHealthy && incumbent.cost <= top[0].cost+s.toleranceCost(incumbent.node) {
+		if withinTolerance(incumbent) {
 			primaryPick = incumbent.node
 		} else if haveHealthy && (netName == N.NetworkTCP || s.primary == "") && !incumbentSiteBlocked {
 			s.primary = top[0].node.Tag()
 			s.setActiveLeaf(s.primary)
 		}
 	}
-	nodes := make([]*smartNode, 0, 3)
+	limit := 3
+	if top[0].node.count == 0 {
+		limit = 5
+	}
+	nodes := make([]*smartNode, 0, min(limit, size))
 	if sticky {
 		nodes = append(nodes, pinned.node)
 	} else if primaryPick != nil {
@@ -1035,7 +1273,7 @@ func (s *Smart) rankLocked(key, network string, now time.Time) ([]*smartNode, bo
 			continue
 		}
 		nodes = append(nodes, v.node)
-		if len(nodes) == 3 {
+		if len(nodes) == limit {
 			break
 		}
 	}
@@ -1189,7 +1427,8 @@ func dialSmart[T interface{ Close() error }](ctx context.Context, s *Smart, netw
 	launch()
 	var hedge <-chan time.Time
 	var hedgeWait time.Duration
-	if !sticky && s.opts.Settings.FastFailover && len(nodes) > 1 {
+	canHedge := !sticky && s.opts.Settings.FastFailover
+	if canHedge && next < len(nodes) && pending < maxHedgeInFlight {
 		hedgeWait = s.hedgeDelay(nodes[0])
 		hedge = time.After(hedgeWait)
 	}
@@ -1201,7 +1440,12 @@ func dialSmart[T interface{ Close() error }](ctx context.Context, s *Smart, netw
 			return zero, nil, ctx.Err()
 		case <-hedge:
 			hedge = nil
-			launch()
+			if next < len(nodes) {
+				launch()
+			}
+			if canHedge && next < len(nodes) && pending < maxHedgeInFlight {
+				hedge = time.After(chainHedgeInterval)
+			}
 		case r := <-responses:
 			pending--
 			if ctx.Err() != nil || s.ctx.Err() != nil || gen != s.netGen.Load() {
@@ -1228,6 +1472,13 @@ func dialSmart[T interface{ Close() error }](ctx context.Context, s *Smart, netw
 			hedge = nil
 			if next < len(nodes) {
 				launch()
+			}
+			if canHedge && next < len(nodes) && pending < maxHedgeInFlight {
+				if pending == 1 {
+					hedge = time.After(s.hedgeDelay(nodes[next-1]))
+				} else {
+					hedge = time.After(chainHedgeInterval)
+				}
 			}
 		}
 	}

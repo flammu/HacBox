@@ -59,6 +59,7 @@ object LiveRemovalTest {
                     checkPolicyRemoval(db, repo)
                     checkMissingMember(db, repo)
                     checkConnectionLabels()
+                    checkSmartRestart()
                     checkSubscriptionUrl(repo)
                 }
             }
@@ -177,6 +178,53 @@ object LiveRemovalTest {
                 val result = if (test && available) "200 OK" else "502 Unavailable"
                 it.getOutputStream().write("HTTP/1.1 $result\r\n\r\n".toByteArray())
                 if (available && test && reader.readLine() == "ping") it.getOutputStream().write("pong\n".toByteArray())
+            }
+        }
+    }
+
+    private fun checkSmartRestart() {
+        val hitsA = AtomicInteger()
+        val hitsB = AtomicInteger()
+        listener().use { a ->
+            listener().use { b ->
+                serve(a, true, hitsA)
+                serve(b, true, hitsB)
+                val port = listener().use { it.localPort }
+                val config = """
+                    {"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":$port}],
+                     "outbounds":[{"type":"smart","tag":"proxy","outbounds":["node_81","node_82"],
+                       "url":"http://127.0.0.1:1/","settings":{"fastFailover":false}},
+                      {"type":"http","tag":"node_81","server":"127.0.0.1","server_port":${a.localPort}},
+                      {"type":"http","tag":"node_82","server":"127.0.0.1","server_port":${b.localPort}}],
+                     "route":{"final":"proxy"}}
+                """.trimIndent()
+                // Isolate the manual measurements from periodic probes.
+                Libcore.setScreenInteractive(false)
+                try {
+                    val invalid = config.replace("\"final\":\"proxy\"", "\"final\":\"missing\"")
+                    check(runCatching { Libcore.start(invalid, -1, null) }.isFailure)
+                    check(!Libcore.isRunning())
+                    Libcore.start(config, -1, null)
+                    Libcore.setOutboundDelay("node_81", 320)
+                    Libcore.setOutboundDelay("node_82", 45)
+                    check(request(port) && hitsB.get() == 1 && hitsA.get() == 0)
+                    Libcore.stop()
+                    Libcore.start(config, -1, null)
+                    // A dial would add passive metrics independent of the cached measurements.
+                    check(CoreBridge.getOutboundGroups().single { it.tag == "proxy" }.selected == "node_82")
+                    val gen = CoreBridge.getCoreInstanceGen()
+                    check(CoreBridge.clearOutboundDelaysForGen(gen, listOf("node_82")))
+                    check(CoreBridge.getCoreInstanceGen() == gen)
+                    check(CoreBridge.getOutboundGroups().single { it.tag == "proxy" }.selected == "node_81")
+                    check(request(port) && hitsA.get() == 1 && hitsB.get() == 1)
+                    Libcore.stop()
+                    Libcore.start(config, -1, null)
+                    check(request(port) && hitsA.get() == 2 && hitsB.get() == 1)
+                    println("PASS invalid start recovery, Smart warm start and selective clear without reload")
+                } finally {
+                    Libcore.stop()
+                    Libcore.setScreenInteractive(true)
+                }
             }
         }
     }

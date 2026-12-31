@@ -40,6 +40,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
 	"github.com/hacrubin/hacbox/core-shared/controller"
 	"github.com/hacrubin/hacbox/core-shared/override"
+	"github.com/hacrubin/hacbox/core-shared/subscription"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -2370,25 +2371,41 @@ func (s *Server) clearPreservedSysProxyOnStartFailureLocked(preserved bool) {
 	s.activeSysProxyBypass = nil
 }
 
+// Only the Clash controller bakes names into its API. Tracker labels can
+// change in place when the compiled configuration is otherwise identical.
+func (s *Server) sameRuntimeProfiles(next controller.RuntimeProfiles, clashEnabled bool) bool {
+	return next.ActiveID == s.activeProfiles.ActiveID && (!clashEnabled || maps.Equal(next.Names, s.activeProfiles.Names))
+}
+
+func (s *Server) refreshProfileNamesLocked(next controller.RuntimeProfiles) {
+	if !maps.Equal(next.Names, s.activeProfiles.Names) {
+		s.engine.UpdateProfileNames(next.Names)
+		s.activeProfiles = next
+	}
+}
+
 func runtimeProfiles(source *store.Store, built *config.RuntimeBuildOutput, activeID int64, clashEnabled bool) controller.RuntimeProfiles {
 	var result controller.RuntimeProfiles
 	if !built.MultiGroupMode {
 		result.ActiveID = activeID
 	}
-	if !clashEnabled {
-		return result
-	}
-	// Build the lookup once. GetProfile scans the whole subscription per call.
-	names := make(map[int64]string)
-	for _, profile := range source.Profiles() {
-		names[profile.ID] = profile.Name
-	}
-	result.Names = make(map[string]string, len(built.TagToProfileID))
-	for tag, id := range built.TagToProfileID {
-		result.Names[tag] = names[id]
-	}
-	if result.ActiveID > 0 {
-		result.Names["proxy"] = names[result.ActiveID]
+	// Always populate compiled node_<id> display names so ActiveConnection chains
+	// and MCP diagnostics show human-readable node names even when Clash API is off.
+	// Build the lookup once; GetProfile scans the whole subscription per call.
+	if len(built.TagToProfileID) > 0 || (clashEnabled && result.ActiveID > 0) {
+		names := make(map[int64]string)
+		for _, profile := range source.Profiles() {
+			names[profile.ID] = profile.Name
+		}
+		result.Names = make(map[string]string, len(built.TagToProfileID)+1)
+		for tag, id := range built.TagToProfileID {
+			if n := names[id]; n != "" {
+				result.Names[tag] = n
+			}
+		}
+		if clashEnabled && result.ActiveID > 0 {
+			result.Names["proxy"] = names[result.ActiveID]
+		}
 	}
 	return result
 }
@@ -2974,12 +2991,12 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 		// (e.g. editing a disabled rule or a rule in an inactive routing profile).
 		stagedSettings := staged.Settings()
 		stagedDirect := strings.EqualFold(stagedSettings.OutboundMode, "DIRECT")
-		stagedActiveID := int64(-1)
+		stagedActiveID, stagedActiveName := int64(-1), "Direct"
 		if !stagedDirect {
 			if prof, ok := staged.GetProfile(stagedSettings.SelectedProfileId); ok {
-				stagedActiveID = prof.ID
+				stagedActiveID, stagedActiveName = prof.ID, prof.Name
 			} else if all := staged.Profiles(); len(all) > 0 {
-				stagedActiveID = all[0].ID
+				stagedActiveID, stagedActiveName = all[0].ID, all[0].Name
 			}
 		}
 		stagedUseWinBridge := winbridge.Supported() && stagedSettings.WinBridgeEnabled && !stagedSettings.TunEnabled && !stagedDirect
@@ -2987,9 +3004,10 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 			(!stagedUseWinBridge || reflect.DeepEqual(s.resolveWinBridgeEntries(stagedSettings), s.activeWinBridgeEntries))
 		stagedSysProxySame := stagedSettings.SystemProxyEnabled == s.activeSysProxy &&
 			(!stagedSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(stagedSettings))
+		profiles := runtimeProfiles(staged, built, stagedActiveID, stagedSettings.ExternalController.Enabled)
 		if opts.restoreFiles == nil && s.activeConfigJSON != "" &&
 			built.ConfigJSON == s.activeConfigJSON &&
-			reflect.DeepEqual(runtimeProfiles(staged, built, stagedActiveID, stagedSettings.ExternalController.Enabled), s.activeProfiles) &&
+			s.sameRuntimeProfiles(profiles, stagedSettings.ExternalController.Enabled) &&
 			stagedSettings.ExternalController.RuntimeEqual(s.activeController) &&
 			stagedWinBridgeSame &&
 			stagedSysProxySame {
@@ -2999,6 +3017,8 @@ func (s *Server) commitStagedLocked(reason string, mutate func(*store.Store) (bo
 				}
 				return err
 			}
+			s.activeProfileID, s.activeProfile = stagedActiveID, stagedActiveName
+			s.refreshProfileNamesLocked(profiles)
 			s.engine.SetPrimaryTag(built.PrimaryTag)
 			if len(built.DesiredSelections) > 0 {
 				s.engine.ApplySelections(built.DesiredSelections)
@@ -3683,14 +3703,14 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	if s.activeConfigJSON != "" && s.engine.IsRunning() {
 		curSettings := s.store.Settings()
 		curDirect := strings.EqualFold(curSettings.OutboundMode, "DIRECT")
-		activeID := int64(-1)
+		activeID, activeName := int64(-1), "Direct"
 		haveNodeOrDirect := curDirect
 		if !curDirect {
 			if prof, ok := s.store.GetProfile(curSettings.SelectedProfileId); ok {
-				activeID = prof.ID
+				activeID, activeName = prof.ID, prof.Name
 				haveNodeOrDirect = true
 			} else if all := s.store.Profiles(); len(all) > 0 {
-				activeID = all[0].ID
+				activeID, activeName = all[0].ID, all[0].Name
 				haveNodeOrDirect = true
 			}
 		}
@@ -3713,10 +3733,13 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 				}
 				sysProxySame := curSettings.SystemProxyEnabled == s.activeSysProxy &&
 					(!curSettings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(curSettings))
+				profiles := runtimeProfiles(s.store, built, activeID, expectedCtrl.Enabled)
 				if built.ConfigJSON == s.activeConfigJSON &&
-					reflect.DeepEqual(runtimeProfiles(s.store, built, activeID, expectedCtrl.Enabled), s.activeProfiles) &&
+					s.sameRuntimeProfiles(profiles, expectedCtrl.Enabled) &&
 					expectedCtrl.RuntimeEqual(s.activeController) &&
 					sysProxySame {
+					s.activeProfileID, s.activeProfile = activeID, activeName
+					s.refreshProfileNamesLocked(profiles)
 					s.engine.SetPrimaryTag(built.PrimaryTag)
 					if len(built.DesiredSelections) > 0 {
 						s.engine.ApplySelections(built.DesiredSelections)
@@ -3843,11 +3866,13 @@ func (s *Server) reloadCoreIfRunningIfChangedLocked() (bool, error) {
 
 	sysProxySame := settings.SystemProxyEnabled == s.activeSysProxy &&
 		(!settings.SystemProxyEnabled || s.canPreserveSysProxyOnReloadLocked(settings))
+	profiles := runtimeProfiles(s.store, built, activeID, settings.ExternalController.Enabled)
 	if s.activeConfigJSON != "" &&
 		built.ConfigJSON == s.activeConfigJSON &&
-		reflect.DeepEqual(runtimeProfiles(s.store, built, activeID, settings.ExternalController.Enabled), s.activeProfiles) &&
+		s.sameRuntimeProfiles(profiles, settings.ExternalController.Enabled) &&
 		settings.ExternalController.RuntimeEqual(s.activeController) &&
 		sysProxySame {
+		s.refreshProfileNamesLocked(profiles)
 		s.engine.SetPrimaryTag(built.PrimaryTag)
 		if len(built.DesiredSelections) > 0 {
 			s.engine.ApplySelections(built.DesiredSelections)
@@ -6857,22 +6882,26 @@ func normalizeImportMode(raw string) string {
 	return "NODES_ONLY"
 }
 
-func (s *Server) fetchSubscriptionWithFallback(
+func (s *Server) subscriptionProxy(port int) subscription.ProxyFunc {
+	if port > 0 {
+		return subscription.MixedProxy(port)
+	}
+	if strings.EqualFold(s.store.Settings().OutboundMode, "DIRECT") {
+		return nil
+	}
+	// While stopped another client can legitimately own the configured mixed port.
+	return sysproxy.ExternalHTTPProxy(s.userSID)
+}
+
+func (s *Server) fetchSubscription(
 	rawURL string,
 	proxyPort int,
 	userAgent string,
 	allowFullConfig, requirePolicies bool,
 ) (*parser.SubscriptionFetchResult, error) {
-	primaryCtx, primaryCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	res, err := parser.FetchSubscriptionForGroup(primaryCtx, rawURL, proxyPort, userAgent, allowFullConfig, requirePolicies)
-	primaryCancel()
-	if err != nil && proxyPort > 0 {
-		// Use a fresh context so the direct fallback is never poisoned by an expired proxy timeout.
-		directCtx, directCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		res, err = parser.FetchSubscriptionForGroup(directCtx, rawURL, 0, userAgent, allowFullConfig, requirePolicies)
-		directCancel()
-	}
-	return res, err
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	return parser.FetchSubscriptionForGroupViaProxy(ctx, rawURL, s.subscriptionProxy(proxyPort), userAgent, allowFullConfig, requirePolicies)
 }
 
 func (s *Server) subscriptionProxyPort() int {
@@ -6900,7 +6929,7 @@ func (s *Server) importSubscriptionURLWithOptions(
 		autoUpdateIntervalHr = 720
 	}
 
-	res, err := s.fetchSubscriptionWithFallback(rawURL, proxyPort, cleanUA, mode == "FULL_CONFIG", false)
+	res, err := s.fetchSubscription(rawURL, proxyPort, cleanUA, mode == "FULL_CONFIG", false)
 	if err != nil {
 		return nil, err
 	}
@@ -7004,7 +7033,7 @@ func (s *Server) refreshSubscriptionGroupWithOptions(grp model.ProxyGroup, autoE
 	proxyPort := s.subscriptionProxyPort()
 	isFullMode := reqMode == "FULL_CONFIG"
 
-	res, err := s.fetchSubscriptionWithFallback(reqURL, proxyPort, reqUA, isFullMode, isFullMode && s.hasSubscriptionPolicies(grp))
+	res, err := s.fetchSubscription(reqURL, proxyPort, reqUA, isFullMode, isFullMode && s.hasSubscriptionPolicies(grp))
 	if err != nil {
 		return nil, err
 	}

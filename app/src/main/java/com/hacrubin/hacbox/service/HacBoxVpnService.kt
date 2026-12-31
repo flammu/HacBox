@@ -1065,11 +1065,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     if (activeProfileId > 0L) add(activeProfileId)
                 }
                 probeIdentities.keys.retainAll(compiledSet)
-                if (effectiveSettings.externalController.enabled) {
-                    val byId = allProfiles.associateBy { it.id }
-                    c.tagToProfileId.forEach { (tag, id) ->
-                        byId[id]?.let { profileNames[tag] = it.name }
-                    }
+                val byId = allProfiles.associateBy { it.id }
+                c.tagToProfileId.forEach { (tag, id) ->
+                    byId[id]?.let { profileNames[tag] = it.name }
                 }
                 desiredSelections = c.desiredSelections
                 primaryTag = c.primaryTag.ifBlank { "proxy" }
@@ -1259,7 +1257,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 ""
             }
             val nativeDashLive = updatedController.native.enabled && updatedController.native.dashboard && prevGood.assetsReady
+            if (profileNames != prevGood.profileNames) CoreBridge.updateProfileNames(profileNames)
             lastGoodRuntime = prevGood.copy(
+                profileNames = profileNames,
                 activeController = updatedController,
                 probeIdentities = probeIdentities,
                 sessionTitle = sessionTitle,

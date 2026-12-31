@@ -967,11 +967,7 @@ fn append_scoped_chain_options(
     let scope_group_id = draft_origin
         .filter(|&id| id > 0)
         .unwrap_or_else(|| state.active_outbound_group_id());
-    let selected_node_id = active_outbound
-        .trim()
-        .strip_prefix("node:")
-        .or_else(|| active_outbound.trim().strip_prefix("node_"))
-        .and_then(|s| s.trim().parse::<i64>().ok());
+    let selected_node_id = crate::pages::node_reference_id(active_outbound);
 
     for p in &state.profiles {
         if !p.protocol.eq_ignore_ascii_case("CHAIN") {
@@ -992,6 +988,8 @@ fn append_scoped_chain_options(
 fn matches_route_option(active: &str, option: &str) -> bool {
     if let Some(tag) = option.strip_prefix("pg:") {
         PolicyGroupDraft::references_policy(active, tag)
+    } else if let Some(id) = crate::pages::node_reference_id(option) {
+        crate::pages::node_reference_id(active) == Some(id)
     } else {
         active.eq_ignore_ascii_case(option)
     }
@@ -1007,13 +1005,12 @@ fn format_rule_outbound_label(state: &HacAppState, s: &'static UiStrings, raw: &
         s.outbound_proxy.to_string()
     } else if let Some(pg) = trimmed.strip_prefix("pg:") {
         pg.trim().to_string()
-    } else if let Some(pid_str) = trimmed
-        .strip_prefix("node:")
-        .or_else(|| trimmed.strip_prefix("node_"))
-        && let Ok(pid) = pid_str.trim().parse::<i64>()
-        && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
-    {
-        p.name.clone()
+    } else if let Some(pid) = crate::pages::node_reference_id(trimmed) {
+        state
+            .profiles
+            .iter()
+            .find(|p| p.id == pid)
+            .map_or_else(|| s.traffic_deleted_node.to_string(), |p| p.name.clone())
     } else {
         trimmed.to_string()
     }
@@ -1395,13 +1392,11 @@ pub(super) fn view_policy_group_modal(
                         s.pg_member_group.to_string(),
                         Some(t.primary),
                     )
-                } else if let Some(pid_str) = trimmed
-                    .strip_prefix("node:")
-                    .or_else(|| trimmed.strip_prefix("node_"))
-                    && let Ok(pid) = pid_str.trim().parse::<i64>()
-                    && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
-                {
-                    (p.name.clone(), protocol_short_tag(&p.protocol), None)
+                } else if let Some(pid) = crate::pages::node_reference_id(trimmed) {
+                    match state.profiles.iter().find(|p| p.id == pid) {
+                        Some(p) => (p.name.clone(), protocol_short_tag(&p.protocol), None),
+                        None => (s.traffic_deleted_node.to_string(), String::new(), None),
+                    }
                 } else {
                     (trimmed.to_string(), String::new(), None)
                 };
@@ -4224,6 +4219,9 @@ fn policy_route_options_keep_builtin_and_tag_identity_separate() {
     assert!(!matches_route_option("pg:Proxy", "pg:PROXY"));
     assert!(!matches_route_option("node:42", "pg:node:42"));
     assert!(matches_route_option("Pool", "pg:Pool"));
+    assert!(matches_route_option("node_42", "node:42"));
+    assert!(!matches_route_option("node_42", "node:43"));
+    assert!(!matches_route_option("pg:node_42", "node:42"));
 }
 
 #[test]
@@ -4314,6 +4312,12 @@ fn v04_chain_options_scope_to_active_group_and_manual_while_preserving_selected(
     assert_eq!(cn.routing_profile_name_placeholder, "办公分流");
     assert_eq!(tw.routing_profile_name_placeholder, "辦公分流");
     assert_eq!(en.routing_profile_name_placeholder, "Work Rules");
+    assert_eq!(format_rule_outbound_label(&st, en, "node_20"), "Chain-B");
+    assert_eq!(
+        format_rule_outbound_label(&st, en, "node_99"),
+        en.traffic_deleted_node
+    );
+    assert_eq!(format_rule_outbound_label(&st, en, "pg:node_20"), "node_20");
     assert_eq!(tw.pg_tag_placeholder, "代理選擇");
     assert_eq!(tw.ruleset_name_placeholder, "我的自訂網站");
 }

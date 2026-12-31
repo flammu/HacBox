@@ -894,7 +894,7 @@ fun ProxiesScreen(
                                 val chainCfg = remember(profile.id, profile.configJson, isChainProfile) {
                                     if (isChainProfile) decodeConfig(profile) else null
                                 }
-                                val missingLabel = if (isEnglish) "Missing node" else "已失效节点"
+                                val missingLabel = strings.trafficDeletedNode
                                 val chainLookupProfiles = if (isChainProfile) profileById else null
                                 val (hasMissingHop, chainSubText) = remember(
                                     chainCfg,
@@ -909,10 +909,10 @@ fun ProxiesScreen(
                                         var missing = false
                                         val text = chainCfg.chainHops.joinToString(" → ") { hop ->
                                             val t = hop.trim()
+                                            val id = t.nodeReferenceId()
                                             when {
-                                                t.startsWith("node:") -> {
-                                                    val resolved = t.removePrefix("node:").toLongOrNull()
-                                                        ?.let { chainLookupProfiles?.get(it)?.name }
+                                                id != null -> {
+                                                    val resolved = chainLookupProfiles?.get(id)?.name
                                                     if (resolved == null) {
                                                         missing = true
                                                         missingLabel

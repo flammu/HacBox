@@ -10,7 +10,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::{
-    ActiveConnection, AppTrafficRankItem, CoreLogEntry, PerAppEntry, normalize_core_log_level,
+    ActiveConnection, AppTrafficRankItem, CoreLogEntry, PerAppEntry, ProxyProfile,
+    normalize_core_log_level,
 };
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
@@ -39,41 +40,99 @@ fn quick_route_host(domain: &str) -> String {
     host.to_ascii_lowercase()
 }
 
-fn connection_matches(c: &ActiveConnection, filter: usize, query: &str) -> bool {
-    let direct = c.is_direct || c.outbound.trim().eq_ignore_ascii_case("direct");
+fn connection_is_direct(c: &ActiveConnection) -> bool {
+    c.is_direct
+        || (!c.labels_resolved
+            && (c.outbound_type.trim().is_empty()
+                || c.outbound_type.trim().eq_ignore_ascii_case("direct"))
+            && c.outbound.trim().eq_ignore_ascii_case("direct"))
+}
+
+fn resolve_connection_hop(
+    conn: &ActiveConnection,
+    profiles: &[ProxyProfile],
+    raw: &str,
+    missing_label: &str,
+) -> String {
+    let trimmed = raw.trim();
+    // Resolved labels can themselves look like a node tag.
+    if conn.labels_resolved {
+        return trimmed.to_string();
+    }
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(pid) = crate::pages::node_reference_id(trimmed) {
+        if let Some(p) = profiles.iter().find(|p| p.id == pid)
+            && !p.name.trim().is_empty()
+        {
+            return p.name.trim().to_string();
+        }
+        return if missing_label.is_empty() {
+            trimmed.to_string()
+        } else {
+            missing_label.to_string()
+        };
+    }
+    trimmed.to_string()
+}
+
+fn connection_matches_with_profiles(
+    c: &ActiveConnection,
+    profiles: &[ProxyProfile],
+    missing_label: &str,
+    filter: usize,
+    query: &str,
+) -> bool {
+    let direct = connection_is_direct(c);
     if (filter == 1 && direct) || (filter == 2 && !direct) {
         return false;
     }
-    query.is_empty()
-        || [
-            &c.domain,
-            &c.destination,
-            &c.origin_destination,
-            &c.source,
-            &c.process_name,
-            &c.process,
-            &c.outbound,
-            &c.inbound,
-            &c.rule,
-        ]
-        .iter()
-        .any(|value| value.to_lowercase().contains(query))
-        || c.chains
-            .iter()
-            .any(|hop| hop.to_lowercase().contains(query))
+    if query.is_empty() {
+        return true;
+    }
+    let resolved_outbound = resolve_connection_hop(c, profiles, &c.outbound, missing_label);
+    [
+        c.domain.as_str(),
+        c.destination.as_str(),
+        c.origin_destination.as_str(),
+        c.source.as_str(),
+        c.process_name.as_str(),
+        c.process.as_str(),
+        resolved_outbound.as_str(),
+        c.inbound.as_str(),
+        c.rule.as_str(),
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(query))
+        || c.chains.iter().any(|hop| {
+            resolve_connection_hop(c, profiles, hop, missing_label)
+                .to_lowercase()
+                .contains(query)
+        })
 }
 
-fn format_connection_chains(conn: &ActiveConnection, s: &'static UiStrings) -> String {
+#[cfg(test)]
+fn connection_matches(c: &ActiveConnection, filter: usize, query: &str) -> bool {
+    connection_matches_with_profiles(c, &[], "", filter, query)
+}
+
+fn format_connection_chains(
+    conn: &ActiveConnection,
+    profiles: &[ProxyProfile],
+    s: &'static UiStrings,
+) -> String {
+    let direct = connection_is_direct(conn);
     let base = if !conn.chains.is_empty() {
         conn.chains
             .iter()
-            .map(|h| h.trim())
+            .map(|h| resolve_connection_hop(conn, profiles, h, s.traffic_deleted_node))
             .filter(|h| !h.is_empty())
             .collect::<Vec<_>>()
             .join(" → ")
     } else if !conn.outbound.trim().is_empty() {
-        conn.outbound.trim().to_string()
-    } else if conn.is_direct {
+        resolve_connection_hop(conn, profiles, &conn.outbound, s.traffic_deleted_node)
+    } else if direct {
         s.outbound_direct.to_string()
     } else {
         "--".to_string()
@@ -88,7 +147,8 @@ fn format_connection_chains(conn: &ActiveConnection, s: &'static UiStrings) -> S
         .map(String::as_str)
         .unwrap_or(conn.outbound.as_str())
         .trim();
-    if !leaf.is_empty() && leaf.eq_ignore_ascii_case(ob_type) {
+    let leaf_resolved = resolve_connection_hop(conn, profiles, leaf, s.traffic_deleted_node);
+    if !leaf_resolved.is_empty() && leaf_resolved.eq_ignore_ascii_case(ob_type) {
         base
     } else {
         format!("{base} [{}]", ob_type.to_ascii_uppercase())
@@ -108,11 +168,12 @@ fn format_connection_net_proto(conn: &ActiveConnection) -> String {
 
 fn format_connection_summary(
     detail: &ConnectionDetailState,
+    profiles: &[ProxyProfile],
     s: &'static UiStrings,
     now_ms: i64,
 ) -> String {
     let conn = &detail.snapshot;
-    let chains = format_connection_chains(conn, s);
+    let chains = format_connection_chains(conn, profiles, s);
     let net_proto = format_connection_net_proto(conn);
     let started = if conn.start_time_ms > 0 {
         format_timestamp_hms(conn.start_time_ms)
@@ -342,7 +403,7 @@ pub(super) fn view_connection_detail_modal(
         .child(status_pill);
 
     // 1. Route section
-    let chains_val = format_connection_chains(conn, s);
+    let chains_val = format_connection_chains(conn, &state.profiles, s);
     let rule_val = if conn.rule.trim().is_empty() {
         "--".to_string()
     } else {
@@ -613,7 +674,7 @@ pub(super) fn view_connection_detail_modal(
 
     // Footer actions
     let mut footer_btns: Vec<El> = Vec::new();
-    let is_direct = conn.is_direct || conn.outbound.trim().eq_ignore_ascii_case("DIRECT");
+    let is_direct = connection_is_direct(conn);
     let host = quick_route_host(&conn.domain);
     let proc_for_route = conn.process_name.trim();
     let proc_for_route = if proc_for_route.contains([',', ';', '\r', '\n']) {
@@ -665,7 +726,7 @@ pub(super) fn view_connection_detail_modal(
         ));
     }
 
-    let summary = format_connection_summary(detail, s, now_ms);
+    let summary = format_connection_summary(detail, &state.profiles, s, now_ms);
     footer_btns.push(prism_pill_button(
         theme,
         "conn-detail-copy-summary",
@@ -1518,7 +1579,15 @@ pub fn view_connections(
     let filtered: Vec<&ActiveConnection> = state
         .connections
         .iter()
-        .filter(|c| connection_matches(c, filter_idx, &query))
+        .filter(|c| {
+            connection_matches_with_profiles(
+                c,
+                &state.profiles,
+                s.traffic_deleted_node,
+                filter_idx,
+                &query,
+            )
+        })
         .collect();
 
     let close_all_btn = prism_pill_button(
@@ -1577,10 +1646,19 @@ pub fn view_connections(
                 conn.destination.as_str()
             };
             let key = &conn.id;
-            let is_direct = conn.is_direct || conn.outbound.trim().eq_ignore_ascii_case("DIRECT");
+            let is_direct = connection_is_direct(conn);
+            let outbound_display = resolve_connection_hop(
+                conn,
+                &state.profiles,
+                &conn.outbound,
+                s.traffic_deleted_node,
+            );
             let out_accent = if is_direct {
                 Some(t.green)
-            } else if conn.outbound.trim().eq_ignore_ascii_case("BLOCK") {
+            } else if conn.outbound_type.trim().eq_ignore_ascii_case("block")
+                || (conn.outbound_type.trim().is_empty()
+                    && conn.outbound.trim().eq_ignore_ascii_case("BLOCK"))
+            {
                 Some(t.red)
             } else {
                 Some(t.primary)
@@ -1607,15 +1685,15 @@ pub fn view_connections(
                     if is_direct {
                         s.outbound_direct
                     } else {
-                        conn.outbound.as_str()
+                        outbound_display.as_str()
                     },
                     out_accent,
                 ));
             if is_direct
-                && !conn.outbound.is_empty()
-                && !conn.outbound.eq_ignore_ascii_case("direct")
+                && !outbound_display.is_empty()
+                && !outbound_display.eq_ignore_ascii_case("direct")
             {
-                line1 = line1.child(tiny_tag_pill(theme, &conn.outbound, None));
+                line1 = line1.child(tiny_tag_pill(theme, &outbound_display, None));
             }
             if !conn.network.trim().is_empty() {
                 line1 = line1.child(tiny_tag_pill(
@@ -2204,6 +2282,7 @@ fn connection_rates_and_detail_modal_live_update_and_freeze_on_close() {
     state.settings.outbound_mode = "RULE".into();
 
     let c1 = ActiveConnection {
+        labels_resolved: false,
         id: "c-42".into(),
         network: "tcp".into(),
         source: "192.0.2.5:51234".into(),
@@ -2341,4 +2420,80 @@ fn logs_view_renders_disabled_empty_state_with_one_click_enable() {
         }
         other => panic!("unexpected command: {other:?}"),
     }
+}
+
+#[test]
+fn connection_helpers_resolve_node_tags_and_preserve_direct_semantics() {
+    use hacbox_ui::{ResolvedLocale, strings_for};
+
+    let s = strings_for(ResolvedLocale::En);
+    let profiles = vec![
+        ProxyProfile {
+            id: 5700,
+            name: "HK-01".into(),
+            ..Default::default()
+        },
+        ProxyProfile {
+            id: 77,
+            name: "direct".into(),
+            ..Default::default()
+        },
+    ];
+    let conn = ActiveConnection {
+        id: "c1".into(),
+        outbound: "node_5700".into(),
+        outbound_type: "shadowsocks".into(),
+        is_direct: false,
+        chains: vec!["Main".into(), "Auto".into(), "node_5700".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        format_connection_chains(&conn, &profiles, s),
+        "Main → Auto → HK-01 [SHADOWSOCKS]"
+    );
+    assert!(connection_matches_with_profiles(
+        &conn,
+        &profiles,
+        s.traffic_deleted_node,
+        1,
+        "hk-01"
+    ));
+    assert!(!connection_matches_with_profiles(
+        &conn,
+        &profiles,
+        s.traffic_deleted_node,
+        1,
+        "node_5700"
+    ));
+
+    let missing = ActiveConnection {
+        id: "c2".into(),
+        outbound: "node_9999".into(),
+        outbound_type: "vless".into(),
+        is_direct: false,
+        chains: vec!["Main".into(), "node_9999".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        format_connection_chains(&missing, &profiles, s),
+        "Main → Deleted node [VLESS]"
+    );
+
+    // Proxy node literally named "direct" must not be misclassified as direct.
+    let named_direct = ActiveConnection {
+        id: "c3".into(),
+        outbound: "direct".into(),
+        outbound_type: "vless".into(),
+        is_direct: false,
+        ..Default::default()
+    };
+    assert!(!connection_is_direct(&named_direct));
+    let resolved = ActiveConnection {
+        labels_resolved: true,
+        outbound_type: String::new(),
+        chains: vec!["node_77".into()],
+        ..named_direct
+    };
+    assert!(!connection_is_direct(&resolved));
+    assert_eq!(format_connection_chains(&resolved, &profiles, s), "node_77");
 }

@@ -426,7 +426,7 @@ func CheckConfig(configJson string) error {
 
 // Start launches a sing-box instance. Pass tunFd < 0 for proxy-only mode (no TUN inbound).
 func Start(configJson string, tunFd int32, platform AndroidPlatform) error {
-	return startWithController(configJson, tunFd, platform, controller.Settings{}, controller.RuntimeProfiles{})
+	return startWithController(configJson, tunFd, platform, controller.Settings{}, controller.RuntimeProfiles{}, false)
 }
 
 // StartWithController passes local listener settings separately from the
@@ -436,7 +436,7 @@ func StartWithController(configJson string, tunFd int32, platform AndroidPlatfor
 	if err := json.Unmarshal([]byte(controllerJson), &external); err != nil {
 		return E.New("invalid external controller settings")
 	}
-	return startWithController(configJson, tunFd, platform, external, controller.RuntimeProfiles{})
+	return startWithController(configJson, tunFd, platform, external, controller.RuntimeProfiles{}, false)
 }
 
 // StartWithProfiles keeps the runtime tag map out of the shared configuration.
@@ -446,12 +446,12 @@ func StartWithProfiles(configJson string, tunFd int32, platform AndroidPlatform,
 		return E.New("invalid external controller settings")
 	}
 	profiles := controller.RuntimeProfiles{ActiveID: activeID}
-	if external.Enabled && namesJson != "" {
+	if namesJson != "" {
 		if err := json.Unmarshal([]byte(namesJson), &profiles.Names); err != nil {
 			return E.New("invalid outbound names")
 		}
 	}
-	return startWithController(configJson, tunFd, platform, external, profiles)
+	return startWithController(configJson, tunFd, platform, external, profiles, true)
 }
 
 func markCoreReloading(reloading bool) {
@@ -491,7 +491,7 @@ func waitCoreReloadSettled(ctx context.Context, timeout time.Duration) error {
 	}
 }
 
-func startWithController(configJson string, tunFd int32, platform AndroidPlatform, external controller.Settings, profiles controller.RuntimeProfiles) error {
+func startWithController(configJson string, tunFd int32, platform AndroidPlatform, external controller.Settings, profiles controller.RuntimeProfiles, labelsResolved bool) error {
 	coreMu.Lock()
 	defer func() {
 		markCoreReloading(false)
@@ -576,6 +576,8 @@ func startWithController(configJson string, tunFd int32, platform AndroidPlatfor
 
 	tracker := newTrafficTracker(activePlatform)
 	tracker.activeProfileID = profiles.ActiveID
+	tracker.tagNames = coreruntime.NewConnectionNames(profiles.Names)
+	tracker.labelsResolved = labelsResolved
 	instance.Router().AppendTracker(tracker)
 
 	if err := instance.Start(); err != nil {
@@ -1423,6 +1425,24 @@ func GetConnectionsJson() string {
 		return "[]"
 	}
 	return tracker.ConnectionsJson()
+}
+
+// UpdateProfileNames merges live node_<id> display-name updates into the active
+// tracker without restarting sing-box.
+func UpdateProfileNames(namesJson string) {
+	if strings.TrimSpace(namesJson) == "" {
+		return
+	}
+	var names map[string]string
+	if err := json.Unmarshal([]byte(namesJson), &names); err != nil || len(names) == 0 {
+		return
+	}
+	instanceMu.RLock()
+	tracker := mainTracker
+	instanceMu.RUnlock()
+	if tracker != nil {
+		tracker.updateProfileNames(names)
+	}
 }
 
 // DrainAppTrafficJson atomically drains incremental per-app traffic deltas since the previous drain.

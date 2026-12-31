@@ -110,10 +110,7 @@ internal fun filterScopedChainProfiles(
         .mapTo(HashSet()) { it.id }
     val preservedIds = buildSet {
         for (raw in listOf(currentOutbound, initialOutbound)) {
-            val t = raw.trim()
-            if (t.startsWith("node:")) {
-                t.removePrefix("node:").toLongOrNull()?.let(::add)
-            }
+            raw.nodeReferenceId()?.let(::add)
         }
     }
     val filtered = profiles.filter { profile ->
@@ -356,23 +353,8 @@ fun RuleEditorScreen(
         SingBoxConfigBuilder.splitTokens(ruleSets).toSet()
     }
 
-    fun outboundDisplayLabel(raw: String): String {
-        val t = raw.trim()
-        return when {
-            t.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
-            t.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
-            t.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
-            t.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
-            t.startsWith("pg:") -> stripLeadingGroupEmoji(t.removePrefix("pg:"), stripEmojis)
-            t.startsWith("node:") -> {
-                val pid = t.removePrefix("node:").toLongOrNull()
-                pid?.let { profileById[it]?.name }
-                    ?.let { stripLeadingGroupEmoji(it, stripEmojis) }
-                    ?: (if (isEnglish) "Missing node" else "已失效节点")
-            }
-            else -> stripLeadingGroupEmoji(t, stripEmojis).ifBlank { strings.outboundProxyLabel }
-        }
-    }
+    fun outboundDisplayLabel(raw: String): String =
+        routeOutboundLabel(raw, profileById, stripEmojis, strings).ifBlank { strings.outboundProxyLabel }
 
     fun networkDisplayLabel(raw: String): String = when (raw.lowercase()) {
         "tcp" -> "TCP"

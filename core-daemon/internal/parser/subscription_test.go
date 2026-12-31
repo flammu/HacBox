@@ -4,10 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/subscription"
 )
 
 func TestParseV2RayXrayJSONOutbounds(t *testing.T) {
@@ -316,5 +319,76 @@ func TestSingBoxNodesOnlyNamedDirectDetourAliases(t *testing.T) {
 	}
 	if !IsRejectedOnlySingBoxJSON(omittedToDirect) {
 		t.Fatal("expected IsRejectedOnlySingBoxJSON to report omitted-address direct detour as rejected")
+	}
+}
+
+func TestFetchSubscriptionViaExplicitExternalProxyURL(t *testing.T) {
+	var proxyHit atomic.Bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit.Store(true)
+		w.Header().Set("Content-Type", "text/yaml")
+		_, _ = w.Write([]byte("proxies:\n  - {name: ViaProxy, type: ss, server: 198.51.100.1, port: 8388, cipher: aes-128-gcm, password: secret}\n"))
+	}))
+	defer proxySrv.Close()
+
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := FetchSubscriptionForGroupViaProxy(
+		context.Background(),
+		"http://sub.example.invalid/clash.yaml",
+		http.ProxyURL(proxyURL),
+		"",
+		false,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("FetchSubscriptionForGroupViaProxy: %v", err)
+	}
+	if !proxyHit.Load() || len(res.Proxies) != 1 || res.Proxies[0].Name != "ViaProxy" {
+		t.Fatalf("unexpected proxy fetch result: proxyHit=%v proxies=%+v", proxyHit.Load(), res.Proxies)
+	}
+}
+
+func TestSubscriptionRedirectAndProviderUseDestinationProxy(t *testing.T) {
+	var localHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits.Add(1)
+		_, _ = w.Write([]byte("proxy-providers:\n  source: {type: http, url: http://provider.invalid/data}\nproxy-groups:\n  - {name: Main, type: select, use: [source]}\n"))
+	}))
+	defer target.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "sub.invalid":
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		case "provider.invalid":
+			_, _ = w.Write([]byte("proxies:\n  - {name: local-test, type: socks5, server: 192.0.2.7, port: 1080}\n"))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer proxy.Close()
+	endpoint, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := func(req *http.Request) (*url.URL, error) {
+		if req.URL.Hostname() == "127.0.0.1" {
+			return nil, nil
+		}
+		return endpoint, nil
+	}
+	fetched, err := FetchSubscriptionForGroupViaProxy(t.Context(), "http://sub.invalid", route, "", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := subscription.ParseFullConfig(fetched.RawBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscription.FetchProviders(t.Context(), bundle, route, "")
+	if localHits.Load() != 1 || len(bundle.Proxies) != 1 || len(bundle.ProviderFetchFailures) != 0 {
+		t.Fatalf("redirect hits=%d, provider nodes=%d", localHits.Load(), len(bundle.Proxies))
 	}
 }

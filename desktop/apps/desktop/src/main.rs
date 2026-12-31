@@ -1046,6 +1046,7 @@ fn main() {
     {
         rune::handoff::shed_pca_compat_layers();
         rune::handoff::leave_install_folder();
+        hacbox_platform::win32::set_windows_app_user_model_id();
     }
 
     // Linux glibc arena cap + shared worker idle hook before worker threads start.

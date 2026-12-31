@@ -145,8 +145,7 @@ fun ChainEditorScreen(
     }
     fun isMissingNodeRef(ref: String): Boolean {
         val t = ref.trim()
-        if (!t.startsWith("node:")) return false
-        val pid = t.removePrefix("node:").toLongOrNull() ?: return true
+        val pid = t.nodeReferenceId() ?: return t.startsWith("node:")
         return profileById[pid] == null
     }
     val filledHops = remember(slots) { slots.filter { it.isNotBlank() } }
@@ -154,9 +153,10 @@ fun ChainEditorScreen(
 
     fun displayNameForRef(ref: String): String {
         val t = ref.trim()
+        val id = t.nodeReferenceId()
         return when {
-            t.startsWith("node:") -> {
-                val p = t.removePrefix("node:").toLongOrNull()?.let { profileById[it] }
+            id != null -> {
+                val p = profileById[id]
                 p?.let { stripLeadingGroupEmoji(it.name, stripEmojis) }
                     ?: (if (isEnglish) "Missing node (tap to replace)" else "节点已失效（点击重选）")
             }
@@ -308,9 +308,7 @@ fun ChainEditorScreen(
                         isLast -> if (isEnglish) "Exit" else "出口"
                         else -> if (isEnglish) "Relay" else "中继"
                     }
-                    val profile = ref.takeIf { it.startsWith("node:") }
-                        ?.removePrefix("node:")
-                        ?.toLongOrNull()
+                    val profile = ref.nodeReferenceId()
                         ?.let { profileById[it] }
                     val isGroupRef = ref.startsWith("pg:")
                     val isFilled = ref.isNotBlank()

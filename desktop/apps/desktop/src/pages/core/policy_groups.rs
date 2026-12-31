@@ -89,6 +89,9 @@ fn candidate_name(
         CandidateKind::Block => s.outbound_block.to_string(),
         CandidateKind::Profile(p) => p.name.clone(),
         CandidateKind::Group(g) => display_group_name(g, strip),
+        CandidateKind::Raw if node_id(tag).is_some_and(|id| id > 0) => {
+            s.traffic_deleted_node.to_string()
+        }
         CandidateKind::Raw => display_group_name(tag, strip),
     }
 }
@@ -258,7 +261,9 @@ fn build_candidate_card(
         }
         CandidateKind::Raw => {
             let verbatim = member_tag.trim();
-            let display = if verbatim.is_empty() {
+            let display = if node_id(verbatim).is_some_and(|id| id > 0) {
+                s.traffic_deleted_node.to_string()
+            } else if verbatim.is_empty() {
                 member_tag.to_string()
             } else {
                 verbatim.to_string()
@@ -409,7 +414,7 @@ fn build_candidate_card(
         let m_tag = member_tag.to_string();
         card = card
             .role("button")
-            .label(member_tag.to_string())
+            .label(title_text)
             .a11y_selected(active && !is_direct_mode)
             .focusable(true)
             .cursor(Cursor::Pointer)

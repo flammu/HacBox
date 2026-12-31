@@ -149,7 +149,7 @@ func (s *Server) applyFullSubscriptionBody(
 		return 0, 0, 0, nil, false, err
 	}
 	if len(bundle.ProxyProviders) > 0 {
-		subscription.FetchAndMergeProxyProviders(ctx, bundle, proxyPort, grp.UserAgent)
+		subscription.FetchProviders(ctx, bundle, s.subscriptionProxy(proxyPort), grp.UserAgent)
 	}
 	if verifyBeforeWrite != nil {
 		if err := verifyBeforeWrite(); err != nil {

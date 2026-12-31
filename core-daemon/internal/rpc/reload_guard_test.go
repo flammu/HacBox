@@ -941,3 +941,35 @@ func TestDeleteReloadsForFullConfigFinalOutboundAndRuleChainHop(t *testing.T) {
 		}
 	})
 }
+
+func TestProfileRenamePreservesPolicyConnections(t *testing.T) {
+	s, _, first, _ := newPolicySelectionServer(t, "")
+	if err := s.startCore(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.stopCore()
+	gen := s.runtimeGen
+	tag := topology.NodeTag(first.ID)
+	if s.activeProfiles.Names[tag] != first.Name {
+		t.Fatal("missing compiled label with Clash disabled")
+	}
+	first.Name = "renamed"
+	raw, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.dispatch("profile/save", raw); err != nil {
+		t.Fatal(err)
+	}
+	if s.runtimeGen != gen || s.activeProfiles.Names[tag] != first.Name {
+		t.Fatal("renaming a node restarted the core or left a stale label")
+	}
+	if status := s.currentStatus(); status.ActiveProfileId != first.ID || status.ActiveProfileName != first.Name {
+		t.Fatal("status still reports the previous active profile after rename")
+	}
+	next := s.activeProfiles
+	next.Names = map[string]string{tag: "different"}
+	if s.sameRuntimeProfiles(next, true) {
+		t.Fatal("Clash API requires its aliases to be rebuilt")
+	}
+}

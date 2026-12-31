@@ -221,6 +221,28 @@ internal fun formatConnectionDuration(startTimeMs: Long, endTimeMs: Long): Strin
     }
 }
 
+internal fun ActiveConnection.resolveConnectionHopLabel(
+    raw: String,
+    profileNamesById: Map<Long, String>,
+    stripGroupEmojis: Boolean,
+    deletedFallback: String,
+): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    // A display name such as "node_42" is literal. Only older snapshots need tag resolution.
+    if (labelsResolved) return stripLeadingGroupEmoji(trimmed, stripGroupEmojis)
+    val nodeId = trimmed.nodeReferenceId()
+    if (nodeId != null) {
+        val resolved = profileNamesById[nodeId]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return deletedFallback
+        return stripLeadingGroupEmoji(resolved, stripGroupEmojis)
+    }
+    return stripLeadingGroupEmoji(trimmed, stripGroupEmojis)
+}
+
+internal fun isDirectConnection(conn: ActiveConnection): Boolean =
+    conn.isDirect || (!conn.labelsResolved && conn.outboundType.isBlank() && conn.outbound.equals("direct", ignoreCase = true))
+
 internal fun buildConnectionSummary(
     conn: ActiveConnection,
     appLabel: String,
@@ -229,6 +251,8 @@ internal fun buildConnectionSummary(
     nowWallMs: Long,
     closedAtMs: Long?,
     strings: HacBoxStrings,
+    profileNamesById: Map<Long, String> = emptyMap(),
+    stripGroupEmojis: Boolean = false,
 ): String = buildString {
     appendLine("${strings.connDetailHostLabel}: ${conn.displayHost}")
     if (conn.destination.isNotBlank() && conn.destination != conn.displayHost) {
@@ -252,10 +276,18 @@ internal fun buildConnectionSummary(
         appendLine("${strings.connDetailInboundLabel}: ${conn.inbound}")
     }
     appendLine("${strings.connDetailRuleLabel}: ${conn.rule.ifBlank { "final" }}")
+    val directConn = isDirectConnection(conn)
     val chainText = if (conn.chains.isNotEmpty()) {
-        conn.chains.joinToString(" → ")
+        conn.chains.joinToString(" → ") { hop ->
+            conn.resolveConnectionHopLabel(hop, profileNamesById, stripGroupEmojis, strings.trafficDeletedNode)
+        }
     } else {
-        conn.outbound.ifBlank { if (conn.isDirect) "direct" else "—" }
+        conn.resolveConnectionHopLabel(
+            conn.outbound.ifBlank { if (directConn) "direct" else "—" },
+            profileNamesById,
+            stripGroupEmojis,
+            strings.trafficDeletedNode,
+        )
     }
     appendLine("${strings.connDetailChainLabel}: $chainText")
     if (conn.outboundType.isNotBlank()) {
@@ -305,6 +337,7 @@ private fun quickRouteHost(rawHost: String): String {
 fun ConnectionsScreen(
     connectionsFlow: StateFlow<List<ActiveConnection>>,
     policyGroups: List<PolicyGroupDto> = emptyList(),
+    profileNamesById: Map<Long, String> = emptyMap(),
     stripGroupEmojis: Boolean = true,
     onRefreshConnections: suspend () -> Unit = {},
     onQuickRoute: ((QuickRouteRequest) -> Unit)? = null,
@@ -350,6 +383,7 @@ fun ConnectionsScreen(
     ) {
         ConnectionsFeedBody(
             connectionsFlow = connectionsFlow,
+            profileNamesById = profileNamesById,
             query = query,
             routeFilter = routeFilter,
             stripGroupEmojis = stripGroupEmojis,
@@ -431,7 +465,7 @@ fun ConnectionsScreen(
         var matchByApp by remember(routeConn.id) { mutableStateOf(hasApp && !hasDomain) }
         var selectedOutbound by remember(routeConn.id) {
             mutableStateOf(
-                if (routeConn.isDirect || routeConn.outbound.equals("direct", ignoreCase = true)) "proxy" else "direct",
+                if (isDirectConnection(routeConn)) "proxy" else "direct",
             )
         }
         var appFriendlyName by remember(pkgName) {
@@ -574,6 +608,7 @@ fun ConnectionsScreen(
 @Composable
 private fun ConnectionsFeedBody(
     connectionsFlow: StateFlow<List<ActiveConnection>>,
+    profileNamesById: Map<Long, String>,
     query: String,
     routeFilter: ConnectionRouteFilter,
     stripGroupEmojis: Boolean,
@@ -626,21 +661,35 @@ private fun ConnectionsFeedBody(
         }
     }
 
-    val filtered = remember(connections, query, routeFilter) {
+    val filtered = remember(connections, profileNamesById, stripGroupEmojis, query, routeFilter, strings.trafficDeletedNode) {
         val q = query.trim().lowercase()
         connections.filter { conn ->
+            val directConn = isDirectConnection(conn)
             val matchesFilter = when (routeFilter) {
                 ConnectionRouteFilter.ALL -> true
-                ConnectionRouteFilter.PROXY -> !conn.isDirect
-                ConnectionRouteFilter.DIRECT -> conn.isDirect
+                ConnectionRouteFilter.PROXY -> !directConn
+                ConnectionRouteFilter.DIRECT -> directConn
             }
             if (!matchesFilter) return@filter false
             if (q.isEmpty()) return@filter true
+            val resolvedOutbound = conn.resolveConnectionHopLabel(
+                conn.outbound,
+                profileNamesById,
+                stripGroupEmojis,
+                strings.trafficDeletedNode,
+            )
             conn.displayHost.lowercase().contains(q) ||
                 conn.destination.lowercase().contains(q) ||
                 conn.originDestination.lowercase().contains(q) ||
-                conn.outbound.lowercase().contains(q) ||
-                conn.chains.any { it.lowercase().contains(q) } ||
+                resolvedOutbound.lowercase().contains(q) ||
+                conn.chains.any { hop ->
+                    conn.resolveConnectionHopLabel(
+                        hop,
+                        profileNamesById,
+                        stripGroupEmojis,
+                        strings.trafficDeletedNode,
+                    ).lowercase().contains(q)
+                } ||
                 conn.rule.lowercase().contains(q) ||
                 conn.process.lowercase().contains(q) ||
                 conn.network.lowercase().contains(q) ||
@@ -713,9 +762,12 @@ private fun ConnectionsFeedBody(
                         else -> RectangleShape
                     }
                     val rate = rates[conn.id] ?: ConnectionRate()
-                    val outboundDisplay = remember(conn.outbound, conn.isDirect, stripGroupEmojis) {
-                        val raw = conn.outbound.ifBlank { if (conn.isDirect) "direct" else "—" }
-                        stripLeadingGroupEmoji(raw, stripGroupEmojis)
+                    val outboundDisplay = remember(
+                        conn.outbound, conn.isDirect, conn.outboundType, conn.labelsResolved,
+                        profileNamesById, stripGroupEmojis, strings.trafficDeletedNode,
+                    ) {
+                        val raw = conn.outbound.ifBlank { if (isDirectConnection(conn)) "direct" else "—" }
+                        conn.resolveConnectionHopLabel(raw, profileNamesById, stripGroupEmojis, strings.trafficDeletedNode)
                     }
                     val appName = remember(conn.process, appLabelMap) {
                         val pkg = conn.process.trim()
@@ -808,7 +860,7 @@ private fun ConnectionsFeedBody(
                                             text = outboundDisplay,
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Medium,
-                                            color = if (conn.isDirect) {
+                                            color = if (isDirectConnection(conn)) {
                                                 MaterialTheme.colorScheme.onSurfaceVariant
                                             } else {
                                                 primary
@@ -838,6 +890,7 @@ private fun ConnectionsFeedBody(
     if (activeDetail != null) {
         ConnectionDetailSheet(
             state = activeDetail,
+            profileNamesById = profileNamesById,
             initialAppLabel = appLabelMap[activeDetail.snapshot.process.trim()].orEmpty(),
             stripGroupEmojis = stripGroupEmojis,
             canQuickRoute = onQuickRoute != null &&
@@ -857,6 +910,7 @@ private fun ConnectionsFeedBody(
 @Composable
 private fun ConnectionDetailSheet(
     state: ConnectionDetailState,
+    profileNamesById: Map<Long, String>,
     initialAppLabel: String,
     stripGroupEmojis: Boolean,
     canQuickRoute: Boolean,
@@ -902,13 +956,20 @@ private fun ConnectionDetailSheet(
         }
     }
 
-    val chainDisplay = remember(conn.chains, conn.outbound, conn.isDirect, stripGroupEmojis) {
+    val chainDisplay = remember(
+        conn.chains, conn.outbound, conn.isDirect, conn.outboundType, conn.labelsResolved,
+        profileNamesById, stripGroupEmojis, strings.trafficDeletedNode,
+    ) {
         if (conn.chains.isNotEmpty()) {
-            conn.chains.joinToString(" → ") { stripLeadingGroupEmoji(it, stripGroupEmojis) }
+            conn.chains.joinToString(" → ") { hop ->
+                conn.resolveConnectionHopLabel(hop, profileNamesById, stripGroupEmojis, strings.trafficDeletedNode)
+            }
         } else {
-            stripLeadingGroupEmoji(
-                conn.outbound.ifBlank { if (conn.isDirect) "direct" else "—" },
+            conn.resolveConnectionHopLabel(
+                conn.outbound.ifBlank { if (isDirectConnection(conn)) "direct" else "—" },
+                profileNamesById,
                 stripGroupEmojis,
+                strings.trafficDeletedNode,
             )
         }
     }
@@ -1291,6 +1352,8 @@ private fun ConnectionDetailSheet(
                                         nowWallMs = System.currentTimeMillis(),
                                         closedAtMs = state.closedAtMs,
                                         strings = strings,
+                                        profileNamesById = profileNamesById,
+                                        stripGroupEmojis = stripGroupEmojis,
                                     )
                                     onCopyValue(conn.displayHost, summary)
                                 }

@@ -1469,10 +1469,14 @@ private fun HacBoxRoot(
                     }
 
                     composable("connections") { entry ->
+                        val profileNamesById = remember(allProfiles) {
+                            allProfiles.associate { it.id to it.name }
+                        }
                         PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
                             ConnectionsScreen(
                                 connectionsFlow = app.coreController.connections,
                                 policyGroups = routingPolicyGroups,
+                                profileNamesById = profileNamesById,
                                 stripGroupEmojis = settings.stripGroupEmojis,
                                 onRefreshConnections = { app.coreController.refreshConnectionsSuspend() },
                                 onQuickRoute = if (settings.outboundMode != OutboundMode.RULE) null else { req ->

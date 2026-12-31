@@ -260,12 +260,9 @@ fun ProfileEditorScreen(
     fun resolveRefLabel(ref: String): String {
         val r = ref.trim()
         if (r.isEmpty()) return if (isEnglish) "Direct" else "直连"
-        if (r.startsWith("node:")) {
-            val pid = r.removePrefix("node:").toLongOrNull()
-            val p = pid?.let { profileById[it] }
-            if (p != null) {
-                return com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(p.name, settings.stripGroupEmojis)
-            }
+        r.nodeReferenceId()?.let { id ->
+            val name = profileById[id]?.name ?: return strings.trafficDeletedNode
+            return com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(name, settings.stripGroupEmojis)
         }
         if (r.startsWith("pg:")) {
             val tag = r.removePrefix("pg:")

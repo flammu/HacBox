@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/outboundgroup"
+	coreruntime "github.com/hacrubin/hacbox/core-shared/runtime"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	M "github.com/sagernet/sing/common/metadata"
@@ -370,4 +371,88 @@ func TestLibcoreHttpGetViaOutboundTimeoutAndCancelHandle(t *testing.T) {
 
 	// Silence unused net import check if any
 	_ = net.IPv4len
+}
+
+func TestLibcoreTrackerResolvesNodeTagsInConnectionsAndDiag(t *testing.T) {
+	tr := newTrafficTracker(nil)
+	tr.tagNames = coreruntime.NewConnectionNames(map[string]string{
+		"node_5700": "HK-01",
+		"node_77":   "direct",
+	})
+	groupOb := stubTrackedOutbound{tag: "Main", typ: "selector"}
+	autoOb := stubTrackedOutbound{tag: "Auto", typ: "urltest"}
+	leafOb := stubTrackedOutbound{tag: "node_5700", typ: "shadowsocks"}
+	directNamed := stubTrackedOutbound{tag: "node_77", typ: "vless"}
+
+	e1 := tr.buildEntry(adapter.InboundContext{
+		Network:       "tcp",
+		Destination:   M.ParseSocksaddrHostPort("service.example", 443),
+		OutboundChain: []adapter.Outbound{groupOb, autoOb, leafOb},
+	}, nil, groupOb, new(atomic.Int64), new(atomic.Int64), nil)
+	e2 := tr.buildEntry(adapter.InboundContext{
+		Network:       "tcp",
+		Destination:   M.ParseSocksaddrHostPort("other.example", 443),
+		OutboundChain: []adapter.Outbound{directNamed},
+	}, nil, directNamed, new(atomic.Int64), new(atomic.Int64), nil)
+	defer func() {
+		tr.removeEntry(e1)
+		tr.removeEntry(e2)
+	}()
+
+	var snaps []ConnectionSnapshot
+	if err := json.Unmarshal([]byte(tr.ConnectionsJson()), &snaps); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	byID := make(map[string]ConnectionSnapshot, len(snaps))
+	for _, s := range snaps {
+		byID[s.ID] = s
+	}
+	if !byID[e1.id].LabelsResolved || !slices.Equal(byID[e1.id].Chains, []string{"Main", "Auto", "HK-01"}) {
+		t.Fatalf("unexpected resolved chains: %v", byID[e1.id].Chains)
+	}
+	if byID[e2.id].Outbound != "direct" || byID[e2.id].IsDirect {
+		t.Fatalf("proxy node named direct must keep IsDirect=false: %+v", byID[e2.id])
+	}
+
+	// Verify remoteConnections (Android MCP) also resolves node_<id> and honors live renames.
+	instanceMu.Lock()
+	prevTracker := mainTracker
+	mainTracker = tr
+	instanceMu.Unlock()
+	defer func() {
+		instanceMu.Lock()
+		mainTracker = prevTracker
+		instanceMu.Unlock()
+	}()
+	UpdateProfileNames(`{"node_5700":"HK-Live"}`)
+	rows, err := remoteConnections(20, "proxy")
+	if err != nil {
+		t.Fatalf("remoteConnections: %v", err)
+	}
+	foundLive := false
+	for _, row := range rows {
+		if chains, ok := row["chains"].([]string); ok && slices.Equal(chains, []string{"Main", "Auto", "HK-Live"}) {
+			foundLive = true
+		}
+	}
+	if !foundLive {
+		t.Fatalf("expected MCP remoteConnections to return live-resolved chain, got %#v", rows)
+	}
+
+	emptyTr := newTrafficTracker(nil)
+	emptyTr.labelsResolved = true
+	literalGroup := stubTrackedOutbound{tag: "node_42", typ: "selector"}
+	e3 := emptyTr.buildEntry(adapter.InboundContext{
+		Network:       "tcp",
+		Destination:   M.ParseSocksaddrHostPort("literal.example", 443),
+		OutboundChain: []adapter.Outbound{literalGroup},
+	}, nil, literalGroup, new(atomic.Int64), new(atomic.Int64), nil)
+	defer emptyTr.removeEntry(e3)
+	var emptySnaps []ConnectionSnapshot
+	if err := json.Unmarshal([]byte(emptyTr.ConnectionsJson()), &emptySnaps); err != nil {
+		t.Fatalf("unmarshal emptySnaps: %v", err)
+	}
+	if len(emptySnaps) != 1 || !emptySnaps[0].LabelsResolved || emptySnaps[0].Outbound != "node_42" {
+		t.Fatalf("expected LabelsResolved=true with empty tag map, got %+v", emptySnaps)
+	}
 }

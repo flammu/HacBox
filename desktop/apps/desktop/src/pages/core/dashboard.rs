@@ -112,7 +112,7 @@ fn resolved_country_code(state: &HacAppState) -> String {
             && let Some(group) = active_group
             && !group.resolved.trim().is_empty()
         {
-            if let Some(pid) = parse_policy_node_id(&group.resolved)
+            if let Some(pid) = crate::pages::node_reference_id(&group.resolved)
                 && let Some(profile) = state.profiles.iter().find(|p| p.id == pid)
                 && let Some(inferred) = infer_country_code_from_node_name(&profile.name)
             {
@@ -1951,14 +1951,6 @@ fn build_throughput_and_footer_card(
     if fill_height { card.h_full() } else { card }
 }
 
-fn parse_policy_node_id(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix("node_")
-        .or_else(|| trimmed.strip_prefix("node:"))
-        .and_then(|s| s.parse::<i64>().ok())
-}
-
 struct DashboardActiveTarget<'a> {
     headline: String,
     secondary: String,
@@ -2081,7 +2073,7 @@ fn resolve_offline_policy_leaf(
                 -1,
             );
         }
-        if let Some(pid) = parse_policy_node_id(&candidate)
+        if let Some(pid) = crate::pages::node_reference_id(&candidate)
             && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
         {
             return (
@@ -2168,16 +2160,24 @@ fn resolve_dashboard_active_target<'a>(
                         None,
                         -1,
                     )
-                } else if let Some(pid) = parse_policy_node_id(raw_target)
-                    && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
-                {
-                    (
-                        p.name.clone(),
-                        protocol_short_tag(&p.protocol),
-                        Some(p.protocol.clone()),
-                        Some(p.id),
-                        p.latency_ms,
-                    )
+                } else if let Some(pid) = crate::pages::node_reference_id(raw_target) {
+                    if let Some(p) = state.profiles.iter().find(|p| p.id == pid) {
+                        (
+                            p.name.clone(),
+                            protocol_short_tag(&p.protocol),
+                            Some(p.protocol.clone()),
+                            Some(p.id),
+                            p.latency_ms,
+                        )
+                    } else {
+                        (
+                            s.traffic_deleted_node.to_string(),
+                            "--".to_string(),
+                            None,
+                            None,
+                            -1,
+                        )
+                    }
                 } else {
                     let clean = raw_target
                         .trim()

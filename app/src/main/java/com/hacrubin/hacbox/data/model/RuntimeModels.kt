@@ -54,6 +54,7 @@ data class ActiveConnection(
     val isDirect: Boolean = false,
     val inbound: String = "",
     val chains: List<String> = emptyList(),
+    val labelsResolved: Boolean = false,
     val outboundType: String = "",
     val originDestination: String = "",
     val fakeIp: Boolean = false,

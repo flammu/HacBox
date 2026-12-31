@@ -271,8 +271,15 @@ object CoreBridge {
         ensureInitialized()
         Libcore.startWithProfiles(
             configJson, tunFd, platform, json.encodeToString(externalController), activeProfileId,
-            if (externalController.enabled) json.encodeToString(profileNames) else "",
+            if (profileNames.isNotEmpty()) json.encodeToString(profileNames) else "",
         )
+    }
+
+    fun updateProfileNames(profileNames: Map<String, String>) {
+        if (!libcoreInitialized || profileNames.isEmpty()) return
+        runCatching {
+            Libcore.updateProfileNames(json.encodeToString(profileNames))
+        }
     }
 
     fun stop(): Result<Unit> = runCatching {

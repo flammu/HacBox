@@ -1077,6 +1077,8 @@ pub struct ActiveConnection {
     #[serde(default)]
     pub outbound: String,
     #[serde(default)]
+    pub labels_resolved: bool,
+    #[serde(default)]
     pub is_direct: bool,
     #[serde(default)]
     pub rule: String,
@@ -1116,6 +1118,7 @@ impl Default for ActiveConnection {
             domain: String::new(),
             protocol: String::new(),
             outbound: String::new(),
+            labels_resolved: false,
             is_direct: false,
             rule: String::new(),
             process: String::new(),

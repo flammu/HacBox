@@ -158,10 +158,14 @@ func (e *Engine) Start(configJson string) error {
 
 // StartWithController keeps device-local credentials out of previews and probes.
 func (e *Engine) StartWithController(configJson string, external controller.Settings) error {
-	return e.StartWithProfiles(configJson, external, controller.RuntimeProfiles{})
+	return e.startWithProfiles(configJson, external, controller.RuntimeProfiles{}, false)
 }
 
 func (e *Engine) StartWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles) error {
+	return e.startWithProfiles(configJson, external, profiles, true)
+}
+
+func (e *Engine) startWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles, labelsResolved bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -229,6 +233,8 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	tracker := NewTrafficTracker()
 	tracker.recent = &e.recent
 	tracker.activeProfileID = profiles.ActiveID
+	tracker.tagNames = coreruntime.NewConnectionNames(profiles.Names)
+	tracker.labelsResolved = labelsResolved
 	instance.Router().AppendTracker(tracker)
 
 	err = instance.Start()
@@ -589,6 +595,20 @@ func (e *Engine) Connections() []model.ActiveConnection {
 		return []model.ActiveConnection{}
 	}
 	return tracker.Connections()
+}
+
+// UpdateProfileNames merges live node_<id> display-name updates into the active
+// tracker without restarting sing-box (e.g. after an in-place node rename).
+func (e *Engine) UpdateProfileNames(names map[string]string) {
+	if len(names) == 0 {
+		return
+	}
+	e.mu.Lock()
+	tracker := e.tracker
+	e.mu.Unlock()
+	if tracker != nil {
+		tracker.updateProfileNames(names)
+	}
 }
 
 func (e *Engine) DrainAppTrafficDeltas() []model.AppTrafficDelta {

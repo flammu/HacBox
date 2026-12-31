@@ -2,7 +2,6 @@ package libcore
 
 import (
 	"context"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,10 +55,11 @@ func remoteConnections(limit int, route string) ([]map[string]any, error) {
 	tracker.mu.RLock()
 	conns := make([]ConnectionSnapshot, 0, min(limit, len(tracker.active)))
 	for _, e := range tracker.active {
-		if routeFilter == "proxy" && e.isDirect {
+		direct := e.isDirect || isDirectOutbound(e.outbound)
+		if routeFilter == "proxy" && direct {
 			continue
 		}
-		if routeFilter == "direct" && !e.isDirect {
+		if routeFilter == "direct" && !direct {
 			continue
 		}
 		conns = append(conns, ConnectionSnapshot{
@@ -68,10 +68,10 @@ func remoteConnections(limit int, route string) ([]map[string]any, error) {
 			Destination:  e.destination,
 			Domain:       e.domain,
 			Protocol:     e.protocol,
-			IsDirect:     e.isDirect,
-			Outbound:     e.outbound,
+			IsDirect:     direct,
+			Outbound:     tracker.tagNames.Label(e.outbound),
 			OutboundType: e.outboundType,
-			Chains:       slices.Clone(e.chains),
+			Chains:       tracker.tagNames.Chain(e.chains),
 			Inbound:      e.inbound,
 			FakeIP:       e.fakeIP,
 			Rule:         e.rule,

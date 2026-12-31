@@ -5,7 +5,6 @@ import (
 	"io"
 	"net"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,6 +56,8 @@ type trackedConnection struct {
 type TrafficTracker struct {
 	recent             *agentmcp.Ring
 	activeProfileID    int64
+	tagNames           coreruntime.ConnectionNames
+	labelsResolved     bool
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
 	pendingApp         map[coreruntime.AppTrafficKey]*model.AppTrafficDelta
@@ -73,6 +74,12 @@ func NewTrafficTracker() *TrafficTracker {
 		pendingApp:    make(map[coreruntime.AppTrafficKey]*model.AppTrafficDelta),
 		pendingDomain: make(map[string]*model.DomainTrafficDelta),
 	}
+}
+
+func (t *TrafficTracker) updateProfileNames(names map[string]string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tagNames.Update(names)
 }
 
 func normalizeRootDomain(raw string) string {
@@ -326,12 +333,13 @@ func (t *TrafficTracker) removeEntry(entry *trackedConnection) {
 		t.recordEntryDeltaLocked(entry)
 		delete(t.active, entry.id)
 	}
+	outbound := t.tagNames.Label(entry.outbound)
 	t.mu.Unlock()
 	if existed {
 		up := entry.upload.Load()
 		down := entry.download.Load()
 		if t.recent != nil {
-			t.recent.Record(entry.network, entry.rule, entry.outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
+			t.recent.Record(entry.network, entry.rule, outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
 				Destination: entry.destination, Domain: entry.domain, Process: entry.processName, Failure: entry.failure.Load(),
 			})
 		}
@@ -414,7 +422,8 @@ func (t *TrafficTracker) Connections() []model.ActiveConnection {
 			Destination:       entry.destination,
 			Domain:            entry.domain,
 			Protocol:          entry.protocol,
-			Outbound:          entry.outbound,
+			Outbound:          t.tagNames.Label(entry.outbound),
+			LabelsResolved:    t.labelsResolved || len(t.tagNames) > 0,
 			IsDirect:          entry.isDirect || isDirectOutbound(entry.outbound),
 			Rule:              entry.rule,
 			Process:           entry.process,
@@ -423,7 +432,7 @@ func (t *TrafficTracker) Connections() []model.ActiveConnection {
 			Upload:            entry.upload.Load(),
 			Download:          entry.download.Load(),
 			Inbound:           entry.inbound,
-			Chains:            slices.Clone(entry.chains),
+			Chains:            t.tagNames.Chain(entry.chains),
 			OutboundType:      entry.outboundType,
 			OriginDestination: entry.originDestination,
 			FakeIP:            entry.fakeIP,

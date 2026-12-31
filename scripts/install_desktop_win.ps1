@@ -191,8 +191,8 @@ if ($SkipCore) {
 }
 
 $ExePath = Join-Path $InstallDir "HacBox.exe"
-$IconPath = Join-Path $InstallDir "resources\icons\icon.ico"
-$ShortcutIcon = if (Test-Path $IconPath) { "$IconPath,0" } else { "$ExePath,0" }
+# Use the same embedded icon as the MSI shortcuts.
+$ShortcutIcon = "$ExePath,0"
 
 if ($CreateShortcuts) {
     $WshShell = New-Object -ComObject WScript.Shell

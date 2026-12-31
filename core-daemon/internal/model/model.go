@@ -670,6 +670,7 @@ type ActiveConnection struct {
 	Destination       string   `json:"destination"`
 	Domain            string   `json:"domain"`
 	Protocol          string   `json:"protocol"`
+	LabelsResolved    bool     `json:"labelsResolved,omitempty"`
 	IsDirect          bool     `json:"isDirect"`
 	Outbound          string   `json:"outbound"`
 	Rule              string   `json:"rule"`

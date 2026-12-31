@@ -54,6 +54,30 @@ import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+internal fun isLoopbackSubscriptionHost(host: String?): Boolean {
+    val normalized = host?.trim()?.trimEnd('.')?.trim('[', ']')?.lowercase() ?: return false
+    if (normalized.isEmpty()) return false
+    if (normalized == "localhost" || normalized.endsWith(".localhost")) return true
+    if (normalized == "::1" || normalized == "0:0:0:0:0:0:0:1") return true
+    val ipv4 = normalized.removePrefix("::ffff:")
+    if (ipv4.startsWith("127.")) {
+        val parts = ipv4.split('.')
+        if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) return true
+    }
+    return false
+}
+
+internal fun shouldRetryLoopbackSubscriptionDirect(
+    host: String?,
+    proxyPort: Int,
+    statusCode: Int?,
+    isTransportError: Boolean,
+): Boolean {
+    if (proxyPort !in 1024..65535 || !isLoopbackSubscriptionHost(host)) return false
+    if (isTransportError) return true
+    return statusCode == 502 || statusCode == 503 || statusCode == 504
+}
+
 internal fun ProxyProfileEntity.sameProbeTarget(other: ProxyProfileEntity): Boolean =
     id == other.id && groupId == other.groupId && protocol == other.protocol &&
         server == other.server && serverPort == other.serverPort && configJson == other.configJson
@@ -86,11 +110,18 @@ class HacBoxRepository(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val httpClient: OkHttpClient by lazy {
         SharedHttpClients.newBuilder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .callTimeout(20, TimeUnit.SECONDS)
+            .dns(SubscriptionDns)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
+    }
+
+    private suspend fun subscriptionProxyPort(): Int {
+        if (!CoreBridge.isRunning()) return 0
+        val current = settings.current()
+        return if (current.outboundMode == OutboundMode.DIRECT) 0 else current.mixedPort.coerceIn(1024, 65535)
     }
 
     private fun subscriptionHttpClient(proxyPort: Int): OkHttpClient =
@@ -295,12 +326,13 @@ class HacBoxRepository(
             } else {
                 createManualGroup("Default")
             }
+            val displayName = name.ifBlank { "${config.server}:${config.serverPort}" }
             val savedId = db.withTransaction {
                 val existing = if (id > 0L) db.profileDao().getById(id) else null
                 val entity = ProxyProfileEntity(
                     id = id,
                     groupId = effectiveGroupId,
-                    name = name.ifBlank { "${config.server}:${config.serverPort}" },
+                    name = displayName,
                     protocol = config.protocol.name,
                     server = config.server,
                     serverPort = config.serverPort,
@@ -315,6 +347,7 @@ class HacBoxRepository(
                     else entity,
                 )
             }
+            if (id > 0L) CoreBridge.updateProfileNames(mapOf("node_$savedId" to displayName))
             if (settings.current().selectedProfileId <= 0L) {
                 settings.update {
                     if (it.selectedProfileId > 0L) it
@@ -657,6 +690,7 @@ class HacBoxRepository(
     }
 
     private data class FetchedSubscription(
+        val proxyPort: Int,
         val body: String,
         val profileTitleHeader: String?,
         val contentDispositionHeader: String?,
@@ -1152,7 +1186,7 @@ class HacBoxRepository(
             // existing group must preserve its nodes, rules and subscription settings.
             val full = targetGroupId <= 0 && normalizeImportMode(importMode) == "FULL_CONFIG"
             if (full && CoreBridge.hasSubscriptionPolicies(content)) {
-                val proxyPort = if (CoreBridge.isRunning()) settings.current().mixedPort.coerceIn(1024, 65535) else 0
+                val proxyPort = subscriptionProxyPort()
                 val summary = checkNotNull(
                     applyFullSubscriptionBody(
                         group = newGroup,
@@ -1216,46 +1250,57 @@ class HacBoxRepository(
             FALLBACK_V2RAYN_UA,
         ).toList()
 
-        fun attemptWithClient(client: OkHttpClient): Result<FetchedSubscription> {
-            val parsedHttpUrl = url.toHttpUrlOrNull()
-            val hasBasicAuth = parsedHttpUrl != null &&
-                (parsedHttpUrl.username.isNotEmpty() || parsedHttpUrl.password.isNotEmpty())
-            val effectiveClient = if (hasBasicAuth) {
-                val origScheme = parsedHttpUrl.scheme
-                val origHost = parsedHttpUrl.host
-                val origPort = parsedHttpUrl.port
-                val authHeader = Credentials.basic(parsedHttpUrl.username, parsedHttpUrl.password, Charsets.UTF_8)
-                client.newBuilder()
-                    .addNetworkInterceptor { chain ->
-                        val r = chain.request()
-                        val sameOrigin = r.url.scheme.equals(origScheme, ignoreCase = true) &&
-                            r.url.host.equals(origHost, ignoreCase = true) &&
-                            r.url.port == origPort
-                        if (sameOrigin && r.header("Authorization") == null) {
-                            chain.proceed(r.newBuilder().header("Authorization", authHeader).build())
-                        } else {
-                            chain.proceed(r)
-                        }
+        // Reuse this route for providers. A failed proxy must not expose the subscription by retrying directly.
+        val proxyPort = subscriptionProxyPort()
+        val client = subscriptionHttpClient(proxyPort)
+        val parsedHttpUrl = url.toHttpUrlOrNull()
+        val hasBasicAuth = parsedHttpUrl != null &&
+            (parsedHttpUrl.username.isNotEmpty() || parsedHttpUrl.password.isNotEmpty())
+        val effectiveClient = if (hasBasicAuth) {
+            val origScheme = parsedHttpUrl.scheme
+            val origHost = parsedHttpUrl.host
+            val origPort = parsedHttpUrl.port
+            val authHeader = Credentials.basic(parsedHttpUrl.username, parsedHttpUrl.password, Charsets.UTF_8)
+            client.newBuilder()
+                .addNetworkInterceptor { chain ->
+                    val r = chain.request()
+                    val sameOrigin = r.url.scheme.equals(origScheme, ignoreCase = true) &&
+                        r.url.host.equals(origHost, ignoreCase = true) &&
+                        r.url.port == origPort
+                    if (sameOrigin && r.header("Authorization") == null) {
+                        chain.proceed(r.newBuilder().header("Authorization", authHeader).build())
+                    } else {
+                        chain.proceed(r)
                     }
-                    .build()
-            } else {
-                client
-            }
-            val cleanWireUrl = if (hasBasicAuth) {
-                parsedHttpUrl.newBuilder().username("").password("").build().toString()
-            } else {
-                url
-            }
+                }
+                .build()
+        } else {
+            client
+        }
+        val cleanWireUrl = if (hasBasicAuth) {
+            parsedHttpUrl.newBuilder().username("").password("").build().toString()
+        } else {
+            url
+        }
+        val isLoopbackTarget = isLoopbackSubscriptionHost(parsedHttpUrl?.host)
+        fun executeFetch(targetClient: OkHttpClient): Pair<FetchedSubscription?, Pair<Throwable?, Pair<Int?, Boolean>>> {
             var lastError: Throwable? = null
+            var lastGatewayCode: Int? = null
             for (ua in userAgents) {
                 try {
                     val req = Request.Builder()
                         .url(cleanWireUrl)
                         .header("User-Agent", ua)
                         .build()
-                    effectiveClient.newCall(req).execute().use { resp ->
+                    targetClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
                             lastError = IllegalStateException("HTTP ${resp.code}: ${resp.message}")
+                            if (resp.code == 502 || resp.code == 503 || resp.code == 504) {
+                                lastGatewayCode = resp.code
+                                if (isLoopbackTarget) {
+                                    return null to (lastError to (lastGatewayCode to false))
+                                }
+                            }
                             return@use
                         }
                         val respBody = resp.body ?: run {
@@ -1292,43 +1337,45 @@ class HacBoxRepository(
                             lastError = IllegalStateException("No supported proxy nodes found in subscription response")
                             return@use
                         }
-                        return Result.success(
-                            FetchedSubscription(
-                                body = body,
-                                profileTitleHeader = titleHeader,
-                                contentDispositionHeader = cdHeader,
-                                userInfoHeader = uiHeader,
-                                parsed = parsed,
-                            ),
-                        )
+                        return FetchedSubscription(
+                            proxyPort = proxyPort,
+                            body = body,
+                            profileTitleHeader = titleHeader,
+                            contentDispositionHeader = cdHeader,
+                            userInfoHeader = uiHeader,
+                            parsed = parsed,
+                        ) to (null to (null to false))
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (ioe: IOException) {
-                    // Transport/DNS/connect timeouts won't be fixed by rotating User-Agent; fail fast
-                    // so proxy <-> direct fallback runs immediately instead of stalling across 6 UAs.
-                    lastError = ioe
-                    break
-                } catch (t: Throwable) {
-                    lastError = t
+                    // Retrying a different User-Agent cannot recover a failed transport.
+                    return null to ((lastError ?: ioe) to (null to true))
+                } catch (e: Exception) {
+                    lastError = e
                 }
             }
-            return Result.failure(lastError ?: IllegalStateException("Failed to fetch subscription"))
+            return null to ((lastError ?: IllegalStateException("Failed to fetch subscription")) to (lastGatewayCode to false))
         }
 
-        val cur = settings.current()
-        val proxyPort = if (CoreBridge.isRunning() && cur.outboundMode != OutboundMode.DIRECT) {
-            cur.mixedPort.coerceIn(1024, 65535)
-        } else {
-            0
+        val (firstResult, firstFailure) = executeFetch(effectiveClient)
+        if (firstResult != null) return firstResult
+        val (firstErr, failureMeta) = firstFailure
+        val (gatewayCode, isTransportError) = failureMeta
+        // A local converter (127.0.0.1/localhost) can still be reached directly if the
+        // mixed proxy cannot dial it (e.g. GLOBAL mode). Never replay remote URLs or
+        // follow redirects outside the proxy.
+        if (shouldRetryLoopbackSubscriptionDirect(parsedHttpUrl?.host, proxyPort, gatewayCode, isTransportError)) {
+            val localDirectClient = effectiveClient.newBuilder()
+                .proxy(Proxy.NO_PROXY)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            val (localResult, localFailure) = executeFetch(localDirectClient)
+            if (localResult != null) return localResult
+            throw localFailure.first ?: firstErr ?: IllegalStateException("Failed to fetch subscription")
         }
-        if (proxyPort > 0) {
-            val viaProxy = attemptWithClient(subscriptionHttpClient(proxyPort))
-            if (viaProxy.isSuccess) return viaProxy.getOrThrow()
-            val direct = attemptWithClient(httpClient)
-            if (direct.isSuccess) return direct.getOrThrow()
-            throw direct.exceptionOrNull() ?: viaProxy.exceptionOrNull()
-                ?: IllegalStateException("Failed to fetch subscription")
-        }
-        return attemptWithClient(httpClient).getOrThrow()
+        throw firstErr ?: IllegalStateException("Failed to fetch subscription")
     }
 
     /**
@@ -1386,7 +1433,7 @@ class HacBoxRepository(
                     importMode = mode,
                 )
                 val prepared = if (mode == "FULL_CONFIG") CoreBridge.parseFullSubscription(
-                    fetched.body, if (CoreBridge.isRunning()) settings.current().mixedPort else 0,
+                    fetched.body, fetched.proxyPort,
                     cleanUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
                 ) else null
                 configurationMutex.withLock {
@@ -1463,7 +1510,7 @@ class HacBoxRepository(
                     // Remote providers may perform further network requests. Resolve them before taking configurationMutex.
                     val previous = if (isFullMode) db.profileDao().getByGroup(currentGroup.id) else emptyList()
                     val prepared = if (isFullMode) CoreBridge.parseFullSubscription(
-                        fetched.body, if (CoreBridge.isRunning()) settings.current().mixedPort else 0,
+                        fetched.body, fetched.proxyPort,
                         reqUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
                         previous.map { p ->
                             TopologyProfileInputDto(p.id, p.groupId, p.name, p.protocol, decodeConfig(p), p.orderIndex)
@@ -1529,13 +1576,10 @@ class HacBoxRepository(
                                 )
                             },
                         ) {
-                            if (isFullMode) {
-                                val proxyPort = if (CoreBridge.isRunning()) curSettings.mixedPort.coerceIn(1024, 65535) else 0
+                            if (prepared != null) {
                                 val fullRes = applyFullSubscriptionBody(
                                     group = verifiedGroup,
                                     rawBody = fetched.body,
-                                    proxyPort = proxyPort,
-                                    userAgent = reqUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
                                     prevSelectedEntity = prevSelectedEntity,
                                     prevSelectedWasInThisGroup = prevSelectedWasInThisGroup,
                                     isRefresh = true,

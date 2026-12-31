@@ -58,6 +58,8 @@ object LiveRemovalTest {
                     runRemoval(db, repo)
                     checkPolicyRemoval(db, repo)
                     checkMissingMember(db, repo)
+                    checkConnectionLabels()
+                    checkSubscriptionUrl(repo)
                 }
             }
             println(if (smart) "PASS Smart MCP" else "PASS live removal")
@@ -179,14 +181,70 @@ object LiveRemovalTest {
         }
     }
 
-    private fun request(port: Int): Boolean = Socket("127.0.0.1", port).use {
+    private fun checkConnectionLabels() {
+        listener().use { upstream ->
+            serve(upstream, true, AtomicInteger())
+            val port = listener().use { it.localPort }
+            val config = """
+                {"log":{"level":"error"},"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":$port}],
+                 "outbounds":[{"type":"selector","tag":"Main","outbounds":["node_7"]},
+                   {"type":"http","tag":"node_7","server":"127.0.0.1","server_port":${upstream.localPort}}],
+                 "route":{"final":"Main"}}
+            """.trimIndent()
+            Libcore.startWithProfiles(config, -1, null, "{}", 0L, """{"node_7":"direct"}""")
+            try {
+                val generation = CoreBridge.getCoreInstanceGen()
+                check(request(port) {
+                    val deadline = System.nanoTime() + 2_000_000_000L
+                    var active = CoreBridge.getConnections()
+                    while (active.isEmpty() && System.nanoTime() < deadline) {
+                        Thread.sleep(10)
+                        active = CoreBridge.getConnections()
+                    }
+                    val first = active.single()
+                    check(first.labelsResolved && !first.isDirect && first.chains == listOf("Main", "direct"))
+                    CoreBridge.updateProfileNames(mapOf("node_7" to "node_42"))
+                    val renamed = CoreBridge.getConnections().single()
+                    check(renamed.id == first.id && renamed.chains == listOf("Main", "node_42"))
+                    check(CoreBridge.getCoreInstanceGen() == generation)
+                })
+                println("PASS active selector chain, literal node name and rename on the same TCP connection")
+            } finally {
+                Libcore.stop()
+            }
+        }
+    }
+
+    private suspend fun checkSubscriptionUrl(repo: HacBoxRepository) {
+        listener().use { server ->
+            val body = "proxies:\n  - {name: Fixture, type: socks5, server: 192.0.2.1, port: 1080}\n"
+            thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    socket.soTimeout = 4000
+                    val reader = socket.getInputStream().bufferedReader()
+                    while (!reader.readLine().isNullOrEmpty()) Unit
+                    val response = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    socket.getOutputStream().write(response.toByteArray())
+                }
+            }
+            val imported = repo.createAndFetchSubscriptionDetailed(
+                name = "URL fixture", url = "http://127.0.0.1:${server.localPort}/subscription",
+            ).getOrThrow()
+            check(imported.second == 1)
+            println("PASS URL subscription over loopback with one imported node")
+        }
+    }
+
+    private fun request(port: Int, onConnected: () -> Unit = {}): Boolean = Socket("127.0.0.1", port).use {
         it.soTimeout = 4000
         val reader = it.getInputStream().bufferedReader()
         val out = it.getOutputStream()
         out.write("CONNECT 127.0.0.1:60123 HTTP/1.1\r\nHost: 127.0.0.1:60123\r\n\r\n".toByteArray())
         if (reader.readLine()?.contains(" 200 ") != true) return false
         while (!reader.readLine().isNullOrEmpty()) Unit
-        out.write("ping\n".toByteArray())
+        out.write("pi".toByteArray())
+        onConnected()
+        out.write("ng\n".toByteArray())
         try {
             reader.readLine() == "pong"
         } catch (_: SocketException) {

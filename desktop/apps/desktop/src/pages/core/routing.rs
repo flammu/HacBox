@@ -124,13 +124,11 @@ fn outbound_display(
             if let Some(tag) = trimmed.strip_prefix("pg:") {
                 return (tag.to_owned(), StatusTone::Accent);
             }
-            if let Some(id_str) = trimmed
-                .strip_prefix("node:")
-                .or_else(|| trimmed.strip_prefix("node_"))
-                && let Ok(pid) = id_str.parse::<i64>()
-                && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
-            {
-                return (format!("[{}] {}", p.protocol, p.name), StatusTone::Accent);
+            if let Some(pid) = crate::pages::node_reference_id(trimmed) {
+                return match state.profiles.iter().find(|p| p.id == pid) {
+                    Some(p) => (format!("[{}] {}", p.protocol, p.name), StatusTone::Accent),
+                    None => (s.traffic_deleted_node.to_string(), StatusTone::Info),
+                };
             }
             (trimmed.to_string(), StatusTone::Info)
         }
@@ -931,6 +929,17 @@ mod tests {
             "0.3.0".to_string(),
             "/tmp/hacbox".to_string(),
         )
+    }
+
+    #[test]
+    fn missing_node_labels_preserve_policy_references() {
+        let state = make_state();
+        let en = strings_for(ResolvedLocale::En);
+        for tag in ["node_42", "node:42"] {
+            assert_eq!(outbound_display(&state, tag, en).0, en.traffic_deleted_node);
+        }
+        assert_eq!(outbound_display(&state, "pg:node_42", en).0, "node_42");
+        assert_eq!(outbound_display(&state, "node_pool", en).0, "node_pool");
     }
 
     #[test]

@@ -56,11 +56,7 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 	var prepared []agentImport
 	failed := 0
 	var firstErr error
-	settings := s.store.Settings()
-	port := 0
-	if s.engine.IsRunning() && settings.OutboundMode != "DIRECT" {
-		port = settings.MixedPort
-	}
+	port := s.subscriptionProxyPort()
 	recordFailure := func(err error) bool {
 		if !allowPartial {
 			return false
@@ -89,7 +85,7 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 				return nil, 0, agent.ErrInvalid
 			}
 			full := normalizeImportMode(g.ImportMode) == "FULL_CONFIG"
-			fetched, err := s.fetchSubscriptionWithFallback(g.SubscriptionUrl, port, g.UserAgent, full, full && s.hasSubscriptionPolicies(g))
+			fetched, err := s.fetchSubscription(g.SubscriptionUrl, port, g.UserAgent, full, full && s.hasSubscriptionPolicies(g))
 			if err != nil {
 				if recordFailure(err) {
 					continue
@@ -97,7 +93,7 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 				return nil, 0, err
 			}
 			if full {
-				item.bundle, err = prepareAgentBundle(fetched.RawBody, port, g.UserAgent)
+				item.bundle, err = prepareAgentBundle(fetched.RawBody, s.subscriptionProxy(port), g.UserAgent)
 				if err != nil {
 					if recordFailure(err) {
 						continue
@@ -145,7 +141,7 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 }
 
 // Fetch providers once, before entering the retryable store transaction.
-func prepareAgentBundle(raw string, port int, userAgent string) (*subscription.ParsedBundle, error) {
+func prepareAgentBundle(raw string, proxy subscription.ProxyFunc, userAgent string) (*subscription.ParsedBundle, error) {
 	bundle, err := subscription.ParseFullConfig(raw)
 	if err != nil || !bundle.HasFullConfig() {
 		return nil, agent.ErrConfig
@@ -153,7 +149,7 @@ func prepareAgentBundle(raw string, port int, userAgent string) (*subscription.P
 	if len(bundle.ProxyProviders) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		subscription.FetchAndMergeProxyProviders(ctx, bundle, port, userAgent)
+		subscription.FetchProviders(ctx, bundle, proxy, userAgent)
 	}
 	if len(bundle.Proxies) == 0 {
 		return nil, agent.ErrConfig

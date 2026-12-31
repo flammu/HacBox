@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -173,9 +174,49 @@ func (b *ParsedBundle) ValidateCompatibility() error {
 	return nil
 }
 
-// FetchAndMergeProxyProviders fetches remote HTTP proxy-providers best-effort and appends their nodes,
-// expanding `use:` lists inside PolicyGroups.
+// ProxyFunc is evaluated by net/http for every destination, including redirects.
+type ProxyFunc = func(*http.Request) (*url.URL, error)
+
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func MixedProxy(port int) ProxyFunc {
+	if port <= 0 {
+		return nil
+	}
+	return http.ProxyURL(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
+}
+
+// NewHTTPTransport keeps DNS and connection timeouts consistent across the
+// subscription and its proxy providers. net.Dialer races address families.
+func NewHTTPTransport(proxy ProxyFunc) *http.Transport {
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		Proxy:                 proxy,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+	}
+}
+
 func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, proxyPort int, userAgent string) {
+	FetchProviders(ctx, bundle, MixedProxy(proxyPort), userAgent)
+}
+
+// FetchProviders merges remote nodes in declaration order and expands group references.
+func FetchProviders(ctx context.Context, bundle *ParsedBundle, proxy ProxyFunc, userAgent string) {
 	if bundle == nil || len(bundle.ProxyProviders) == 0 {
 		return
 	}
@@ -183,16 +224,8 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	// across batches so later providers still get an attempt.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	tr := &http.Transport{}
-	if proxyPort > 0 {
-		if pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
-			tr.Proxy = http.ProxyURL(pu)
-		}
-	}
-	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
-	directClient := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 12 * time.Second}
+	client := &http.Client{Transport: NewHTTPTransport(proxy)}
 	defer client.CloseIdleConnections()
-	defer directClient.CloseIdleConnections()
 	if strings.TrimSpace(userAgent) == "" {
 		userAgent = "HacBox/0.2.5 (Prefer ClashMeta Format; clash-verge; mihomo)"
 	}
@@ -204,11 +237,7 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	fetchBody := func(c *http.Client, spec ProxyProviderSpec) (body []byte, statusCode int, isReadErr bool, retryable bool, err error) {
 		budget := 10 * time.Second
 		if deadline, ok := ctx.Deadline(); ok {
-			tries := 1
-			if proxyPort > 0 && c == client {
-				tries = 2
-			}
-			budget = min(budget, time.Until(deadline)/time.Duration(max(1, batches*tries)))
+			budget = min(budget, time.Until(deadline)/time.Duration(batches))
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
@@ -256,12 +285,18 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		err     error
 	}
 	fetch := func(spec ProxyProviderSpec) result {
-		if _, err := url.ParseRequestURI(spec.URL); err != nil {
+		target, err := url.ParseRequestURI(spec.URL)
+		if err != nil {
 			return result{err: errors.New("invalid provider URL")}
 		}
 		body, status, readErr, retry, err := fetchBody(client, spec)
-		if retry && proxyPort > 0 && ctx.Err() == nil {
-			body, status, readErr, _, err = fetchBody(directClient, spec)
+		// A local converter can still be reached if the mixed listener refuses
+		// it. Never replay a remote provider URL or its headers outside the proxy.
+		host := target.Hostname()
+		if retry && proxy != nil && ctx.Err() == nil && IsLoopbackHost(host) {
+			local := &http.Client{Transport: NewHTTPTransport(nil), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			defer local.CloseIdleConnections()
+			body, status, readErr, _, err = fetchBody(local, spec)
 		}
 		return result{body, status, readErr, err}
 	}

@@ -220,7 +220,7 @@ fun PolicyGroupEditorScreen(
     val selectableProfiles = remember(allProfiles) {
         allProfiles.filter { it.protocolEnum != ProxyProtocol.CUSTOM }
     }
-    val pinnedNodeCount = selectedMemberRefs.count { it.startsWith("node:") }
+    val pinnedNodeCount = selectedMemberRefs.count { it.nodeReferenceId() != null }
     val selectedExtraLabels = extraOutboundOptions
         .filter { (ref, _) -> ref in selectedMemberRefs }
         .map { it.second }
@@ -850,19 +850,17 @@ fun PolicyGroupEditorScreen(
 
     if (memberOrderOpen) {
         val profileById = remember(allProfiles) { allProfiles.associateBy { it.id } }
-        fun resolveMemberLabel(ref: String): Pair<String, String> = when {
-            ref.equals("direct", true) -> (if (isEnglish) "Direct" else "直连") to "DIRECT"
-            ref.equals("block", true) || ref.equals("reject", true) -> (if (isEnglish) "Reject" else "拦截") to "REJECT"
-            ref.startsWith("pg:") -> stripLeadingGroupEmoji(ref.removePrefix("pg:"), stripEmojis) to "GROUP"
-            ref.startsWith("node:") -> {
-                val p = ref.removePrefix("node:").toLongOrNull()?.let { profileById[it] }
-                if (p != null) {
+        fun resolveMemberLabel(ref: String): Pair<String, String> {
+            val id = ref.nodeReferenceId()
+            return when {
+                ref.equals("direct", true) -> (if (isEnglish) "Direct" else "直连") to "DIRECT"
+                ref.equals("block", true) || ref.equals("reject", true) -> (if (isEnglish) "Reject" else "拦截") to "REJECT"
+                ref.startsWith("pg:") -> stripLeadingGroupEmoji(ref.removePrefix("pg:"), stripEmojis) to "GROUP"
+                id != null -> profileById[id]?.let { p ->
                     stripLeadingGroupEmoji(p.name, stripEmojis) to p.protocolEnum.shortTag
-                } else {
-                    ref to "NODE"
-                }
+                } ?: (strings.trafficDeletedNode to "NODE")
+                else -> ref to ""
             }
-            else -> ref to ""
         }
         PrismDialog(
             title = strings.memberOrderTitle,

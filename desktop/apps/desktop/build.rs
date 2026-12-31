@@ -144,6 +144,11 @@ fn embed_windows_resources() {
             .trim_start_matches(r"\\?\")
             .replace('\\', "\\\\");
         rc_src.push_str(&format!("1 ICON \"{icon_str}\"\n"));
+    } else {
+        println!(
+            "cargo:warning=Windows icon not found at {}; run `node desktop/scripts/generate-icons.mjs` before building release binaries",
+            icon_path.display()
+        );
     }
     if app_manifest_path.is_file() {
         let abs_manifest = fs::canonicalize(&app_manifest_path).unwrap_or(app_manifest_path);

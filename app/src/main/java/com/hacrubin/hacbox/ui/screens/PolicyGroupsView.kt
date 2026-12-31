@@ -202,6 +202,7 @@ internal fun rememberPolicyGroupModels(
 ): List<PolicyGroupDisplayModel>? {
     if (persistedGroups.isEmpty() && runtimeGroups.isEmpty()) return emptyList()
 
+    val deletedLabel = LocalStrings.current.trafficDeletedNode
     // Keep the current list during latency updates, but never show another
     // subscription's candidates while its replacement is being built.
     var models by remember(activeSubGroupId, persistedGroups.firstOrNull()?.originGroupId) {
@@ -214,6 +215,7 @@ internal fun rememberPolicyGroupModels(
         runtimeGroups,
         stripEmojis,
         isEnglish,
+        deletedLabel,
         includeCandidates,
         decodeConfig,
     ) {
@@ -231,6 +233,7 @@ internal fun rememberPolicyGroupModels(
                         isEnglish = isEnglish,
                         activeSubGroupId = activeSubGroupId,
                         includeCandidates = includeCandidates,
+                        deletedLabel = deletedLabel,
                         checkActive = { ensureActive() },
                     )
                 }
@@ -254,6 +257,7 @@ internal fun buildPolicyGroupDisplayModels(
     activeSubGroupId: Long,
     ruleCountByGroupTag: Map<String, Int> = emptyMap(),
     includeCandidates: Boolean = true,
+    deletedLabel: String = if (isEnglish) "Deleted node" else "已删除节点",
     checkActive: () -> Unit = {},
 ): List<PolicyGroupDisplayModel> {
     val profileById = HashMap<Long, ProxyProfileEntity>(profiles.size)
@@ -354,24 +358,21 @@ internal fun buildPolicyGroupDisplayModels(
 
     fun nameForCompiledTag(tag: String): String {
         if (tag.equals("direct", true) || tag.equals("block", true)) return displayTag(tag)
-        val pid = tag.removePrefix("node_").toLongOrNull()
+        val pid = tag.nodeReferenceId()
         if (pid != null) {
             val p = profileById[pid]
             if (p != null) return stripLeadingGroupEmoji(p.name, stripEmojis)
+            return deletedLabel
         }
         return displayTag(tag)
     }
 
     fun formatChainSummary(cfg: ProxyConfig): String {
         if (cfg.chainHops.isEmpty()) return ""
-        val missing = if (isEnglish) "Missing node" else "已失效节点"
         return cfg.chainHops.joinToString(" → ") { hop ->
             val t = hop.trim()
             when {
-                t.startsWith("node:") -> t.removePrefix("node:").toLongOrNull()
-                    ?.let { profileById[it]?.name }
-                    ?.let { stripLeadingGroupEmoji(it, stripEmojis) }
-                    ?: missing
+                t.nodeReferenceId() != null -> nameForCompiledTag(t)
                 t.startsWith("pg:") -> displayTag(t.removePrefix("pg:"))
                 else -> displayTag(t)
             }

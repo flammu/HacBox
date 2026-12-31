@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -117,6 +116,7 @@ type ConnectionSnapshot struct {
 	Destination       string   `json:"destination"`
 	Domain            string   `json:"domain"`
 	Protocol          string   `json:"protocol"`
+	LabelsResolved    bool     `json:"labelsResolved,omitempty"`
 	IsDirect          bool     `json:"isDirect"`
 	Outbound          string   `json:"outbound"`
 	Rule              string   `json:"rule"`
@@ -136,6 +136,8 @@ type ConnectionSnapshot struct {
 type trafficTracker struct {
 	activeProfileID    int64
 	android            AndroidPlatform
+	tagNames           coreruntime.ConnectionNames
+	labelsResolved     bool
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
 	pendingApp         map[coreruntime.AppTrafficKey]*AppTrafficDelta
@@ -154,6 +156,12 @@ func newTrafficTracker(android AndroidPlatform) *trafficTracker {
 		pendingApp:    make(map[coreruntime.AppTrafficKey]*AppTrafficDelta),
 		pendingDomain: make(map[string]*DomainTrafficDelta),
 	}
+}
+
+func (t *trafficTracker) updateProfileNames(names map[string]string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tagNames.Update(names)
 }
 
 func (t *trafficTracker) buildEntry(metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound, up, down *atomic.Int64, closer io.Closer) *trackedConnection {
@@ -324,6 +332,7 @@ func (t *trafficTracker) removeEntry(entry *trackedConnection) {
 		delete(t.active, entry.id)
 	}
 	process := entry.process // lazy owner resolution also writes under t.mu
+	outbound := t.tagNames.Label(entry.outbound)
 	t.mu.Unlock()
 	// Release io.Closer references promptly so closed sockets and TLS buffers are never
 	// pinned by retained trackedConnection wrappers.
@@ -332,7 +341,7 @@ func (t *trafficTracker) removeEntry(entry *trackedConnection) {
 		up := entry.upload.Load()
 		down := entry.download.Load()
 		if a := remote.current.Load(); a != nil {
-			a.manager.Recent().Record(entry.network, entry.rule, entry.outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
+			a.manager.Recent().Record(entry.network, entry.rule, outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
 				Destination: entry.destinationString(), Domain: entry.domain, Process: process, Failure: entry.failure.Load(),
 			})
 		}
@@ -563,7 +572,8 @@ func (t *trafficTracker) ConnectionsJson() string {
 			Destination:       dest,
 			Domain:            entry.domain,
 			Protocol:          entry.protocol,
-			Outbound:          entry.outbound,
+			Outbound:          t.tagNames.Label(entry.outbound),
+			LabelsResolved:    t.labelsResolved || len(t.tagNames) > 0,
 			IsDirect:          entry.isDirect || isDirectOutbound(entry.outbound),
 			Rule:              entry.rule,
 			Process:           entry.process,
@@ -571,7 +581,7 @@ func (t *trafficTracker) ConnectionsJson() string {
 			Upload:            entry.upload.Load(),
 			Download:          entry.download.Load(),
 			Inbound:           entry.inbound,
-			Chains:            slices.Clone(entry.chains),
+			Chains:            t.tagNames.Chain(entry.chains),
 			OutboundType:      entry.outboundType,
 			OriginDestination: entry.originDestinationString(dest),
 			FakeIP:            entry.fakeIP,

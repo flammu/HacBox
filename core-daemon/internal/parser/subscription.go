@@ -78,19 +78,18 @@ func FetchSubscriptionForGroup(
 	preferredUserAgent string,
 	allowFullConfig, requirePolicies bool,
 ) (*SubscriptionFetchResult, error) {
-	transport := &http.Transport{
-		Proxy: nil,
-	}
-	defer transport.CloseIdleConnections()
-	if proxyPort > 0 {
-		if pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   12 * time.Second,
-	}
+	return FetchSubscriptionForGroupViaProxy(ctx, rawURL, subscription.MixedProxy(proxyPort), preferredUserAgent, allowFullConfig, requirePolicies)
+}
+
+func FetchSubscriptionForGroupViaProxy(
+	ctx context.Context,
+	rawURL string,
+	proxy subscription.ProxyFunc,
+	preferredUserAgent string,
+	allowFullConfig, requirePolicies bool,
+) (*SubscriptionFetchResult, error) {
+	client := &http.Client{Transport: subscription.NewHTTPTransport(proxy), Timeout: 20 * time.Second}
+	defer client.CloseIdleConnections()
 
 	cleanedPreferred := NormalizeStoredUserAgent(preferredUserAgent)
 	candidates := []string{
@@ -111,76 +110,106 @@ func FetchSubscriptionForGroup(
 		userAgents = append(userAgents, ua)
 	}
 
-	var lastErr error
-	for _, ua := range userAgents {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
-		if err != nil {
-			return nil, fmt.Errorf("invalid subscription URL")
-		}
-		req.Header.Set("User-Agent", ua)
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			if e, ok := err.(*url.Error); ok {
-				lastErr = e.Err
+	trimmedURL := strings.TrimSpace(rawURL)
+	isLoopbackTarget := false
+	if parsedTarget, parseErr := url.ParseRequestURI(trimmedURL); parseErr == nil {
+		isLoopbackTarget = subscription.IsLoopbackHost(parsedTarget.Hostname())
+	}
+	fetchOnce := func(c *http.Client) (*SubscriptionFetchResult, bool, error) {
+		var lastErr error
+		gatewayFailure := false
+		for _, ua := range userAgents {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmedURL, nil)
+			if err != nil {
+				return nil, false, fmt.Errorf("invalid subscription URL")
 			}
-			// Transport/DNS/timeout errors will not be cured by rotating User-Agent; fail fast
-			// so the caller can immediately try proxy/direct fallback or surface the error.
-			break
-		}
-		const maxBody = 16 << 20
-		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-		resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("subscription HTTP %d", resp.StatusCode)
-			continue
-		}
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if len(bodyBytes) > maxBody {
-			return nil, fmt.Errorf("subscription exceeds the size limit")
-		}
-		rawBody := subscription.DecodeEnvelope(string(bodyBytes))
-		if requirePolicies && !subscription.HasPolicies(rawBody) {
-			lastErr = fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
-			continue
-		}
-		// Always reject routing-only sing-box JSON skeletons during network subscription fetch
-		// (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents are tried instead of saving
-		// a placeholder CUSTOM node.
-		proxies := ParseSubscriptionContentWithOptions(rawBody, true)
-		if len(proxies) == 0 && !(allowFullConfig && looksLikeFullSubscriptionPayload(rawBody)) {
-			lastErr = fmt.Errorf("no valid proxy nodes found in subscription")
-			continue
-		}
-		if len(proxies) > 0 && !(allowFullConfig && strings.Contains(rawBody, "proxy-providers:")) {
-			var incompatible error
-			for _, node := range proxies {
-				incompatible = topology.CompatibilityError(node.Config.TopologyConfig())
-				if incompatible == nil {
-					break
+			req.Header.Set("User-Agent", ua)
+			resp, err := c.Do(req)
+			if err != nil {
+				// A transport failure on a later UA must not mask an earlier HTTP or parse error.
+				if lastErr != nil {
+					return nil, gatewayFailure, lastErr
 				}
+				if e, ok := err.(*url.Error); ok {
+					err = e.Err
+				}
+				return nil, true, err
 			}
-			if incompatible != nil {
-				lastErr = fmt.Errorf("no compatible subscription nodes: %w", incompatible)
+			const maxBody = 16 << 20
+			bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				lastErr = fmt.Errorf("subscription HTTP %d", resp.StatusCode)
+				if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+					gatewayFailure = true
+					if isLoopbackTarget {
+						return nil, true, lastErr
+					}
+				}
 				continue
 			}
+			if readErr != nil {
+				lastErr = readErr
+				continue
+			}
+			if len(bodyBytes) > maxBody {
+				return nil, false, fmt.Errorf("subscription exceeds the size limit")
+			}
+			rawBody := subscription.DecodeEnvelope(string(bodyBytes))
+			if requirePolicies && !subscription.HasPolicies(rawBody) {
+				lastErr = fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
+				continue
+			}
+			// Always reject routing-only sing-box JSON skeletons during network subscription fetch
+			// (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents are tried instead of saving
+			// a placeholder CUSTOM node.
+			proxies := ParseSubscriptionContentWithOptions(rawBody, true)
+			if len(proxies) == 0 && !(allowFullConfig && looksLikeFullSubscriptionPayload(rawBody)) {
+				lastErr = fmt.Errorf("no valid proxy nodes found in subscription")
+				continue
+			}
+			if len(proxies) > 0 && !(allowFullConfig && strings.Contains(rawBody, "proxy-providers:")) {
+				var incompatible error
+				for _, node := range proxies {
+					incompatible = topology.CompatibilityError(node.Config.TopologyConfig())
+					if incompatible == nil {
+						break
+					}
+				}
+				if incompatible != nil {
+					lastErr = fmt.Errorf("no compatible subscription nodes: %w", incompatible)
+					continue
+				}
+			}
+			title := extractSubscriptionTitle(resp.Header, rawURL)
+			userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
+			return &SubscriptionFetchResult{
+				Title:    title,
+				UserInfo: userInfo,
+				Proxies:  proxies,
+				RawBody:  rawBody,
+			}, false, nil
 		}
-		title := extractSubscriptionTitle(resp.Header, rawURL)
-		userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
-		return &SubscriptionFetchResult{
-			Title:    title,
-			UserInfo: userInfo,
-			Proxies:  proxies,
-			RawBody:  rawBody,
-		}, nil
+		if lastErr != nil {
+			return nil, gatewayFailure, lastErr
+		}
+		return nil, gatewayFailure, fmt.Errorf("failed to fetch subscription")
 	}
-	if lastErr != nil {
-		return nil, lastErr
+
+	res, retryable, err := fetchOnce(client)
+	// A local converter (127.0.0.1/localhost) can still be reached directly if the
+	// mixed proxy cannot dial it (e.g. GLOBAL mode). Never replay remote URLs or
+	// follow redirects outside the proxy.
+	if err != nil && retryable && proxy != nil && ctx.Err() == nil && isLoopbackTarget {
+		local := &http.Client{
+			Transport:     subscription.NewHTTPTransport(nil),
+			Timeout:       20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		defer local.CloseIdleConnections()
+		res, _, err = fetchOnce(local)
 	}
-	return nil, fmt.Errorf("failed to fetch subscription")
+	return res, err
 }
 
 func looksLikeFullSubscriptionPayload(raw string) bool {

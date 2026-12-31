@@ -96,6 +96,28 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.3.3',
+    badgeZh: 'Android / Windows / Linux',
+    badgeEn: 'Android, Windows & Linux',
+    platform: 'all',
+    titleZh: '节点模式 Smart 智能节点、连接详情与三端体验及稳定性升级',
+    titleEn: 'Smart Node Routing, Rich Connection Details & Cross-Platform Reliability Upgrade',
+    notesZh: [
+      '<strong>节点模式新增 Smart 智能节点</strong>：按延迟与稳定性自动选路，支持站点粘性、故障快速切换与按订阅独立配置（默认关闭，重启与磁贴开启可复用上次优选加速联网）。',
+      '<strong>升级节点定位、IP 质量与连接详情</strong>：新增当前节点快速定位，重构出口 IP 风险展示并适配全部仪表盘风格；活跃连接支持查看完整详情，并新增关闭日志选项。',
+      '<strong>完善策略组、分流与 AI 控制（MCP）</strong>：支持策略组排序、隐藏超时节点及复杂分流规则导入，减少常规操作时的不必要重载；MCP 补齐 Smart 管理与带宽测速能力。',
+      '<strong>优化 Android 端交互与后台稳定</strong>：分应用代理新增「智能选择应用」，统一通知栏与磁贴标题并提升磁贴启连速度与前台保活；优化底栏/抽屉手感，新增编辑页未保存返回提示。',
+      '<strong>修复跨平台订阅、协议与系统兼容问题</strong>：改善订阅 URL 导入超时及 MASQUE / Hysteria 2 等协议稳定性，修复 Windows 安装包图标异常，以及 Linux 端服务升级、DNS 恢复与透明代理问题。'
+    ],
+    notesEn: [
+      '<strong>Smart Node Routing (Nodes Mode)</strong>: Automatically selects proxies by latency and stability with site stickiness, fast failover, and per-subscription settings (off by default; caches last winning nodes for faster cold starts and Quick Settings Tile connections).',
+      '<strong>Node Locate, Egress IP Risk &amp; Connection Details</strong>: Added active node locate with highlight, redesigned egress IP risk display across all dashboard styles, full connection detail inspection, and an option to disable core logging.',
+      '<strong>Policy Groups, Routing &amp; MCP Upgrades</strong>: Added policy-group reordering, hide timed-out nodes, fuller routing rule imports, and fewer unnecessary core reloads; MCP now supports Smart node configuration and bandwidth testing.',
+      '<strong>Android UX &amp; Background Reliability</strong>: Added Smart App Selection in Per-App Proxy, unified notification/tile titles with faster Tile startup and foreground service recovery, refined dock/sheet interactions, and unsaved-changes back confirmation on editor screens.',
+      '<strong>Cross-Platform Subscription, Protocol &amp; OS Fixes</strong>: Improved subscription URL import timeouts and MASQUE / Hysteria 2 stability, fixed Windows MSI shortcut icons, and resolved Linux upgrade race, DNS recovery, and transparent proxy issues.'
+    ]
+  },
+  {
     version: 'v0.3.2',
     badgeZh: 'Android / Windows / Linux',
     badgeEn: 'Android, Windows & Linux',

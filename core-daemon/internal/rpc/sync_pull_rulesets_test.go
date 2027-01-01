@@ -1727,3 +1727,91 @@ func TestAgentPartialBatchRefreshAndUppercaseRuleSetTag(t *testing.T) {
 	}, 0)
 	c.call(t, "agent/ruleset/delete", map[string]string{"tag": "GeoSite-Apple@CN"}, 0)
 }
+
+func TestSyncPushFirstEncryptionViaDAV(t *testing.T) {
+	s := newTestRPCServer(t)
+	st := s.currentSyncStateFromStore(s.store)
+	st.Rules = []model.RoutingRule{{ID: 1, Name: "preserve", Enabled: true, Domains: "keep.example", Outbound: "block"}}
+	prev, _, err := cloudsync.DefaultEngine().ComposePushPayload(st, nil, []string{cloudsync.ModuleRouting}, "android")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := cloudsync.EncodeEnvelope(prev, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	writes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("ETag", `"v1"`)
+		switch r.Method {
+		case "GET":
+			w.Write(raw)
+		case "PUT":
+			if r.Header.Get("If-Match") != `"v1"` {
+				w.WriteHeader(412)
+				return
+			}
+			writes++
+			raw, _ = io.ReadAll(r.Body)
+			w.WriteHeader(204)
+		default:
+			w.WriteHeader(200)
+		}
+	}))
+	defer srv.Close()
+	setPass := func(p string) {
+		if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+			st.SyncProvider = cloudsync.ProviderWebDAV
+			st.WebdavUrl = srv.URL + "/dav/"
+			st.SyncFileName = "fixture.json"
+			st.SyncEncryptionPassword = p
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPass("new")
+	if _, err = s.handleSyncPull([]string{cloudsync.ModuleRouting}); err == nil {
+		t.Fatal("plaintext pull accepted")
+	}
+	// A first encrypted push must not authenticate a future, unselected
+	// routing module that this client cannot validate.
+	var unsupported cloudsync.Envelope
+	if err := json.Unmarshal(raw, &unsupported); err != nil {
+		t.Fatal(err)
+	}
+	routing := unsupported.Payload.Modules[cloudsync.ModuleRouting]
+	routing.Version++
+	unsupported.Payload.Modules[cloudsync.ModuleRouting] = routing
+	poisoned, err := json.Marshal(unsupported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	original := raw
+	raw = poisoned
+	mu.Unlock()
+	_, err = s.handleSyncPush([]string{cloudsync.ModuleAppearance})
+	mu.Lock()
+	attempts := writes
+	raw = original
+	mu.Unlock()
+	if err == nil || attempts != 0 {
+		t.Fatal("unsupported plaintext module reached WebDAV PUT", attempts)
+	}
+	if _, err = s.handleSyncPush([]string{cloudsync.ModuleAppearance}); err != nil {
+		t.Fatal(err)
+	}
+	setPass("wrong")
+	if _, err = s.handleSyncPush([]string{cloudsync.ModuleAppearance}); err == nil {
+		t.Fatal("wrong password accepted")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	p, err := cloudsync.DecodeEnvelope(raw, "new")
+	if err != nil || writes != 1 || p.Modules[cloudsync.ModuleRouting].Hash != prev.Modules[cloudsync.ModuleRouting].Hash || len(p.Modules[cloudsync.ModuleRouting].Data) == 0 {
+		t.Fatal("unselected module lost", err, writes)
+	}
+}

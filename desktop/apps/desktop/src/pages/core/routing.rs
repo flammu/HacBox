@@ -121,11 +121,14 @@ fn outbound_display(
         "BLOCK" | "REJECT" => (s.outbound_block.to_string(), StatusTone::Danger),
         "TAILSCALE" => ("Tailscale".to_string(), StatusTone::Info),
         _ => {
-            if let Some(id_str) = trimmed.strip_prefix("node:")
-                && let Ok(pid) = id_str.parse::<i64>()
-                && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
-            {
-                return (format!("[CHAIN] {}", p.name), StatusTone::Accent);
+            if let Some(tag) = trimmed.strip_prefix("pg:") {
+                return (tag.to_owned(), StatusTone::Accent);
+            }
+            if let Some(pid) = crate::pages::node_reference_id(trimmed) {
+                return match state.profiles.iter().find(|p| p.id == pid) {
+                    Some(p) => (format!("[{}] {}", p.protocol, p.name), StatusTone::Accent),
+                    None => (s.traffic_deleted_node.to_string(), StatusTone::Info),
+                };
             }
             (trimmed.to_string(), StatusTone::Info)
         }
@@ -155,6 +158,8 @@ fn summarize_rule_matchers(r: &RoutingRule) -> String {
         }
     };
 
+    push_part("src", &r.source_ip_cidrs);
+    push_part("protocol", &r.protocols);
     push_part("set", &r.rule_sets);
     push_part("suffix", &r.domain_suffixes);
     push_part("domain", &r.domains);
@@ -163,7 +168,14 @@ fn summarize_rule_matchers(r: &RoutingRule) -> String {
     push_part("port", &r.ports);
     push_part("proc", &r.process_names);
     push_part("path", &r.process_paths);
-    push_part("regex", &r.process_path_regexes);
+    for pattern in [&r.domain_regexes, &r.process_path_regexes] {
+        if !pattern.is_empty() {
+            parts.push(format!("regex: {pattern}"));
+        }
+    }
+    if r.invert {
+        parts.insert(0, "NOT".to_owned());
+    }
     if !r.network.trim().is_empty() {
         parts.push(format!("net: {}", r.network.trim().to_ascii_uppercase()));
     }
@@ -175,24 +187,52 @@ fn summarize_rule_matchers(r: &RoutingRule) -> String {
     }
 }
 
-fn dispatch_swap_rules(
-    st: &mut HacAppState,
-    mut a: RoutingRule,
-    mut b: RoutingRule,
-    idx_a: usize,
-    idx_b: usize,
-) {
-    if a.order_index == b.order_index {
-        if idx_b < idx_a {
-            a.order_index = b.order_index.saturating_sub(1);
-        } else {
-            a.order_index = b.order_index.saturating_add(1);
-        }
-        st.dispatch(AppCommand::SaveRoutingRule(Box::new(a)));
-    } else {
-        std::mem::swap(&mut a.order_index, &mut b.order_index);
-        st.dispatch(AppCommand::SwapRoutingRules(Box::new(a), Box::new(b)));
-    }
+fn dispatch_swap_rules(st: &mut HacAppState, mut a: RoutingRule, mut b: RoutingRule) {
+    std::mem::swap(&mut a.order_index, &mut b.order_index);
+    st.dispatch(AppCommand::SwapRoutingRules(Box::new(a), Box::new(b)));
+}
+
+fn reorder_buttons(
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    rules: &[RoutingRule],
+    idx: usize,
+) -> El {
+    let rule = &rules[idx];
+    let rid = rule.id;
+    let prev_rule = idx.checked_sub(1).and_then(|p| rules.get(p).cloned());
+    let next_rule = rules.get(idx + 1).cloned();
+    let cur_for_up = rule.clone();
+    let cur_for_down = rule.clone();
+    row()
+        .center_y()
+        .gap(4.0)
+        .child(micro_icon_button(
+            theme,
+            format!("rule-up-{rid}"),
+            HacGlyph::ArrowUp,
+            s.chain_move_up,
+            false,
+            prev_rule.is_none(),
+            move |st: &mut HacAppState| {
+                if let Some(prev) = prev_rule.clone() {
+                    dispatch_swap_rules(st, cur_for_up.clone(), prev);
+                }
+            },
+        ))
+        .child(micro_icon_button(
+            theme,
+            format!("rule-down-{rid}"),
+            HacGlyph::ArrowDown,
+            s.chain_move_down,
+            false,
+            next_rule.is_none(),
+            move |st: &mut HacAppState| {
+                if let Some(next) = next_rule.clone() {
+                    dispatch_swap_rules(st, cur_for_down.clone(), next);
+                }
+            },
+        ))
 }
 
 fn build_rule_card(
@@ -224,10 +264,6 @@ fn build_rule_card(
         },
     );
 
-    let prev_rule = idx.checked_sub(1).and_then(|p| rules.get(p).cloned());
-    let next_rule = rules.get(idx + 1).cloned();
-    let cur_for_up = rule.clone();
-    let cur_for_down = rule.clone();
     let draft_for_edit = RoutingRuleDraft::from_rule(rule);
     let del_desc = display_name.clone();
 
@@ -253,35 +289,7 @@ fn build_rule_card(
             Some(out_tone.accent_color(theme)),
         ));
 
-    let actions = row()
-        .center_y()
-        .gap(4.0)
-        .child(micro_icon_button(
-            theme,
-            format!("rule-up-{rid}"),
-            HacGlyph::ArrowUp,
-            s.chain_move_up,
-            false,
-            prev_rule.is_none(),
-            move |st: &mut HacAppState| {
-                if let Some(prev) = prev_rule.clone() {
-                    dispatch_swap_rules(st, cur_for_up.clone(), prev, idx, idx.saturating_sub(1));
-                }
-            },
-        ))
-        .child(micro_icon_button(
-            theme,
-            format!("rule-down-{rid}"),
-            HacGlyph::ArrowDown,
-            s.chain_move_down,
-            false,
-            next_rule.is_none(),
-            move |st: &mut HacAppState| {
-                if let Some(next) = next_rule.clone() {
-                    dispatch_swap_rules(st, cur_for_down.clone(), next, idx, idx + 1);
-                }
-            },
-        ))
+    let actions = reorder_buttons(theme, s, rules, idx)
         .child(micro_icon_button(
             theme,
             format!("rule-edit-{rid}"),
@@ -424,6 +432,7 @@ fn build_virtual_rule_row(
             row()
                 .center_y()
                 .gap(2.0)
+                .child(reorder_buttons(theme, s, rules, idx))
                 .child(micro_icon_button(
                     theme,
                     format!("rule-edit-{rid}"),
@@ -464,30 +473,38 @@ pub fn view_routing(
 ) -> El {
     let is_gpu = cx.renderer_kind().is_gpu();
     let t = &theme.tokens;
-    let active_pid = active_routing_profile_id(state);
-    let policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
-
-    let active_rp_is_sub_owned = state
-        .routing_profiles
-        .iter()
-        .find(|p| routing_profile_id_matches(&p.id, &active_pid))
-        .and_then(|p| p.origin_group_id)
-        .is_some_and(|gid| gid > 0);
-
     let active_group_id = state.active_outbound_group_id();
-    let is_bound_to_active_sub = state
-        .groups
-        .iter()
-        .find(|g| g.id == active_group_id)
+    let group = state.groups.iter().find(|g| g.id == active_group_id);
+    let policy_mode = state.settings.policy_groups_enabled.unwrap_or(false);
+    let origin = state.routing_origin();
+    let owned = group.filter(|g| Some(g.id) == origin);
+    let bound = group
         .and_then(|g| g.routing_profile_id.as_deref())
-        .is_some_and(|rp_id| routing_profile_id_matches(rp_id, &active_pid));
+        .filter(|id| !id.trim().is_empty())
+        .and_then(|id| {
+            state
+                .routing_profiles
+                .iter()
+                .find(|p| routing_profile_id_matches(&p.id, id))
+        });
+    let active_pid = bound
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| active_routing_profile_id(state));
+    let is_bound_to_active_sub = bound.is_some() || owned.is_some();
+    let active_rp_is_sub_owned = owned.is_some()
+        || state
+            .routing_profiles
+            .iter()
+            .find(|p| routing_profile_id_matches(&p.id, &active_pid))
+            .and_then(|p| p.origin_group_id)
+            .is_some_and(|gid| gid > 0);
 
     let mut filtered_rules: Vec<RoutingRule> = state
         .rules
         .iter()
         .filter(|r| {
-            if state.routing_profiles.is_empty() {
-                return true;
+            if origin.is_some() || r.origin_group_id.unwrap_or(0) > 0 {
+                return r.origin_group_id == origin;
             }
             match r.profile_id.as_deref().map(str::trim) {
                 None | Some("") => active_pid.eq_ignore_ascii_case("default"),
@@ -512,7 +529,11 @@ pub fn view_routing(
         s.rule_sets_manager_title.to_string()
     };
 
-    let pid_for_add = active_pid.clone();
+    let pid_for_add = if owned.is_some() {
+        "__user__".to_string()
+    } else {
+        active_pid.clone()
+    };
     let pid_for_reset = active_pid.clone();
 
     let mut header_actions = Vec::new();
@@ -573,7 +594,8 @@ pub fn view_routing(
         move |st: &mut HacAppState| {
             st.open_routing_rule_editor(RoutingRuleDraft {
                 enabled: true,
-                outbound: "PROXY".to_string(),
+                outbound: "proxy".to_string(),
+                origin_group_id: origin,
                 profile_id: pid_for_add.clone(),
                 ..Default::default()
             });
@@ -617,7 +639,11 @@ pub fn view_routing(
         .find(|(id, _)| routing_profile_id_matches(id, &active_pid))
         .map(|(_, lbl)| lbl.clone())
         .unwrap_or_else(|| s.routing_profile_default.to_string());
-    let profile_menu_open = state.is_popover_open("routing-profile-select");
+    let active_profile_label = owned
+        .map(|g| g.name.clone())
+        .unwrap_or(active_profile_label);
+    let profile_menu_open =
+        !is_bound_to_active_sub && state.is_popover_open("routing-profile-select");
 
     if profile_menu_open {
         let menu_items: Vec<PrismMenuItem<HacAppState>> = profile_entries
@@ -667,7 +693,7 @@ pub fn view_routing(
         .press_fill(t.pressed)
         .on_press(|st: &mut HacAppState| st.toggle_popover("routing-profile-select"))
         .child(
-            text(active_profile_label)
+            text(active_profile_label.clone())
                 .font(theme.ty.caption_medium)
                 .color(if profile_menu_open { t.primary } else { t.text })
                 .truncate(),
@@ -682,6 +708,16 @@ pub fn view_routing(
             },
             false,
         ));
+
+    let profile_select = if is_bound_to_active_sub {
+        text(active_profile_label)
+            .font(theme.ty.caption_medium)
+            .color(t.text)
+            .truncate()
+            .max_w(220.0)
+    } else {
+        profile_select
+    };
 
     let manage_profiles_btn = prism_top_icon_button(
         theme,
@@ -896,6 +932,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_node_labels_preserve_policy_references() {
+        let state = make_state();
+        let en = strings_for(ResolvedLocale::En);
+        for tag in ["node_42", "node:42"] {
+            assert_eq!(outbound_display(&state, tag, en).0, en.traffic_deleted_node);
+        }
+        assert_eq!(outbound_display(&state, "pg:node_42", en).0, "node_42");
+        assert_eq!(outbound_display(&state, "node_pool", en).0, "node_pool");
+    }
+
+    #[test]
     fn routing_profile_entries_deduplicate_and_localize_default() {
         let zh = strings_for(ResolvedLocale::ZhCn);
         let en = strings_for(ResolvedLocale::En);
@@ -982,6 +1029,48 @@ mod tests {
         assert!(rt.find("routing-open-rulesets").is_some());
         assert!(rt.find("routing-reset-defaults").is_some());
         assert!(rt.find("routing-add-rule").is_some());
+
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(true);
+            s.groups = vec![hacbox_core_client::ProxyGroup {
+                id: 7,
+                import_mode: Some("FULL_CONFIG".into()),
+                routing_profile_id: Some("work".into()),
+                final_outbound: Some("proxy".into()),
+                ..Default::default()
+            }];
+            s.routing_profiles.push(RoutingProfile {
+                id: "work".into(),
+                name: "Work".into(),
+                ..Default::default()
+            });
+            s.rules = vec![
+                RoutingRule {
+                    id: 1,
+                    profile_id: Some("work".into()),
+                    ..Default::default()
+                },
+                RoutingRule {
+                    id: 2,
+                    origin_group_id: Some(7),
+                    ..Default::default()
+                },
+                RoutingRule {
+                    id: 3,
+                    origin_group_id: Some(8),
+                    ..Default::default()
+                },
+            ];
+        });
+        rt.frame(0.016);
+        assert!(rt.find("rule-edit-2").is_some());
+        assert!(rt.find("rule-edit-1").is_none() && rt.find("rule-edit-3").is_none());
+        assert!(rt.find("routing-reset-defaults").is_none());
+        rt.update(|s, _| s.settings.policy_groups_enabled = Some(false));
+        rt.frame(0.016);
+        assert!(rt.find("rule-edit-1").is_some());
+        assert!(rt.find("rule-edit-2").is_none() && rt.find("rule-edit-3").is_none());
+        rt.update(|s, _| s.groups.clear());
 
         // >60 rules virtualized branch must keep the same `"page-routing"` root key.
         rt.update(|s, _| {

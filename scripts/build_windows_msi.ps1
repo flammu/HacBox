@@ -39,6 +39,19 @@ foreach ($required in @(
     }
 }
 
+# The shortcuts have no separate icon. Check the staged binary before packaging.
+if (-not ('HacBoxInstaller.IconResources' -as [type])) {
+    Add-Type -Namespace HacBoxInstaller -Name IconResources -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern uint ExtractIconEx(string file, int index, IntPtr large, IntPtr small, uint count);
+"@
+}
+$exe = Join-Path $resolvedStage 'HacBox.exe'
+$icons = [HacBoxInstaller.IconResources]::ExtractIconEx($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+if ($icons -eq 0 -or $icons -eq [uint32]::MaxValue) {
+    throw "HacBox.exe has no readable icon resource. Check the Windows resource compiler output."
+}
+
 $outFull = [System.IO.Path]::GetFullPath($OutFile)
 $outParent = Split-Path -Parent $outFull
 New-Item -ItemType Directory -Force -Path $outParent | Out-Null

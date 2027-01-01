@@ -220,6 +220,30 @@ func TestLinuxRecoverStaleProxyClearsDeadOwnedAndDefersWhenStarting(t *testing.T
 	}
 }
 
+func TestUserSessionRecoversProxyAfterRestrictedServiceExit(t *testing.T) {
+	previous := linuxProxyState{Backend: "gnome", Mode: "manual", HTTPHost: "127.0.0.1", HTTPPort: 28780,
+		HTTPSHost: "127.0.0.1", HTTPSPort: 28780, IgnoreHosts: []string{"localhost", "example.invalid"}}
+	for _, takeover := range []bool{false, true} {
+		state, armed := withMockLinuxSysProxy(t, previous)
+		if err := Enable("127.0.0.1", 28791, nil, ""); err != nil || *armed == 0 {
+			t.Fatalf("enable: %v, armed=%d", err, *armed)
+		}
+		activeServer = "" // A new desktop process only has the persisted record.
+		want := previous
+		want.restoreManual = true // The backend must restore the previous manual fields too.
+		if takeover {
+			state.HTTPPort, state.HTTPSPort, state.SOCKSPort = 28999, 28999, 28999
+			want = *state
+		}
+		if err := RecoverStaleProxy(context.Background(), currentDataDir(), true); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(*state, want) || *armed != 0 {
+			t.Fatalf("takeover=%v: got %+v, want %+v, armed=%d", takeover, *state, want, *armed)
+		}
+	}
+}
+
 func TestInactiveProxyFieldsSurviveSwitchAndRecovery(t *testing.T) {
 	for _, mode := range []string{"none", "auto"} {
 		t.Run(mode, func(t *testing.T) {

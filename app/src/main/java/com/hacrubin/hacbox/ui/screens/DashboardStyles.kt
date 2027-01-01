@@ -16,11 +16,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,12 +28,9 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -75,6 +70,7 @@ import com.hacrubin.hacbox.data.model.DashboardStyle
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.repo.EgressIpInspector
+import com.hacrubin.hacbox.data.repo.EgressQualityGrade
 import com.hacrubin.hacbox.service.CoreController
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.CountryFlagIcon
@@ -83,6 +79,7 @@ import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismBottomSheet
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismMotion
@@ -102,28 +99,68 @@ import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import com.hacrubin.hacbox.ui.theme.MonoMetricStyle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.launch
 
+/**
+ * Phase-aligns 1s uptime increments with [CoreController]'s 1s stats/traffic tick so uptime,
+ * live speed, and telemetry commit in a single Compose frame (halving Dashboard Haze blur passes),
+ * while falling back cleanly to drift-free wall-clock seconds when traffic is completely idle.
+ */
 @Composable
-internal fun rememberDashboardElapsedMs(
+internal fun rememberAlignedDashboardElapsedSec(
+    coreController: CoreController,
     coreState: CoreState,
     connectedSinceMs: Long,
     isActiveTab: Boolean,
 ): Long {
     val lifecycleOwner = LocalLifecycleOwner.current
-    var elapsedMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(coreState, connectedSinceMs, isActiveTab, lifecycleOwner) {
+    var elapsedSec by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(coreController, coreState, connectedSinceMs, isActiveTab, lifecycleOwner) {
         if (coreState == CoreState.RUNNING && connectedSinceMs > 0L && isActiveTab) {
             lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    elapsedMs = (System.currentTimeMillis() - connectedSinceMs).coerceAtLeast(0L)
-                    delay(1000L)
+                fun currentSec(): Long =
+                    ((System.currentTimeMillis() - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+                elapsedSec = currentSec()
+                var lastCoreTickMs = 0L
+                val syncJob = launch {
+                    merge(
+                        coreController.stats.drop(1),
+                        coreController.trafficSample.drop(1),
+                    ).collect {
+                        lastCoreTickMs = System.currentTimeMillis()
+                        val sec = currentSec()
+                        if (sec != elapsedSec) {
+                            elapsedSec = sec
+                        }
+                    }
+                }
+                try {
+                    while (true) {
+                        val now = System.currentTimeMillis()
+                        val sinceTick = now - lastCoreTickMs
+                        if (lastCoreTickMs > 0L && sinceTick < 1150L) {
+                            delay((1150L - sinceTick).coerceAtLeast(100L))
+                        } else {
+                            val sec = currentSec()
+                            if (sec != elapsedSec) {
+                                elapsedSec = sec
+                            }
+                            val waitMs = (1000L - ((System.currentTimeMillis() - connectedSinceMs).coerceAtLeast(0L) % 1000L))
+                                .coerceIn(50L, 1000L)
+                            delay(waitMs)
+                        }
+                    }
+                } finally {
+                    syncJob.cancel()
                 }
             }
         } else if (coreState == CoreState.STOPPED || connectedSinceMs <= 0L) {
-            elapsedMs = 0L
+            elapsedSec = 0L
         }
     }
-    return elapsedMs
+    return elapsedSec
 }
 
 // =================================================================================================
@@ -139,6 +176,7 @@ internal fun LandmarkDashboardBody(
     coreController: CoreController,
     settings: AppSettings,
     selectedProfile: ProxyProfileEntity?,
+    isSmartModeActive: Boolean = false,
     policyModels: List<PolicyGroupDisplayModel>,
     isActiveTab: Boolean,
     onToggleCore: () -> Unit,
@@ -161,9 +199,6 @@ internal fun LandmarkDashboardBody(
     val coreState by coreController.coreState.collectAsStateWithLifecycle()
     val connectedSinceMs by coreController.connectedSinceMs.collectAsStateWithLifecycle()
     val egressState by coreController.egressIpState.collectAsStateWithLifecycle()
-    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
-    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
-    val stats by coreController.stats.collectAsStateWithLifecycle()
     val testingProfileIds by coreController.testingProfileIds.collectAsStateWithLifecycle()
     val testingGroupTags by coreController.testingGroupTags.collectAsStateWithLifecycle()
     val egressTargetTag by coreController.egressTargetGroupTag.collectAsStateWithLifecycle()
@@ -172,7 +207,6 @@ internal fun LandmarkDashboardBody(
     var ipRevealed by rememberSaveable { mutableStateOf(false) }
     var groupMenuOpen by remember { mutableStateOf(false) }
 
-    val elapsedMs = rememberDashboardElapsedMs(coreState, connectedSinceMs, isActiveTab)
     val isRunning = coreState == CoreState.RUNNING
     val isStopping = coreState == CoreState.STOPPING
     val isTransitioning = coreState == CoreState.STARTING || isStopping
@@ -221,15 +255,18 @@ internal fun LandmarkDashboardBody(
     val headlineTitle = when {
         isDirectMode -> strings.modeDirect
         settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.displayName
+        isSmartModeActive -> strings.smartModeTitle
         selectedProfile != null -> selectedProfile.name
         else -> statusText(coreState, strings)
     }
     val protocolShort = when {
         isDirectMode -> strings.modeDirect
         settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.resolvedProtocol
-        selectedProfile?.protocolEnum == ProxyProtocol.CHAIN -> "CHAIN"
-        selectedProfile != null -> selectedProfile.protocolEnum.shortTag
-        else -> "--"
+        isSmartModeActive && selectedProfile?.protocol.isNullOrEmpty() -> "Smart"
+        selectedProfile == null -> "--"
+        selectedProfile.protocol.isEmpty() -> "Smart"
+        selectedProfile.protocolEnum == ProxyProtocol.CHAIN -> "CHAIN"
+        else -> selectedProfile.protocolEnum.shortTag
     }
     val activeLatency = when {
         isDirectMode -> -1
@@ -344,6 +381,16 @@ internal fun LandmarkDashboardBody(
                                             fontSizeSp = 12f,
                                         )
                                     }
+                                    if (isSmartModeActive && !selectedProfile?.name.isNullOrBlank()) {
+                                        FlagSafeText(
+                                            text = selectedProfile!!.name,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.5.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -352,13 +399,10 @@ internal fun LandmarkDashboardBody(
                             PrismPopoverMenu(
                                 expanded = true,
                                 onDismissRequest = { groupMenuOpen = false },
-                                actions = policyModels.map { m ->
-                                    PrismMenuAction(
-                                        title = m.displayName,
-                                        selected = m.tag == activePolicyGroup?.tag,
-                                        onClick = { coreController.setEgressTargetGroup(m.tag) },
-                                    )
-                                },
+                                actions = policyTargetActions(
+                                    policyModels, activePolicyGroup, strings.locateCurrentNode,
+                                    onOpenPolicyGroup, coreController::setEgressTargetGroup,
+                                ),
                             )
                         }
                     }
@@ -466,10 +510,13 @@ internal fun LandmarkDashboardBody(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            LandmarkStatColumn(
+                            LandmarkDurationStatColumn(
+                                coreController = coreController,
+                                coreState = coreState,
+                                connectedSinceMs = connectedSinceMs,
+                                visualConnected = visualConnected,
+                                isActiveTab = isActiveTab,
                                 label = strings.dashboardDurationLabel,
-                                value = if (visualConnected) FormatUtils.formatDuration(elapsedMs) else "--:--:--",
-                                mono = true,
                                 modifier = Modifier.weight(1.1f),
                             )
                             LandmarkStatColumn(
@@ -505,72 +552,126 @@ internal fun LandmarkDashboardBody(
                             onSelect = onSelectOutboundMode,
                         )
 
-                        // Borderless Horizontal Speed + Live Sparkline
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(0.92f),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                LandmarkSpeedReadout(
-                                    glyph = HacGlyph.ArrowDown,
-                                    label = strings.trafficDownloadLabel,
-                                    value = FormatUtils.formatSpeed(trafficSample.downlinkRate),
-                                    tint = primary,
-                                )
-                                LandmarkSpeedReadout(
-                                    glyph = HacGlyph.ArrowUp,
-                                    label = strings.trafficUploadLabel,
-                                    value = FormatUtils.formatSpeed(trafficSample.uplinkRate),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            TrafficBeatChart(
-                                history = trafficHistory,
-                                height = 78.dp,
-                                downloadColor = primary,
-                                uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                modifier = Modifier.weight(1.15f),
-                            )
-                        }
+                        // Borderless Horizontal Speed + Live Sparkline (leaf-isolated 1s updates)
+                        LandmarkSpeedSection(
+                            coreController = coreController,
+                            primary = primary,
+                        )
 
                         PrismHairlineDivider(startIndent = 0.dp, endIndent = 0.dp)
 
-                        // Clean 2-item Footer Bar: Session Traffic | Active Connections
-                        val totalSession = stats.downlinkTotal + stats.uplinkTotal
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LandmarkFooterLink(
-                                label = strings.sessionTraffic,
-                                value = FormatUtils.formatBytes(totalSession),
-                                onClick = onOpenTrafficStats,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .width(0.8.dp)
-                                    .height(18.dp)
-                                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                            )
-                            LandmarkFooterLink(
-                                label = strings.connections,
-                                value = "${stats.activeConnections}",
-                                onClick = onOpenConnections,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+                        // Clean 2-item Footer Bar: Session Traffic | Active Connections (leaf-isolated)
+                        DashboardTelemetryFooterBar(
+                            coreController = coreController,
+                            onOpenTrafficStats = onOpenTrafficStats,
+                            onOpenConnections = onOpenConnections,
+                        )
                     }
                 }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LandmarkDurationStatColumn(
+    coreController: CoreController,
+    coreState: CoreState,
+    connectedSinceMs: Long,
+    visualConnected: Boolean,
+    isActiveTab: Boolean,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    val elapsedSec = rememberAlignedDashboardElapsedSec(
+        coreController = coreController,
+        coreState = coreState,
+        connectedSinceMs = connectedSinceMs,
+        isActiveTab = isActiveTab,
+    )
+    LandmarkStatColumn(
+        label = label,
+        value = if (visualConnected) FormatUtils.formatDuration(elapsedSec * 1000L) else "--:--:--",
+        mono = true,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun LandmarkSpeedSection(
+    coreController: CoreController,
+    primary: Color,
+) {
+    val strings = LocalStrings.current
+    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
+    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(0.92f),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            LandmarkSpeedReadout(
+                glyph = HacGlyph.ArrowDown,
+                label = strings.trafficDownloadLabel,
+                value = FormatUtils.formatSpeed(trafficSample.downlinkRate),
+                tint = primary,
+            )
+            LandmarkSpeedReadout(
+                glyph = HacGlyph.ArrowUp,
+                label = strings.trafficUploadLabel,
+                value = FormatUtils.formatSpeed(trafficSample.uplinkRate),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TrafficBeatChart(
+            history = trafficHistory,
+            height = 78.dp,
+            downloadColor = primary,
+            uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.weight(1.15f),
+        )
+    }
+}
+
+@Composable
+private fun DashboardTelemetryFooterBar(
+    coreController: CoreController,
+    onOpenTrafficStats: () -> Unit,
+    onOpenConnections: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val strings = LocalStrings.current
+    val stats by coreController.stats.collectAsStateWithLifecycle()
+    val totalSession = stats.downlinkTotal + stats.uplinkTotal
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LandmarkFooterLink(
+            label = strings.sessionTraffic,
+            value = FormatUtils.formatBytes(totalSession),
+            onClick = onOpenTrafficStats,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .width(0.8.dp)
+                .height(18.dp)
+                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+        )
+        LandmarkFooterLink(
+            label = strings.connections,
+            value = "${stats.activeConnections}",
+            onClick = onOpenConnections,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -698,6 +799,7 @@ internal fun FocusDashboardBody(
     coreController: CoreController,
     settings: AppSettings,
     selectedProfile: ProxyProfileEntity?,
+    isSmartModeActive: Boolean = false,
     policyModels: List<PolicyGroupDisplayModel>,
     isActiveTab: Boolean,
     onToggleCore: () -> Unit,
@@ -720,17 +822,13 @@ internal fun FocusDashboardBody(
     val coreState by coreController.coreState.collectAsStateWithLifecycle()
     val connectedSinceMs by coreController.connectedSinceMs.collectAsStateWithLifecycle()
     val egressState by coreController.egressIpState.collectAsStateWithLifecycle()
-    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
-    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
-    val stats by coreController.stats.collectAsStateWithLifecycle()
     val testingProfileIds by coreController.testingProfileIds.collectAsStateWithLifecycle()
     val testingGroupTags by coreController.testingGroupTags.collectAsStateWithLifecycle()
     val egressTargetTag by coreController.egressTargetGroupTag.collectAsStateWithLifecycle()
 
-    var ipRevealed by rememberSaveable { mutableStateOf(false) }
+    var showEgressSheet by rememberSaveable { mutableStateOf(false) }
     var groupMenuOpen by remember { mutableStateOf(false) }
 
-    val elapsedMs = rememberDashboardElapsedMs(coreState, connectedSinceMs, isActiveTab)
     val isRunning = coreState == CoreState.RUNNING
     val isTransitioning = coreState == CoreState.STARTING || coreState == CoreState.STOPPING
     val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
@@ -772,7 +870,7 @@ internal fun FocusDashboardBody(
                     .background(upperBg)
                     .padding(top = topPadding)
                     .padding(horizontal = 22.dp)
-                    .padding(top = 8.dp, bottom = 18.dp),
+                    .padding(top = 2.dp, bottom = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (!lastError.isNullOrBlank()) {
@@ -790,21 +888,15 @@ internal fun FocusDashboardBody(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    text = if (isRunning) FormatUtils.formatDuration(elapsedMs) else "00:00:00",
-                    style = MonoMetricStyle.copy(
-                        fontSize = 34.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.8).sp,
-                    ),
-                    color = if (isRunning) {
-                        MaterialTheme.colorScheme.onSurface
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                    },
+                FocusHeroDurationText(
+                    coreController = coreController,
+                    coreState = coreState,
+                    connectedSinceMs = connectedSinceMs,
+                    isRunning = isRunning,
+                    isActiveTab = isActiveTab,
                 )
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(8.dp))
 
                 FocusPrismPowerHeroButton(
                     isRunning = isRunning,
@@ -815,7 +907,7 @@ internal fun FocusDashboardBody(
                     },
                 )
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
 
                 Text(
                     text = if (isRunning) strings.tapToDisconnect else strings.tapToConnect,
@@ -826,7 +918,90 @@ internal fun FocusDashboardBody(
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
                 )
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(8.dp))
+
+                // Centered single-line egress strip tailored for Focus symmetry (tap for full detail sheet)
+                val focusInfo = egressState.info
+                val focusQuality = focusInfo?.quality ?: EgressQualityGrade.UNKNOWN
+                val focusRisk = focusInfo?.fraudPoints()
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .prismCombinedPressable(
+                            scaleDown = 0.96f,
+                            onLongClick = { focusInfo?.ip?.let(onCopyIp) },
+                            onClick = {
+                                HacHaptics.selectTick(view)
+                                if (focusInfo != null) {
+                                    showEgressSheet = true
+                                } else {
+                                    coreController.refreshEgressIp(force = true)
+                                }
+                            },
+                        )
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    if (focusInfo != null && focusInfo.countryCode.length == 2) {
+                        CountryFlagIcon(
+                            countryCode = focusInfo.countryCode,
+                            width = 20.dp,
+                            height = 14.dp,
+                            cornerRadius = 3.dp,
+                        )
+                    }
+                    Text(
+                        text = when {
+                            focusInfo != null -> EgressIpInspector.maskIp(focusInfo.ip)
+                            egressState.loading -> strings.egressDetecting
+                            egressState.error != null -> strings.egressTapToRetry
+                            else -> "--"
+                        },
+                        style = if (focusInfo != null) {
+                            MonoMetricStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        } else {
+                            MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp)
+                        },
+                        color = if (focusInfo != null) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (focusQuality != EgressQualityGrade.UNKNOWN) {
+                        CompactIpQualityBars(grade = focusQuality, dark = surfaces.isDark, widthDp = 24f, heightDp = 4f)
+                        val scoreLabel = formatCompactIpQualityText(focusQuality, focusRisk, strings)
+                        if (scoreLabel.isNotBlank()) {
+                            Text(
+                                text = scoreLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = qualityColor(focusQuality, surfaces.isDark),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    if (egressState.loading && focusInfo != null) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.6.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else if (focusInfo != null) {
+                        HacIcon(
+                            glyph = HacGlyph.ChevronRight,
+                            size = 12.dp,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.50f),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
 
                 val modeLabel = if (isDirectMode) {
                     strings.outboundModeLabel(settings.outboundMode)
@@ -834,73 +1009,29 @@ internal fun FocusDashboardBody(
                     strings.serviceModeLabel(settings.serviceMode)
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .prismPressable(scaleDown = 0.96f, onClick = onOpenLocalProxy)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .prismPressable(scaleDown = 0.96f, onClick = onOpenLocalProxy)
-                            .padding(horizontal = 4.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = modeLabel,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = ":${settings.mixedPort}",
-                            style = MonoMetricStyle.copy(
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                        )
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        val info = egressState.info
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .prismCombinedPressable(
-                                    enabled = info != null || egressState.error != null,
-                                    scaleDown = 0.96f,
-                                    onLongClick = { info?.ip?.let(onCopyIp) },
-                                    onClick = {
-                                        if (info != null) ipRevealed = !ipRevealed
-                                        else coreController.refreshEgressIp(force = true)
-                                    },
-                                )
-                                .padding(horizontal = 4.dp, vertical = 3.dp),
-                        ) {
-                            Text(
-                                text = when {
-                                    info != null -> if (ipRevealed) info.ip else EgressIpInspector.maskIp(info.ip)
-                                    egressState.loading -> strings.egressDetecting
-                                    else -> "--"
-                                },
-                                style = MonoMetricStyle.copy(
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IpRefreshMiniButton(
-                            loading = egressState.loading,
-                            onClick = { coreController.refreshEgressIp(force = true) },
-                        )
-                    }
+                    Text(
+                        text = modeLabel,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    )
+                    Text(
+                        text = ":${settings.mixedPort}",
+                        style = MonoMetricStyle.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f),
+                    )
                 }
             }
         }
@@ -920,8 +1051,8 @@ internal fun FocusDashboardBody(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = bottomPadding),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                        .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = bottomPadding),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     AnimatedVisibility(
                         visible = !isDirectMode,
@@ -983,13 +1114,10 @@ internal fun FocusDashboardBody(
                                             PrismPopoverMenu(
                                                 expanded = true,
                                                 onDismissRequest = { groupMenuOpen = false },
-                                                actions = policyModels.map { m ->
-                                                    PrismMenuAction(
-                                                        title = m.displayName,
-                                                        selected = m.tag == activePolicyGroup.tag,
-                                                        onClick = { coreController.setEgressTargetGroup(m.tag) },
-                                                    )
-                                                },
+                                                actions = policyTargetActions(
+                                                    policyModels, activePolicyGroup, strings.locateCurrentNode,
+                                                    onOpenPolicyGroup, coreController::setEgressTargetGroup,
+                                                ),
                                             )
                                         }
                                     }
@@ -1044,10 +1172,14 @@ internal fun FocusDashboardBody(
                                             cornerRadius = 4.dp,
                                         )
                                         FlagSafeText(
-                                            text = stripMatchingLeadingTwFlag(
-                                                selectedProfile?.name ?: strings.noNodeSelectedHint,
-                                                nodeCountryCode,
-                                            ),
+                                            text = if (isSmartModeActive) {
+                                                strings.smartModeTitle
+                                            } else {
+                                                stripMatchingLeadingTwFlag(
+                                                    selectedProfile?.name ?: strings.noNodeSelectedHint,
+                                                    nodeCountryCode,
+                                                )
+                                            },
                                             style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.5.sp),
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onSurface,
@@ -1055,7 +1187,15 @@ internal fun FocusDashboardBody(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
-                                        if (selectedProfile != null) {
+                                        if (isSmartModeActive && !selectedProfile?.name.isNullOrBlank()) {
+                                            FlagSafeText(
+                                                text = stripMatchingLeadingTwFlag(selectedProfile!!.name, nodeCountryCode),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        } else if (!isSmartModeActive && selectedProfile != null && selectedProfile.protocol.isNotEmpty()) {
                                             val protoTag = if (selectedProfile.protocolEnum == ProxyProtocol.CHAIN) {
                                                 "CHAIN"
                                             } else {
@@ -1113,71 +1253,32 @@ internal fun FocusDashboardBody(
                         onSelect = onSelectOutboundMode,
                     )
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FocusSpeedMetric(
-                            glyph = HacGlyph.ArrowDown,
-                            speedText = FormatUtils.formatSpeed(trafficSample.downlinkRate),
-                            iconTint = primary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .height(24.dp)
-                                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
-                        )
-                        FocusSpeedMetric(
-                            glyph = HacGlyph.ArrowUp,
-                            speedText = FormatUtils.formatSpeed(trafficSample.uplinkRate),
-                            iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-
-                    TrafficBeatChart(
-                        history = trafficHistory,
-                        height = 84.dp,
-                        downloadColor = primary,
-                        uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f),
+                    FocusSpeedAndWaveSection(
+                        coreController = coreController,
+                        primary = primary,
                     )
 
                     PrismHairlineDivider(startIndent = 0.dp, endIndent = 0.dp)
 
-                    val totalSessionBytes = stats.downlinkTotal + stats.uplinkTotal
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LandmarkFooterLink(
-                            label = strings.sessionTraffic,
-                            value = FormatUtils.formatBytes(totalSessionBytes),
-                            onClick = onOpenTrafficStats,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .width(0.8.dp)
-                                .height(18.dp)
-                                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
-                        )
-                        LandmarkFooterLink(
-                            label = strings.connections,
-                            value = "${stats.activeConnections}",
-                            onClick = onOpenConnections,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                    DashboardTelemetryFooterBar(
+                        coreController = coreController,
+                        onOpenTrafficStats = onOpenTrafficStats,
+                        onOpenConnections = onOpenConnections,
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    )
                 }
             }
             }
         }
+    }
+
+    if (showEgressSheet) {
+        EgressIpDetailSheet(
+            egressState = egressState,
+            onCopyIp = onCopyIp,
+            onRefreshIp = { coreController.refreshEgressIp(force = true) },
+            onDismiss = { showEgressSheet = false },
+        )
     }
 }
 
@@ -1318,6 +1419,76 @@ private fun FocusPrismPowerHeroButton(
 }
 
 @Composable
+private fun FocusHeroDurationText(
+    coreController: CoreController,
+    coreState: CoreState,
+    connectedSinceMs: Long,
+    isRunning: Boolean,
+    isActiveTab: Boolean,
+) {
+    val elapsedSec = rememberAlignedDashboardElapsedSec(
+        coreController = coreController,
+        coreState = coreState,
+        connectedSinceMs = connectedSinceMs,
+        isActiveTab = isActiveTab,
+    )
+    Text(
+        text = if (isRunning) FormatUtils.formatDuration(elapsedSec * 1000L) else "00:00:00",
+        style = MonoMetricStyle.copy(
+            fontSize = 34.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.8).sp,
+        ),
+        color = if (isRunning) {
+            MaterialTheme.colorScheme.onSurface
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
+        },
+    )
+}
+
+@Composable
+private fun FocusSpeedAndWaveSection(
+    coreController: CoreController,
+    primary: Color,
+) {
+    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
+    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FocusSpeedMetric(
+            glyph = HacGlyph.ArrowDown,
+            speedText = FormatUtils.formatSpeed(trafficSample.downlinkRate),
+            iconTint = primary,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(24.dp)
+                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+        )
+        FocusSpeedMetric(
+            glyph = HacGlyph.ArrowUp,
+            speedText = FormatUtils.formatSpeed(trafficSample.uplinkRate),
+            iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+    }
+
+    TrafficBeatChart(
+        history = trafficHistory,
+        height = 60.dp,
+        downloadColor = primary,
+        uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f),
+    )
+}
+
+@Composable
 private fun FocusSpeedMetric(
     glyph: HacGlyph,
     speedText: String,
@@ -1367,6 +1538,7 @@ internal fun CompactDashboardBody(
     coreController: CoreController,
     settings: AppSettings,
     selectedProfile: ProxyProfileEntity?,
+    isSmartModeActive: Boolean = false,
     policyModels: List<PolicyGroupDisplayModel>,
     isActiveTab: Boolean,
     onToggleCore: () -> Unit,
@@ -1389,15 +1561,11 @@ internal fun CompactDashboardBody(
     val coreState by coreController.coreState.collectAsStateWithLifecycle()
     val connectedSinceMs by coreController.connectedSinceMs.collectAsStateWithLifecycle()
     val egressState by coreController.egressIpState.collectAsStateWithLifecycle()
-    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
-    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
-    val stats by coreController.stats.collectAsStateWithLifecycle()
     val testingProfileIds by coreController.testingProfileIds.collectAsStateWithLifecycle()
     val testingGroupTags by coreController.testingGroupTags.collectAsStateWithLifecycle()
     val egressTargetTag by coreController.egressTargetGroupTag.collectAsStateWithLifecycle()
 
-    var ipRevealed by rememberSaveable { mutableStateOf(false) }
-    val elapsedMs = rememberDashboardElapsedMs(coreState, connectedSinceMs, isActiveTab)
+    var showEgressSheet by rememberSaveable { mutableStateOf(false) }
     val isRunning = coreState == CoreState.RUNNING
     val isTransitioning = coreState == CoreState.STARTING || coreState == CoreState.STOPPING
     val isDirectMode = settings.outboundMode == OutboundMode.DIRECT
@@ -1444,51 +1612,19 @@ internal fun CompactDashboardBody(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         if (isRunning) {
-                            Text(
-                                text = FormatUtils.formatDuration(elapsedMs),
-                                style = MonoMetricStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            CompactHeroUptimeText(
+                                coreController = coreController,
+                                coreState = coreState,
+                                connectedSinceMs = connectedSinceMs,
+                                isActiveTab = isActiveTab,
                             )
                         }
                     }
                     Spacer(Modifier.height(10.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        HacIcon(
-                            glyph = HacGlyph.ArrowDown,
-                            size = 17.dp,
-                            tint = primary,
-                        )
-                        Text(
-                            text = FormatUtils.formatSpeed(trafficSample.downlinkRate),
-                            style = MonoMetricStyle.copy(
-                                fontSize = 31.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.8).sp,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.padding(start = 2.dp),
-                    ) {
-                        HacIcon(
-                            glyph = HacGlyph.ArrowUp,
-                            size = 12.dp,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = FormatUtils.formatSpeed(trafficSample.uplinkRate),
-                            style = MonoMetricStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    CompactHeroSpeedReadout(
+                        coreController = coreController,
+                        primary = primary,
+                    )
                 }
 
                 Box(
@@ -1537,16 +1673,11 @@ internal fun CompactDashboardBody(
             }
         }
 
-        // Full-bleed edge-to-edge wave (zero bounding box)
+        // Full-bleed edge-to-edge wave (zero bounding box, leaf-isolated)
         item(key = "minimal_wave") {
-            TrafficBeatChart(
-                history = trafficHistory,
-                height = 84.dp,
-                downloadColor = primary,
-                uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 14.dp),
+            CompactWaveChart(
+                coreController = coreController,
+                primary = primary,
             )
         }
 
@@ -1570,7 +1701,6 @@ internal fun CompactDashboardBody(
         // Hairline Instrument Rows (Zero Cards)
         item(key = "minimal_rows") {
             val info = egressState.info
-            val totalSession = stats.downlinkTotal + stats.uplinkTotal
             Column(modifier = Modifier.fillMaxWidth()) {
                 PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
 
@@ -1578,6 +1708,8 @@ internal fun CompactDashboardBody(
                 if (!isDirectMode) {
                     val nodeTitle = when {
                         settings.policyGroupsEnabled && activePolicyGroup != null -> activePolicyGroup.displayName
+                        isSmartModeActive -> selectedProfile?.name?.takeIf { it.isNotBlank() }
+                            ?.let { "${strings.smartModeTitle} $it" } ?: strings.smartModeTitle
                         selectedProfile != null -> selectedProfile.name
                         else -> strings.noNodeSelectedHint
                     }
@@ -1671,74 +1803,102 @@ internal fun CompactDashboardBody(
                     PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
                 }
 
-                // Egress IP Row
+                // Native minimalist single-line Egress instrument row (tap for full detail sheet)
+                val compactInfo = egressState.info
+                val compactQuality = compactInfo?.quality ?: EgressQualityGrade.UNKNOWN
+                val compactRisk = compactInfo?.fraudPoints()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .prismCombinedPressable(
-                            enabled = info != null || egressState.error != null,
                             scaleDown = 0.99f,
-                            onLongClick = { info?.ip?.let(onCopyIp) },
+                            onLongClick = { compactInfo?.ip?.let(onCopyIp) },
                             onClick = {
-                                if (info != null) ipRevealed = !ipRevealed
-                                else coreController.refreshEgressIp(force = true)
+                                HacHaptics.selectTick(view)
+                                if (compactInfo != null) {
+                                    showEgressSheet = true
+                                } else {
+                                    coreController.refreshEgressIp(force = true)
+                                }
                             },
                         )
-                        .padding(horizontal = 22.dp, vertical = 14.dp),
+                        .padding(horizontal = 22.dp, vertical = 15.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = strings.dashboardEgressRowLabel,
+                        text = strings.egressRowLabel,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(start = 16.dp),
                     ) {
-                        val ipCountry = info?.countryCode.orEmpty().trim().uppercase()
-                        if (ipCountry.length == 2) {
+                        if (compactInfo != null && compactInfo.countryCode.length == 2) {
                             CountryFlagIcon(
-                                countryCode = ipCountry,
-                                width = 20.dp,
-                                height = 14.dp,
+                                countryCode = compactInfo.countryCode,
+                                width = 22.dp,
+                                height = 15.dp,
                                 cornerRadius = 3.dp,
                             )
                         }
                         Text(
                             text = when {
-                                info != null -> if (ipRevealed) info.ip else EgressIpInspector.maskIp(info.ip)
+                                compactInfo != null -> EgressIpInspector.maskIp(compactInfo.ip)
                                 egressState.loading -> strings.egressDetecting
+                                egressState.error != null -> strings.egressTapToRetry
                                 else -> "--"
                             },
-                            style = MonoMetricStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.onSurface,
+                            style = if (compactInfo != null) {
+                                MonoMetricStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            } else {
+                                MaterialTheme.typography.bodyMedium
+                            },
+                            color = if (compactInfo != null) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        IpRefreshMiniButton(
-                            loading = egressState.loading,
-                            onClick = { coreController.refreshEgressIp(force = true) },
-                        )
+                        if (compactQuality != EgressQualityGrade.UNKNOWN) {
+                            val scoreLabel = formatCompactIpQualityText(compactQuality, compactRisk, strings)
+                            if (scoreLabel.isNotBlank()) {
+                                Text(
+                                    text = scoreLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = qualityColor(compactQuality, surfaces.isDark),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        if (egressState.loading && compactInfo != null) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                strokeWidth = 1.6.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            HacIcon(
+                                glyph = HacGlyph.ChevronRight,
+                                size = 14.dp,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                            )
+                        }
                     }
                 }
+                PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
 
-                PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
-                MinimalInstrumentRow(
-                    label = strings.sessionTraffic,
-                    value = FormatUtils.formatBytes(totalSession),
-                    onClick = onOpenTrafficStats,
-                )
-                PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
-                MinimalInstrumentRow(
-                    label = strings.connections,
-                    value = "${stats.activeConnections}",
-                    onClick = onOpenConnections,
-                )
-                PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
-                MinimalInstrumentRow(
-                    label = strings.coreMemory,
-                    value = FormatUtils.formatBytes(stats.memoryBytes),
-                    onClick = null,
+                CompactTelemetryRows(
+                    coreController = coreController,
+                    onOpenTrafficStats = onOpenTrafficStats,
+                    onOpenConnections = onOpenConnections,
                 )
                 PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
                 MinimalInstrumentRow(
@@ -1749,6 +1909,126 @@ internal fun CompactDashboardBody(
             }
         }
     }
+
+    if (showEgressSheet) {
+        EgressIpDetailSheet(
+            egressState = egressState,
+            onCopyIp = onCopyIp,
+            onRefreshIp = { coreController.refreshEgressIp(force = true) },
+            onDismiss = { showEgressSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun CompactHeroUptimeText(
+    coreController: CoreController,
+    coreState: CoreState,
+    connectedSinceMs: Long,
+    isActiveTab: Boolean,
+) {
+    val elapsedSec = rememberAlignedDashboardElapsedSec(
+        coreController = coreController,
+        coreState = coreState,
+        connectedSinceMs = connectedSinceMs,
+        isActiveTab = isActiveTab,
+    )
+    Text(
+        text = FormatUtils.formatDuration(elapsedSec * 1000L),
+        style = MonoMetricStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun CompactHeroSpeedReadout(
+    coreController: CoreController,
+    primary: Color,
+) {
+    val trafficSample by coreController.trafficSample.collectAsStateWithLifecycle()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        HacIcon(
+            glyph = HacGlyph.ArrowDown,
+            size = 17.dp,
+            tint = primary,
+        )
+        Text(
+            text = FormatUtils.formatSpeed(trafficSample.downlinkRate),
+            style = MonoMetricStyle.copy(
+                fontSize = 31.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.8).sp,
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier.padding(start = 2.dp),
+    ) {
+        HacIcon(
+            glyph = HacGlyph.ArrowUp,
+            size = 12.dp,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = FormatUtils.formatSpeed(trafficSample.uplinkRate),
+            style = MonoMetricStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun CompactWaveChart(
+    coreController: CoreController,
+    primary: Color,
+) {
+    val trafficHistory by coreController.trafficHistory.collectAsStateWithLifecycle()
+    TrafficBeatChart(
+        history = trafficHistory,
+        height = 84.dp,
+        downloadColor = primary,
+        uploadColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 14.dp),
+    )
+}
+
+@Composable
+private fun CompactTelemetryRows(
+    coreController: CoreController,
+    onOpenTrafficStats: () -> Unit,
+    onOpenConnections: () -> Unit,
+) {
+    val strings = LocalStrings.current
+    val stats by coreController.stats.collectAsStateWithLifecycle()
+    val totalSession = stats.downlinkTotal + stats.uplinkTotal
+    PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
+    MinimalInstrumentRow(
+        label = strings.sessionTraffic,
+        value = FormatUtils.formatBytes(totalSession),
+        onClick = onOpenTrafficStats,
+    )
+    PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
+    MinimalInstrumentRow(
+        label = strings.connections,
+        value = "${stats.activeConnections}",
+        onClick = onOpenConnections,
+    )
+    PrismHairlineDivider(startIndent = 22.dp, endIndent = 22.dp)
+    MinimalInstrumentRow(
+        label = strings.coreMemory,
+        value = FormatUtils.formatBytes(stats.memoryBytes),
+        onClick = null,
+    )
 }
 
 @Composable
@@ -1796,7 +2076,6 @@ private fun MinimalInstrumentRow(
 // Home Style Picker Bottom Sheet (2x2 Live Miniature Vector Layout Previews)
 // =================================================================================================
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DashboardStylePickerSheet(
     currentStyle: DashboardStyle,
@@ -1807,46 +2086,48 @@ internal fun DashboardStylePickerSheet(
     val surfaces = LocalPrismSurfaces.current
     val primary = MaterialTheme.colorScheme.primary
     val view = LocalView.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+    PrismBottomSheet(
+        onDismiss = onDismiss,
         containerColor = surfaces.card,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        contentWindowInsets = { WindowInsets(0) },
-        dragHandle = {
-            Box(
+        maxHeightFraction = 0.85f,
+        header = { requestDismiss ->
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 4.dp),
-                contentAlignment = Alignment.Center,
+                    .padding(start = 20.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)),
+                Text(
+                    text = strings.dashboardStyleTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(surfaces.block)
+                        .prismPressable(scaleDown = 0.88f, onClick = requestDismiss),
+                ) {
+                    HacIcon(
+                        glyph = HacGlyph.Close,
+                        size = 15.dp,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
-    ) {
+    ) { headerPadding, bottomPadding, _ ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(top = 4.dp, bottom = 24.dp),
+                .padding(start = 20.dp, end = 20.dp, top = headerPadding + 4.dp, bottom = bottomPadding),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text(
-                text = strings.dashboardStyleTitle,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-
             val rows = listOf(
                 listOf(DashboardStyle.LANDMARK, DashboardStyle.CLASSIC),
                 listOf(DashboardStyle.FOCUS, DashboardStyle.COMPACT),

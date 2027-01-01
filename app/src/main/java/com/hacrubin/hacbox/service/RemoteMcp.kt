@@ -100,11 +100,14 @@ internal object RemoteMcp {
             put("bearerToken", secrets.bearerToken)
             put("funnelPathSlug", secrets.funnelPathSlug)
         }
+        val wasAttached = attached
         if (!attached) {
             Libcore.setAgentHostBridge(AgentBridgeController(app))
             attached = true
         }
-        statuses.reset()
+        if (!wasAttached) {
+            statuses.reset()
+        }
         Libcore.configureRemoteMcp(config.toString())
         statuses.configured()
     }

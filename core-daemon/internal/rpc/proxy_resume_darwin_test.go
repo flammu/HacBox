@@ -89,6 +89,9 @@ func TestMacProxyStartupRespectsDesktopIsolation(t *testing.T) {
 				snap.Status.SystemProxyActive != tc.wantProxy || snap.Settings.SystemProxyEnabled != tc.wantProxy {
 				t.Fatalf("incorrect startup: active=%v, warning=%q", snap.Status.SystemProxyActive, snap.Status.LastError)
 			}
+			if changed, err := s.reloadCoreIfRunningIfChanged(); err != nil || changed {
+				t.Fatalf("unchanged proxy preset triggered reload: changed=%v, err=%v", changed, err)
+			}
 			if err := s.stopCore(); err != nil || active || !s.store.Settings().SystemProxyEnabled {
 				t.Fatalf("stop did not release the proxy and retain the preset: %v", err)
 			}

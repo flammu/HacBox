@@ -162,6 +162,8 @@ func scrubField(v any, secret Secrets, field string) any {
 			return CIDRListLabel(x)
 		case "ruleSets", "matchedRuleSet":
 			return RuleSetLabel(x)
+		case "includeRegex", "excludeRegex", "priorityRules":
+			return RegexLabel(x)
 		}
 		return Label(x)
 	}
@@ -187,11 +189,12 @@ func Level(permission string) int {
 
 func Required(method string) int {
 	switch method {
-	case "agent/override/get", "agent/override/preview", "agent/diag/httpProbe", "agent/diag/trafficStats", "agent/mode/get", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping", "agent/ping", "agent/status", "agent/nodes/list", "agent/groups/list", "agent/policy/list",
+	case "agent/smart/get", "agent/override/get", "agent/override/preview", "agent/diag/httpProbe", "agent/diag/bandwidth", "agent/diag/trafficStats", "agent/mode/get", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping", "agent/ping", "agent/status", "agent/nodes/list", "agent/groups/list", "agent/policy/list",
 		"agent/routing/get", "agent/route/explain", "agent/ruleset/list", "agent/appProxy/list", "agent/settings/get",
 		"agent/diag/logs", "agent/diag/connections", "agent/diag/egress", "agent/diag/traffic", "agent/rollback/list", "agent/audit/list":
 		return Read
-	case "agent/nodes/delete", "agent/nodes/removeFailed", "agent/nodes/deduplicate", "agent/nodes/chainSave", "agent/nodes/detourSet", "agent/policy/save", "agent/policy/delete", "agent/override/set", "agent/routing/ruleEdit", "agent/routing/profileCreate", "agent/routing/profileDelete", "agent/routing/profileBind", "agent/diag/closeAll", "agent/tailscale/exitNodeSet", "agent/core/start", "agent/core/reload", "agent/core/resetNetwork",
+	case "agent/smart/set", "agent/smart/select", "agent/smart/probe", "agent/smart/reset",
+		"agent/nodes/delete", "agent/nodes/removeFailed", "agent/nodes/deduplicate", "agent/nodes/chainSave", "agent/nodes/detourSet", "agent/policy/save", "agent/policy/delete", "agent/override/set", "agent/routing/ruleEdit", "agent/routing/profileCreate", "agent/routing/profileDelete", "agent/routing/profileBind", "agent/diag/closeAll", "agent/tailscale/exitNodeSet", "agent/core/start", "agent/core/reload", "agent/core/resetNetwork",
 		"agent/mode/set", "agent/nodes/select", "agent/nodes/test", "agent/policy/select", "agent/policy/test",
 		"agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle", "agent/routing/ruleMove", "agent/routing/profileSelect", "agent/routing/dryRun",
 		"agent/appProxy/update", "agent/settings/update", "agent/diag/closeConnection", "agent/rollback/apply":

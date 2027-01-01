@@ -2725,4 +2725,36 @@ func TestSetOutboundDelayForGenRejectsStaleCoreInstance(t *testing.T) {
 	if ms, err := TestSingleOutboundForGen(gen2, "node_missing", "http://127.0.0.1:1/generate_204", 300); err != nil || ms != -2 {
 		t.Fatalf("missing live outbound should return (-2, nil), got (%d, %v)", ms, err)
 	}
+
+	// ClearOutboundDelaysForGenJson rejects stale generation and clears live delays on current gen.
+	if !SetOutboundDelayForGen(gen2, "node_42", 61) {
+		t.Fatalf("expected gen2 write before clear to succeed")
+	}
+	if ClearOutboundDelaysForGenJson(gen1, `["node_42"]`) {
+		t.Fatalf("expected stale gen1 clear to be rejected")
+	}
+	if !ClearOutboundDelaysForGenJson(gen2, `["node_42"]`) {
+		t.Fatalf("expected gen2 clear to succeed")
+	}
+	var snaps4 []coreruntime.GroupSnapshot
+	if err := json.Unmarshal([]byte(GetOutboundGroupsJson()), &snaps4); err != nil {
+		t.Fatalf("unmarshal snaps4: %v", err)
+	}
+	if len(snaps4) > 0 {
+		if _, exists := snaps4[0].Delays["node_42"]; exists {
+			t.Fatalf("ClearOutboundDelaysForGenJson left stale delay: %+v", snaps4[0].Delays)
+		}
+	}
+	// ClearOutboundDelaysJson clears live delays without gen parameter.
+	SetOutboundDelay("node_42", 73)
+	ClearOutboundDelaysJson(`["node_42"]`)
+	var snaps5 []coreruntime.GroupSnapshot
+	if err := json.Unmarshal([]byte(GetOutboundGroupsJson()), &snaps5); err != nil {
+		t.Fatalf("unmarshal snaps5: %v", err)
+	}
+	if len(snaps5) > 0 {
+		if _, exists := snaps5[0].Delays["node_42"]; exists {
+			t.Fatalf("ClearOutboundDelaysJson left stale delay: %+v", snaps5[0].Delays)
+		}
+	}
 }

@@ -213,3 +213,63 @@ func TestSubscriptionCompatibilityPolicyUserAgent(t *testing.T) {
 		t.Fatalf("did not recover policies with fallback UA: %v", err)
 	}
 }
+
+func TestSubscriptionHTTPErrorDoesNotReplayOutsideProxy(t *testing.T) {
+	var direct atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		direct.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer target.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer proxy.Close()
+	s := newTestRPCServer(t)
+	_, err := s.fetchSubscription(target.URL, proxy.Listener.Addr().(*net.TCPAddr).Port, "", false, false)
+	if direct.Load() != 0 || err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("direct hits=%d, proxy error=%v", direct.Load(), err)
+	}
+}
+
+func TestSubscriptionLoopbackRetriesDirectOnProxyGatewayFailure(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	var localHits atomic.Int32
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits.Add(1)
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "http://remote-sub.invalid/final", http.StatusFound)
+			return
+		}
+		io.WriteString(w, "proxies:\n  - {name: LocalConverter, type: socks5, server: 192.0.2.8, port: 1080}\n")
+	}))
+	defer local.Close()
+
+	s := newTestRPCServer(t)
+	proxyPort := proxy.Listener.Addr().(*net.TCPAddr).Port
+
+	// Local converter recovers directly when the mixed proxy returns 502 (e.g. GLOBAL mode).
+	res, err := s.fetchSubscription(local.URL+"/sub", proxyPort, "", false, false)
+	if err != nil {
+		t.Fatalf("loopback gateway retry failed: %v", err)
+	}
+	if proxyHits.Load() != 1 || localHits.Load() != 1 || len(res.Proxies) != 1 || res.Proxies[0].Name != "LocalConverter" {
+		t.Fatalf("unexpected loopback retry: proxyHits=%d localHits=%d proxies=%+v", proxyHits.Load(), localHits.Load(), res.Proxies)
+	}
+
+	// Direct loopback retry must not follow redirects to external hosts outside the proxy.
+	if _, err := s.fetchSubscription(local.URL+"/redirect", proxyPort, "", false, false); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected loopback redirect to stop with 302, got %v", err)
+	}
+
+	// Remote hosts must never replay outside the proxy on 502.
+	if _, err := s.fetchSubscription("http://remote-sub.invalid/clash.yaml", proxyPort, "", false, false); err == nil || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("expected remote 502 without direct replay, got %v", err)
+	}
+}

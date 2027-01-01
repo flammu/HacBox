@@ -1,8 +1,12 @@
 package agentmcp
 
 import (
+	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
+
+	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
 type object = map[string]any
@@ -13,9 +17,16 @@ type tool struct {
 	actions           []action
 }
 
+var smartStrategies = []string{"balanced", "low_latency", "stability", "throughput", "custom"}
+
 var tools = []tool{
-	{"hacbox_status", "Core, VPN, mode, selected node, memory and remote transports.", []action{{"status", "status", "", ""}}},
-	{"hacbox_nodes", "Manage nodes, chains, groups, policies and subscriptions. Imports, group changes and refresh require Admin. Use node:<id> or pg:<tag> for hops.", []action{
+	{"hacbox_status", "Core, VPN, mode, selected node, Smart runtime, memory and remote transports.", []action{{"status", "status", "", ""}}},
+	{"hacbox_nodes", "Manage nodes, chains, groups, policies and subscriptions. Smart settings default to global. A groupId edits that subscription, enabled is global. Probe and reset require running Smart. Imports, group changes and refresh require Admin. Use node:<id> or pg:<tag> for hops.", []action{
+		{"smart-get", "smart/get", "", "groupId"},
+		{"smart-set", "smart/set", "", "groupId enabled strategy latencyWeight stabilityWeight throughputWeight stickySession stickyTtlSec toleranceMs fastFailover probeIntervalSec excludeInfoNodes includeRegex excludeRegex excludedNodeNames priorityRules"},
+		{"smart-select", "smart/select", "groupId", ""},
+		{"smart-probe", "smart/probe", "", ""},
+		{"smart-reset", "smart/reset", "", ""},
 		{"subscription-add", "subscription/add", "name url importMode", "userAgent autoUpdate intervalHours"},
 		{"import-text", "subscription/importText", "text", "groupId groupName"},
 		{"group-create", "groups/create", "name", ""},
@@ -48,9 +59,10 @@ var tools = []tool{
 	{"hacbox_app_proxy", "Search installed apps by keyword. Add/remove by app. Mode depends on platform.", []action{
 		{"list", "appProxy/list", "", ""}, {"installed", "appProxy/installed", "keyword", "offset limit"}, {"add", "appProxy/update", "app", "mode"}, {"remove", "appProxy/update", "app", "mode"}, {"mode-set", "appProxy/update", "mode", ""},
 	}},
-	{"hacbox_diagnostics", "Test DNS, UDP or public HTTP. Egress and HTTP accept direct, node:<id> or pg:<tag>. Traffic history returns up to 50 rows.", []action{
-		{"logs", "diag/logs", "", "level limit"}, {"connections", "diag/connections", "", "limit"}, {"recent-connections", "diag/recent", "", "limit failuresOnly"},
+	{"hacbox_diagnostics", "Test DNS, UDP, bandwidth throughput, or public HTTP. Egress, HTTP and bandwidth accept direct, node:<id> or pg:<tag>. Traffic history returns up to 50 rows.", []action{
+		{"logs", "diag/logs", "", "level limit"}, {"connections", "diag/connections", "", "limit route"}, {"recent-connections", "diag/recent", "", "limit failuresOnly"},
 		{"dns-lookup", "diag/dns", "domain", "server"}, {"udp-test", "diag/udp", "", "outbound"}, {"http-probe", "diag/httpProbe", "url", "outbound method"},
+		{"bandwidth-test", "diag/bandwidth", "", "outbound direction bytes uploadBytes durationSec streams url"},
 		{"traffic-stats", "diag/trafficStats", "period", "tab limit"},
 		{"close-all-conns", "diag/closeAll", "", ""},
 		{"egress", "diag/egress", "", "outbound"}, {"traffic", "diag/traffic", "", ""}, {"close-conn", "diag/closeConnection", "id", ""},
@@ -77,8 +89,31 @@ var resources = []struct{ uri, name, method string }{
 
 func property(k string) object {
 	switch k {
+	case "strategy":
+		return object{"type": "string", "enum": smartStrategies}
+	case "latencyWeight", "stabilityWeight", "throughputWeight":
+		return object{"type": "integer", "minimum": 0, "maximum": 100}
+	case "stickyTtlSec", "toleranceMs", "probeIntervalSec":
+		minimum := map[string]int{"stickyTtlSec": 1, "probeIntervalSec": 60}[k]
+		return object{"type": "integer", "minimum": minimum, "maximum": 2147483647}
+	case "priorityRules":
+		return object{"type": "string", "description": "Semicolon-separated RE2 pattern:positive multiplier pairs, or empty to clear."}
+	case "excludedNodeNames":
+		return object{"type": "array", "items": object{"type": "string", "minLength": 1}, "maxItems": 256}
 	case "limit":
 		return object{"type": "integer", "minimum": 1, "maximum": 200}
+	case "bytes":
+		return object{"type": "integer", "minimum": int(minBandwidthDownloadBytes), "maximum": int(maxBandwidthDownloadBytes), "description": "Download bytes cap (1 MiB to 50 MiB, default 10 MiB)."}
+	case "uploadBytes":
+		return object{"type": "integer", "minimum": int(minBandwidthUploadBytes), "maximum": int(maxBandwidthUploadBytes), "description": "Upload bytes cap (256 KiB to 20 MiB, default 2 MiB)."}
+	case "durationSec":
+		return object{"type": "integer", "minimum": minBandwidthDurationSec, "maximum": maxBandwidthDurationSec, "description": "Per-direction timeout seconds (2 to 15, default 8)."}
+	case "streams":
+		return object{"type": "integer", "minimum": 1, "maximum": maxBandwidthStreams, "description": "Concurrent TCP streams (1 to 4, default 1)."}
+	case "direction":
+		return object{"type": "string", "enum": []string{"download", "upload", "both"}}
+	case "route":
+		return object{"type": "string", "enum": []string{"all", "proxy", "direct"}}
 	case "port":
 		return object{"type": "integer", "minimum": 1, "maximum": 65535}
 	case "offset", "groupId", "position", "originGroupId", "urlTestIntervalSec", "intervalHours":
@@ -109,7 +144,7 @@ func property(k string) object {
 		return object{"type": "array", "items": object{"type": "object", "properties": object{"targetGroupTag": property("tag"), "memberRefs": property("memberRefs")}, "required": []string{"targetGroupTag", "memberRefs"}, "additionalProperties": false}}
 	case "hosts":
 		return object{"type": "object", "additionalProperties": property("memberRefs")}
-	case "enabled", "failuresOnly", "includeAllNodes", "autoUpdate", "hidden", "replace":
+	case "stickySession", "fastFailover", "excludeInfoNodes", "enabled", "failuresOnly", "includeAllNodes", "autoUpdate", "hidden", "replace":
 		return object{"type": "boolean"}
 	default:
 		return object{"type": "string"}
@@ -203,7 +238,7 @@ func resolve(name string, args object) (string, bool) {
 							}
 						default:
 							var s string
-							if json.Unmarshal(item, &s) != nil || s == "" || len(s) > 4096 {
+							if json.Unmarshal(item, &s) != nil || strings.TrimSpace(s) == "" || len(s) > 4096 {
 								return "", false
 							}
 						}
@@ -211,7 +246,20 @@ func resolve(name string, args object) (string, bool) {
 				case "integer":
 					n, ok := v.(json.Number)
 					i, e := n.Int64()
-					if !ok || e != nil || i < 0 || k == "intervalHours" && (i < 1 || i > 720) || k == "urlTestIntervalSec" && i < 1 || i > 9007199254740991 || k == "groupId" && i == 0 || k == "limit" && act == "traffic-stats" && i > 50 || k == "limit" && (i < 1 || i > 200) || k == "port" && (i < 1 || i > 65535) {
+					if !ok || e != nil || i < 0 ||
+						k == "intervalHours" && (i < 1 || i > 720) ||
+						k == "urlTestIntervalSec" && i < 1 ||
+						i > 9007199254740991 ||
+						k == "groupId" && i == 0 && act != "smart-set" && act != "smart-get" ||
+						(k == "latencyWeight" || k == "stabilityWeight" || k == "throughputWeight") && i > 100 ||
+						(k == "probeIntervalSec" || k == "stickyTtlSec" || k == "toleranceMs") && (i < int64(property(k)["minimum"].(int)) || i > 2147483647) ||
+						k == "limit" && act == "traffic-stats" && i > 50 ||
+						k == "limit" && (i < 1 || i > 200) ||
+						k == "port" && (i < 1 || i > 65535) ||
+						k == "bytes" && (i < minBandwidthDownloadBytes || i > maxBandwidthDownloadBytes) ||
+						k == "uploadBytes" && (i < minBandwidthUploadBytes || i > maxBandwidthUploadBytes) ||
+						k == "durationSec" && (i < minBandwidthDurationSec || i > maxBandwidthDurationSec) ||
+						k == "streams" && (i < 1 || i > maxBandwidthStreams) {
 						return "", false
 					}
 				case "boolean":
@@ -223,11 +271,14 @@ func resolve(name string, args object) (string, bool) {
 					if k == "text" || k == "jsonMergePatch" {
 						maxLen = maxBody
 					}
-					allowEmpty := strings.Contains(" detour profile includeRegex excludeRegex jsonMergePatch directDns remoteDns ", " "+k+" ")
+					allowEmpty := strings.Contains(" detour profile includeRegex excludeRegex priorityRules jsonMergePatch directDns remoteDns ", " "+k+" ")
 					if s, ok := v.(string); !ok || len(s) > maxLen || !allowEmpty && strings.TrimSpace(s) == "" {
 						return "", false
 					}
 				}
+			}
+			if method == "agent/smart/set" && !validSmartPatch(args) {
+				return "", false
 			}
 			if method == "agent/appProxy/update" {
 				args["action"] = act
@@ -236,4 +287,41 @@ func resolve(name string, args object) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func validSmartPatch(args object) bool {
+	changed := false
+	for key, value := range args {
+		switch key {
+		case "dryRun", "groupId":
+			continue
+		case "strategy":
+			if !slices.Contains(smartStrategies, value.(string)) {
+				return false
+			}
+		case "priorityRules":
+			if rules := strings.TrimSpace(value.(string)); rules != "" {
+				for _, line := range strings.Split(rules, ";") {
+					if _, _, ok := topology.ParseSmartPriority(line); !ok {
+						return false
+					}
+				}
+			}
+		}
+		changed = true
+	}
+	return changed
+}
+
+// Direct desktop RPCs must enforce the same per-action fields as HTTP tools.
+func ValidSmartParams(method string, raw json.RawMessage) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	args, ok := parseObject(dec, 0)
+	if !ok || args["action"] != nil {
+		return false
+	}
+	args["action"] = "smart-" + strings.TrimPrefix(method, "agent/smart/")
+	resolved, ok := resolve("hacbox_nodes", args)
+	return ok && resolved == method
 }

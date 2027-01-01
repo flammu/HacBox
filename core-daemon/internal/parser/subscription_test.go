@@ -4,10 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-shared/subscription"
 )
 
 func TestParseV2RayXrayJSONOutbounds(t *testing.T) {
@@ -268,5 +271,124 @@ proxies:
 		!strings.Contains(ex, `"X-Sibling":"yes"`) ||
 		!strings.Contains(ex, `"scMaxEachPostBytes":"250000"`) {
 		t.Fatalf("expected merged XhttpExtra preserving sibling fields + headers, got %q", ex)
+	}
+}
+
+func TestSingBoxNodesOnlyNamedDirectDetourAliases(t *testing.T) {
+	doc := `{
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-direct",
+      "address": ["10.0.0.2/32"],
+      "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "peers": [{"address": "198.51.100.10", "port": 51820, "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="}],
+      "detour": "直连"
+    }
+  ],
+  "outbounds": [
+    {"type": "direct", "tag": "直连"},
+    {"type": "block", "tag": "拦截"},
+    {"type": "shadowtls", "tag": "outer", "server": "edge.example", "server_port": 443, "version": 3, "password": "pw", "tls": {"enabled": true, "server_name": "edge.example"}, "detour": "直连"},
+    {"type": "shadowsocks", "tag": "inner", "method": "aes-128-gcm", "password": "pw", "detour": "outer"},
+    {"type": "socks", "tag": "bad-block-detour", "server": "198.51.100.20", "server_port": 1080, "detour": "拦截"}
+  ]
+}`
+	nodes := ParseSubscriptionContentWithOptions(doc, true)
+	if len(nodes) != 3 {
+		t.Fatalf("expected 3 nodes (wg-direct, outer, inner), got %d: %+v", len(nodes), nodes)
+	}
+	if nodes[0].Name != "wg-direct" || nodes[0].DialerProxyName != "" || nodes[0].DialerProxyIndex != nil {
+		t.Fatalf("unexpected wg-direct node: %+v", nodes[0])
+	}
+	if nodes[1].Name != "outer" || nodes[1].DialerProxyName != "" || nodes[1].DialerProxyIndex != nil {
+		t.Fatalf("unexpected outer node: %+v", nodes[1])
+	}
+	if nodes[2].Name != "inner" || nodes[2].DialerProxyIndex == nil || *nodes[2].DialerProxyIndex != 1 {
+		t.Fatalf("expected inner detour index 1 (outer), got %+v", nodes[2])
+	}
+
+	omittedToDirect := `{
+  "outbounds": [
+    {"type": "direct", "tag": "直连"},
+    {"type": "shadowsocks", "tag": "bad-omitted", "method": "aes-128-gcm", "password": "pw", "detour": "直连"}
+  ]
+}`
+	if got := ParseSubscriptionContentWithOptions(omittedToDirect, true); len(got) != 0 {
+		t.Fatalf("omitted-address node targeting named direct outbound must be rejected, got %+v", got)
+	}
+	if !IsRejectedOnlySingBoxJSON(omittedToDirect) {
+		t.Fatal("expected IsRejectedOnlySingBoxJSON to report omitted-address direct detour as rejected")
+	}
+}
+
+func TestFetchSubscriptionViaExplicitExternalProxyURL(t *testing.T) {
+	var proxyHit atomic.Bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit.Store(true)
+		w.Header().Set("Content-Type", "text/yaml")
+		_, _ = w.Write([]byte("proxies:\n  - {name: ViaProxy, type: ss, server: 198.51.100.1, port: 8388, cipher: aes-128-gcm, password: secret}\n"))
+	}))
+	defer proxySrv.Close()
+
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := FetchSubscriptionForGroupViaProxy(
+		context.Background(),
+		"http://sub.example.invalid/clash.yaml",
+		http.ProxyURL(proxyURL),
+		"",
+		false,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("FetchSubscriptionForGroupViaProxy: %v", err)
+	}
+	if !proxyHit.Load() || len(res.Proxies) != 1 || res.Proxies[0].Name != "ViaProxy" {
+		t.Fatalf("unexpected proxy fetch result: proxyHit=%v proxies=%+v", proxyHit.Load(), res.Proxies)
+	}
+}
+
+func TestSubscriptionRedirectAndProviderUseDestinationProxy(t *testing.T) {
+	var localHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits.Add(1)
+		_, _ = w.Write([]byte("proxy-providers:\n  source: {type: http, url: http://provider.invalid/data}\nproxy-groups:\n  - {name: Main, type: select, use: [source]}\n"))
+	}))
+	defer target.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "sub.invalid":
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		case "provider.invalid":
+			_, _ = w.Write([]byte("proxies:\n  - {name: local-test, type: socks5, server: 192.0.2.7, port: 1080}\n"))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer proxy.Close()
+	endpoint, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := func(req *http.Request) (*url.URL, error) {
+		if req.URL.Hostname() == "127.0.0.1" {
+			return nil, nil
+		}
+		return endpoint, nil
+	}
+	fetched, err := FetchSubscriptionForGroupViaProxy(t.Context(), "http://sub.invalid", route, "", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := subscription.ParseFullConfig(fetched.RawBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscription.FetchProviders(t.Context(), bundle, route, "")
+	if localHits.Load() != 1 || len(bundle.Proxies) != 1 || len(bundle.ProviderFetchFailures) != 0 {
+		t.Fatalf("redirect hits=%d, provider nodes=%d", localHits.Load(), len(bundle.Proxies))
 	}
 }

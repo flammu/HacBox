@@ -523,7 +523,11 @@ pub fn build_deb_install_script(
            write_res false 'Timed out waiting for HacBox to exit before .deb installation'\n\
            exit 1\n\
          fi\n\
-         if pkexec /bin/sh -c 'apt-get install -y -- \"$1\" && if systemctl is-active --quiet hacbox-core.service 2>/dev/null; then systemctl restart hacbox-core.service; fi' _ \"$PKG\" >>\"$LOG\" 2>&1; then\n\
+         if pkexec /bin/sh -c 'apt-get install -y -- \"$1\" && if [ -f /etc/systemd/system/hacbox-core.service ] && grep -Fq \"ExecStart=\\\"/usr/local/libexec/hacbox/hacbox-core\\\" --service\" /etc/systemd/system/hacbox-core.service; then \
+         install -m 0755 /usr/lib/hacbox/resources/bin/hacbox-core /usr/local/libexec/hacbox/hacbox-core.new && mv -f /usr/local/libexec/hacbox/hacbox-core.new /usr/local/libexec/hacbox/hacbox-core && \
+         install -d -m 0755 /etc/systemd/system/hacbox-core.service.d && \
+         printf \"%s\\n\" \"[Service]\" \"Type=notify\" \"StateDirectory=hacbox-dns\" \"StateDirectoryMode=0700\" \"ReadWritePaths=-/etc/resolv.conf\" > /etc/systemd/system/hacbox-core.service.d/20-hacbox-dns.conf && \
+         systemctl daemon-reload && systemctl try-restart hacbox-core.service; fi' _ \"$PKG\" >>\"$LOG\" 2>&1; then\n\
            rm -f \"$PKG\" || true\n\
            write_res true ''\n\
          else\n\
@@ -626,6 +630,17 @@ mod tests {
         assert!(deb_script.contains("PID=4242"));
         assert!(deb_script.contains("last-apply-result.json"));
         assert!(deb_script.contains("hacbox-core.service"));
+        assert!(deb_script.contains("install -m 0755 /usr/lib/hacbox/resources/bin/hacbox-core"));
+        assert!(deb_script.contains("mv -f /usr/local/libexec/hacbox/hacbox-core.new"));
+        assert!(
+            deb_script.contains("if [ -f /etc/systemd/system/hacbox-core.service ] && grep -Fq")
+        );
+        assert!(deb_script.contains("Type=notify"));
+        assert!(deb_script.contains("StateDirectory=hacbox-dns"));
+        assert!(
+            deb_script
+                .contains("systemctl daemon-reload && systemctl try-restart hacbox-core.service")
+        );
         assert!(deb_script.contains("pkexec"));
 
         let app_script = build_appimage_swap_script_with_result(

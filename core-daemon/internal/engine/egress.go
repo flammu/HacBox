@@ -24,17 +24,25 @@ type egressEndpoint struct {
 	parser func(body []byte, isDirect bool, ts int64) *model.EgressIpInfo
 }
 
+const (
+	defaultStage1Timeout        = 2400 * time.Millisecond
+	defaultFallbackStageTimeout = 2500 * time.Millisecond
+)
+
 var (
 	leadingAsnRe  = regexp.MustCompile(`(?i)^AS\d+\s+`)
-	scoreNumberRe = regexp.MustCompile(`(\d+(?:\.\d+)?)`)
+	scoreNumberRe = regexp.MustCompile(`^(\d+(?:\.\d+)?)(%?)(?:\s|$)`)
 
-	primaryEgressEndpoints = []egressEndpoint{
-		{id: "ip-api.com", url: "http://ip-api.com/json/?fields=status,countryCode,country,city,isp,org,as,asname,mobile,proxy,hosting,query", parser: parseIpApiCom},
+	scoredEgressEndpoints = []egressEndpoint{
 		{id: "ipquery.io", url: "https://api.ipquery.io/?format=json", parser: parseIpQuery},
+		{id: "my.ippure.com", url: "https://my.ippure.com/v1/info", parser: parseIpPure},
+	}
+	fallbackRichEgressEndpoints = []egressEndpoint{
+		{id: "ip-api.com", url: "http://ip-api.com/json/?fields=status,countryCode,country,city,isp,org,as,asname,mobile,proxy,hosting,query", parser: parseIpApiCom},
 		{id: "iplocate.io", url: "https://iplocate.io/api/lookup", parser: parseIpLocate},
 		{id: "ipapi.is", url: "https://api.ipapi.is/", parser: parseIpApiIs},
 	}
-	fallbackEgressEndpoints = []egressEndpoint{
+	fallbackBasicEgressEndpoints = []egressEndpoint{
 		{id: "ipwho.is", url: "https://ipwho.is/", parser: parseIpWhoIs},
 		{id: "ip.sb", url: "https://api.ip.sb/geoip", parser: parseIpSb},
 		{id: "ipinfo.io", url: "https://ipinfo.io/json", parser: parseIpInfo},
@@ -63,60 +71,200 @@ func InspectEgressIP(ctx context.Context, proxyPort int, proxyDialer N.Dialer) (
 	}
 	defer tr.CloseIdleConnections()
 
-	if info := raceEgressEndpoints(ctx, client, primaryEgressEndpoints, isDirect); info != nil {
+	return inspectEgressWithEndpoints(
+		ctx,
+		client,
+		isDirect,
+		scoredEgressEndpoints,
+		fallbackRichEgressEndpoints,
+		fallbackBasicEgressEndpoints,
+		defaultStage1Timeout,
+	)
+}
+
+func inspectEgressWithEndpoints(
+	ctx context.Context,
+	client *http.Client,
+	isDirect bool,
+	scored, rich, basic []egressEndpoint,
+	stage1Timeout time.Duration,
+) (*model.EgressIpInfo, error) {
+	if stage1Timeout <= 0 {
+		stage1Timeout = defaultStage1Timeout
+	}
+	winner, backup := raceScoredEgressEndpoints(ctx, client, scored, isDirect, stage1Timeout)
+	if winner != nil {
+		return winner, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if backup != nil && backup.Quality != "" && backup.Quality != "UNKNOWN" {
+		return backup, nil
+	}
+	if info := raceEgressEndpoints(ctx, client, rich, isDirect, defaultFallbackStageTimeout); info != nil {
 		return info, nil
 	}
-	if info := raceEgressEndpoints(ctx, client, fallbackEgressEndpoints, isDirect); info != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if backup != nil {
+		return backup, nil
+	}
+	if info := raceEgressEndpoints(ctx, client, basic, isDirect, defaultFallbackStageTimeout); info != nil {
 		return info, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return nil, fmt.Errorf("failed to inspect egress IP from all providers")
 }
 
-func raceEgressEndpoints(ctx context.Context, client *http.Client, endpoints []egressEndpoint, isDirect bool) *model.EgressIpInfo {
-	raceCtx, cancel := context.WithTimeout(ctx, 6200*time.Millisecond)
+func fetchEgressEndpoint(ctx context.Context, client *http.Client, ep egressEndpoint, isDirect bool) *model.EgressIpInfo {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.url, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "HacBox/0.2.4")
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode != 200 {
+		return nil
+	}
+	info := ep.parser(raw, isDirect, time.Now().UnixMilli())
+	if info != nil && info.IP != "" {
+		info.Source = ep.id
+		return info
+	}
+	return nil
+}
+
+func raceScoredEgressEndpoints(
+	ctx context.Context,
+	client *http.Client,
+	endpoints []egressEndpoint,
+	isDirect bool,
+	timeout time.Duration,
+) (winner, backup *model.EgressIpInfo) {
+	if len(endpoints) == 0 {
+		return nil, nil
+	}
+	raceCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ch := make(chan *model.EgressIpInfo, len(endpoints))
 	for _, ep := range endpoints {
 		go func(e egressEndpoint) {
-			req, err := http.NewRequestWithContext(raceCtx, http.MethodGet, e.url, nil)
-			if err != nil {
-				ch <- nil
-				return
-			}
-			req.Header.Set("User-Agent", "HacBox/0.2.4")
-			req.Header.Set("Accept", "application/json")
-			resp, err := client.Do(req)
-			if err != nil {
-				ch <- nil
-				return
-			}
-			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-			_ = resp.Body.Close()
-			if readErr != nil || resp.StatusCode != 200 {
-				ch <- nil
-				return
-			}
-			info := e.parser(raw, isDirect, time.Now().UnixMilli())
-			if info != nil && info.IP != "" {
-				info.Source = e.id
-			}
-			ch <- info
+			ch <- fetchEgressEndpoint(raceCtx, client, e, isDirect)
 		}(ep)
 	}
 
-	for i := 0; i < len(endpoints); i++ {
+	for range endpoints {
 		select {
-		case res := <-ch:
-			if res != nil && res.IP != "" {
-				cancel()
-				return res
+		case v := <-ch:
+			if v == nil || v.IP == "" {
+				continue
+			}
+			if v.Source != "ipapi.is" && v.AbuserScore != nil && v.Quality != "" && v.Quality != "UNKNOWN" {
+				return v, nil
+			}
+			if backup == nil || ((backup.Quality == "" || backup.Quality == "UNKNOWN") && v.Quality != "" && v.Quality != "UNKNOWN") {
+				backup = v
+			}
+		case <-raceCtx.Done():
+			return nil, backup
+		}
+	}
+	return nil, backup
+}
+
+func raceEgressEndpoints(
+	ctx context.Context,
+	client *http.Client,
+	endpoints []egressEndpoint,
+	isDirect bool,
+	timeout time.Duration,
+) *model.EgressIpInfo {
+	if len(endpoints) == 0 {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = defaultFallbackStageTimeout
+	}
+	raceCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ch := make(chan *model.EgressIpInfo, len(endpoints))
+	for _, ep := range endpoints {
+		go func(e egressEndpoint) {
+			ch <- fetchEgressEndpoint(raceCtx, client, e, isDirect)
+		}(ep)
+	}
+
+	for range endpoints {
+		select {
+		case v := <-ch:
+			if v != nil && v.IP != "" {
+				return v
 			}
 		case <-raceCtx.Done():
 			return nil
 		}
 	}
 	return nil
+}
+
+func parseIpPure(raw []byte, isDirect bool, ts int64) *model.EgressIpInfo {
+	var v struct {
+		IP, CountryCode, Country, City, AsOrganization string
+		ASN                                            int
+		IsResidential                                  *bool
+		IsDataCenter                                   bool
+		FraudScore                                     any
+	}
+	if json.Unmarshal(raw, &v) != nil || v.IP == "" {
+		return nil
+	}
+	info := &model.EgressIpInfo{
+		IP: v.IP, CountryCode: strings.ToUpper(v.CountryCode), Country: v.Country,
+		City: v.City, Org: cleanOrgName(v.AsOrganization), IpType: "UNKNOWN",
+		IsDirect: isDirect, CheckedAtMs: ts,
+	}
+	if v.ASN > 0 {
+		info.ASN = fmt.Sprintf("AS%d", v.ASN)
+	}
+	if v.IsResidential != nil && *v.IsResidential {
+		info.IpType = "RESIDENTIAL"
+	} else if v.IsDataCenter || v.IsResidential != nil {
+		info.IpType = "DATACENTER"
+	}
+	if score, err := strconv.ParseFloat(fmtStr(v.FraudScore), 64); err == nil && score >= 0 && score <= 100 {
+		info.AbuserScore = &score
+	}
+	info.Quality = fraudQuality(info.IpType, info.AbuserScore, false, false)
+	return info
+}
+
+// ipquery.io and IPPure use fraud points (0–100). Keep these thresholds
+// aligned with EgressIpInspector.evaluateFraudScoreQuality on Android.
+func fraudQuality(ipType string, score *float64, proxy, tor bool) string {
+	switch {
+	case tor || score != nil && *score >= 60:
+		return "RISKY"
+	case proxy || score != nil && *score > 30:
+		return "MODERATE"
+	case (ipType == "RESIDENTIAL" || ipType == "MOBILE" || ipType == "EDUCATION" || ipType == "BUSINESS") && (score == nil || *score <= 10):
+		return "CLEAN"
+	case score == nil && ipType == "UNKNOWN":
+		return "UNKNOWN"
+	default:
+		return "GOOD"
+	}
 }
 
 func parseIpApiCom(raw []byte, isDirect bool, ts int64) *model.EgressIpInfo {
@@ -184,25 +332,14 @@ func parseIpQuery(raw []byte, isDirect bool, ts int64) *model.EgressIpInfo {
 	} else if isDC {
 		ipType = "DATACENTER"
 	}
-	var scorePtr *float64
-	quality := "CLEAN"
-	if s := fmtStr(risk["risk_score"]); s != "" {
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			scorePtr = &f
-			switch {
-			case f <= 15:
-				quality = "CLEAN"
-			case f <= 35:
-				quality = "GOOD"
-			case f <= 65:
-				quality = "MODERATE"
-			default:
-				quality = "RISKY"
-			}
-		}
-	} else if isProxy {
-		quality = "MODERATE"
+	if risk == nil {
+		ipType = "UNKNOWN"
 	}
+	var scorePtr *float64
+	if f, err := strconv.ParseFloat(fmtStr(risk["risk_score"]), 64); err == nil && f >= 0 && f <= 100 {
+		scorePtr = &f
+	}
+	quality := fraudQuality(ipType, scorePtr, isProxy, fmtBool(risk["is_tor"]))
 	return &model.EgressIpInfo{
 		IP:           ip,
 		CountryCode:  strings.ToUpper(fmtStr(loc["country_code"])),
@@ -256,6 +393,22 @@ func parseIpLocate(raw []byte, isDirect bool, ts int64) *model.EgressIpInfo {
 	}
 }
 
+// ipapi.is usually supplies a fraction followed by a label, e.g. 0.0012 (Very Low).
+func abuserPoints(raw string) *float64 {
+	match := scoreNumberRe.FindStringSubmatch(raw)
+	if match == nil {
+		return nil
+	}
+	f, err := strconv.ParseFloat(match[1], 64)
+	if err != nil || f > 100 {
+		return nil
+	}
+	if match[2] == "" && f <= 1 {
+		f *= 100
+	}
+	return &f
+}
+
 func parseIpApiIs(raw []byte, isDirect bool, ts int64) *model.EgressIpInfo {
 	var m map[string]any
 	if json.Unmarshal(raw, &m) != nil {
@@ -275,32 +428,20 @@ func parseIpApiIs(raw []byte, isDirect bool, ts int64) *model.EgressIpInfo {
 		ipType = "DATACENTER"
 	}
 	isProxy := fmtBool(m["is_vpn"]) || fmtBool(m["is_proxy"]) || fmtBool(m["is_tor"])
-	var scorePtr *float64
-	quality := "CLEAN"
-	if s := firstStr(fmtStr(compObj["abuser_score"]), fmtStr(asnObj["abuser_score"])); s != "" {
-		if match := scoreNumberRe.FindStringSubmatch(s); len(match) == 2 {
-			if f, err := strconv.ParseFloat(match[1], 64); err == nil {
-				pct := f
-				if pct <= 1.0 {
-					pct *= 100
-				}
-				scorePtr = &pct
-				switch {
-				case pct <= 1.5:
-					quality = "CLEAN"
-				case pct <= 5.0:
-					quality = "GOOD"
-				case pct <= 20.0:
-					quality = "MODERATE"
-				default:
-					quality = "RISKY"
-				}
-			}
-		}
-	} else if fmtBool(m["is_abuser"]) {
+	scorePtr := abuserPoints(fmtStr(compObj["abuser_score"]))
+	if scorePtr == nil {
+		scorePtr = abuserPoints(fmtStr(asnObj["abuser_score"]))
+	}
+	// Match Android's evaluateQuality. An abuser ratio is not a fraud score.
+	nonHosting := ipType != "DATACENTER" && ipType != "UNKNOWN"
+	quality := "MODERATE"
+	switch {
+	case fmtBool(m["is_abuser"]) || fmtBool(m["is_tor"]) || scorePtr != nil && *scorePtr >= 5:
 		quality = "RISKY"
-	} else if isProxy {
-		quality = "MODERATE"
+	case !isProxy && nonHosting && !fmtBool(m["is_datacenter"]) && (scorePtr == nil || *scorePtr <= 0.5):
+		quality = "CLEAN"
+	case !isProxy && (scorePtr == nil || *scorePtr <= 1 || nonHosting && *scorePtr <= 2):
+		quality = "GOOD"
 	}
 	asnStr := fmtStr(asnObj["asn"])
 	if asnStr != "" && !strings.HasPrefix(strings.ToUpper(asnStr), "AS") {

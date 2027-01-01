@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,6 +13,8 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -68,6 +71,7 @@ import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.prismPressable
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
@@ -79,6 +83,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RuleSetsScreen(
     customRuleSetsFlow: Flow<List<CustomRuleSetEntity>>,
@@ -165,6 +170,7 @@ fun RuleSetsScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
 
     Box(
         modifier = Modifier
@@ -181,12 +187,13 @@ fun RuleSetsScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
-                    bottom = navBarBottom + 32.dp,
+                    bottom = 28.dp,
                 ),
             ) {
                 // Section 1: Installed (Bundled + Custom) - virtualized card slices

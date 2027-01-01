@@ -125,7 +125,7 @@ func (s *Server) openEndpointWithMode(path string, service bool) (net.Listener, 
 // Publish a complete, owner-only record readable by the desktop user who owns dataDir.
 func publishEndpoint(path string, raw []byte) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".endpoint-*")
+	f, err := userfile.CreateEndpointTemp(dir)
 	if err != nil {
 		return err
 	}

@@ -137,7 +137,11 @@ func (s *Server) agentRequest(ep *agentEndpoint, method string, raw json.RawMess
 	}
 	var p agentParams
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	if need != agent.Read {
+	if strings.HasPrefix(method, "agent/smart/") {
+		if !agentmcp.ValidSmartParams(method, raw) {
+			return nil, &RPCError{Code: -32602, Message: "invalid parameters"}
+		}
+	} else if need != agent.Read {
 		// A misspelled preview flag must never turn into a real mutation.
 		if !validAgentWrite(method, raw) {
 			return nil, &RPCError{Code: -32602, Message: "invalid parameters"}
@@ -216,7 +220,7 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 			})
 		}
 		return agentPage(raw, out), nil
-	case "agent/diag/httpProbe", "agent/diag/egress", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping":
+	case "agent/diag/httpProbe", "agent/diag/egress", "agent/diag/bandwidth", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping":
 		return s.agentDiagnostics(method, raw)
 	case "agent/ping":
 		return map[string]any{"pong": true, "protocolVersion": 1, "permission": scope}, nil
@@ -227,7 +231,27 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 	case "agent/diag/logs":
 		return agent.RedactLogs(s.engine.LogHub().Recent(), raw)
 	case "agent/diag/connections":
+		var q struct {
+			Route string `json:"route"`
+		}
+		if len(raw) > 0 && json.Unmarshal(raw, &q) != nil {
+			return nil, agent.ErrInvalid
+		}
+		routeFilter := strings.ToLower(strings.TrimSpace(q.Route))
+		if routeFilter != "" && routeFilter != "all" && routeFilter != "proxy" && routeFilter != "direct" {
+			return nil, agent.ErrInvalid
+		}
 		items := s.engine.Connections()
+		if routeFilter == "proxy" || routeFilter == "direct" {
+			wantDirect := routeFilter == "direct"
+			filtered := make([]model.ActiveConnection, 0, len(items))
+			for _, item := range items {
+				if item.IsDirect == wantDirect {
+					filtered = append(filtered, item)
+				}
+			}
+			items = filtered
+		}
 		if limit <= 0 || limit > 200 {
 			limit = 200
 		}
@@ -260,17 +284,27 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 	}
 	var built *config.RuntimeBuildOutput
 	switch method {
-	case "agent/status":
+	case "agent/smart/get", "agent/status":
 		s.opMu.Lock()
 		// Agent status does not expose service installation privileges.
 		snap.Status = s.statusWithPrivilege(snap.Settings, s.stateRev.Load(), model.PrivilegeStatus{})
 		s.opMu.Unlock()
+		if snap.Settings.SmartMode.Active && snap.Status.State == model.StateRunning {
+			snap.RuntimeGroups = s.engine.OutboundGroups()
+		}
+		if method == "agent/smart/get" {
+			var q struct{ GroupID int64 }
+			if json.Unmarshal(raw, &q) != nil {
+				return nil, agent.ErrInvalid
+			}
+			return agent.SmartView(snap, q.GroupID)
+		}
 		return s.agentStatus(snap, scope), nil
 	case "agent/route/explain":
 		built, _, _ = s.previewBuilder().buildCandidate(source, snap.Settings, snap.Settings.OverrideJson)
 		fallthrough
 	case "agent/policy/list":
-		snap.RuntimeGroups = s.engine.OutboundGroups()
+		snap.RuntimeGroups = s.filteredRuntimeGroups(s.engine.OutboundGroups(), snap.Profiles)
 	}
 	v, err := agent.ReadView(method, raw, snap, built)
 	if errors.Is(err, agent.ErrAmbiguous) {
@@ -296,6 +330,8 @@ type agentSnapshot struct {
 	Override *string      `json:"override,omitempty"`
 	Graph    bool         `json:"graph,omitempty"`
 
+	Smart *agentSmartSnapshot `json:"smart,omitempty"`
+
 	Backup  store.AgentBackup          `json:"backup"`
 	Files   []engine.RuleSetFileBackup `json:"files,omitempty"`
 	Entries []model.RuleSetEntry       `json:"entries,omitempty"`
@@ -303,7 +339,7 @@ type agentSnapshot struct {
 
 func snapshotField(key string) bool {
 	switch key {
-	case "outboundMode", "selectedProfileId", "selectedGroupId", "lastProfileByGroup", "activeRoutingProfileId", "perAppEntries", "perAppBypassEntries", "perAppProxyEntries", "winBridgeEntries":
+	case "smartMode", "outboundMode", "selectedProfileId", "selectedGroupId", "lastProfileByGroup", "activeRoutingProfileId", "perAppEntries", "perAppBypassEntries", "perAppProxyEntries", "winBridgeEntries":
 		return true
 	}
 	return agent.AllowedSetting(key)
@@ -338,7 +374,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	}
 	history := s.history()
 	remote := ep != nil && ep.remote != nil
-	runtimeOnly := method == "agent/tailscale/exitNodeSet" || strings.HasPrefix(method, "agent/core/") || method == "agent/diag/closeAll" || method == "agent/diag/closeConnection" || method == "agent/nodes/test" || method == "agent/policy/test"
+	runtimeOnly := method == "agent/smart/probe" || method == "agent/smart/reset" || method == "agent/tailscale/exitNodeSet" || strings.HasPrefix(method, "agent/core/") || method == "agent/diag/closeAll" || method == "agent/diag/closeConnection" || method == "agent/nodes/test" || method == "agent/policy/test"
 	ruleset := strings.HasPrefix(method, "agent/ruleset/")
 	sub := strings.HasPrefix(method, "agent/subscription/")
 	dry := p.DryRun || method == "agent/routing/dryRun"
@@ -582,13 +618,29 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		if !s.agentActive(ep) {
 			return false, agent.ErrDenied
 		}
+		var smart *agentSmartSnapshot
+		var smartBefore model.AppSettings
+		if method == "agent/smart/set" || method == "agent/smart/select" || restore.Smart != nil {
+			var groupID int64
+			if restore.Smart != nil {
+				groupID = restore.Smart.GroupID
+			} else if method == "agent/smart/set" {
+				groupID = p.GroupID
+			}
+			smartBefore = view.Settings()
+			fields, err := smartSettingsFields(smartBefore, groupID)
+			if err != nil {
+				return false, err
+			}
+			smart = &agentSmartSnapshot{GroupID: groupID, Before: fields}
+		}
 		var backup store.AgentBackup
 		var oldOverride *string
 		if method == "agent/override/set" || restore.Override != nil {
 			raw := view.Settings().OverrideJson
 			oldOverride = &raw
 		}
-		if !dry && !ruleset && oldOverride == nil {
+		if !dry && !ruleset && oldOverride == nil && smart == nil {
 			var err error
 			backup, err = view.AgentBackup(snapshotField, sub || graph)
 			if err != nil {
@@ -602,6 +654,10 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			}
 		}
 		switch {
+		case restore.Smart != nil:
+			if err := restore.Smart.restore(view); err != nil {
+				return false, err
+			}
 		case method == "agent/rollback/apply":
 			if !ruleset && restore.Override == nil {
 				if restore.Graph && restore.Action.Scope == "control" {
@@ -698,15 +754,26 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			}
 			result["warnings"] = warnings
 		}
+		if smart != nil {
+			next := view.Settings()
+			reload = smartRuntimeChanged(smartBefore, next)
+			if !dry {
+				if err := smart.capture(next); err != nil {
+					return false, err
+				}
+			}
+			result["wouldReload"] = reload && s.engine.IsRunning()
+			result["requiresReload"] = result["wouldReload"]
+		}
 		allowEmpty := method == "agent/rollback/apply" || ruleset || graph
 		// A pending file may be the missing dependency. Check the candidate
 		// against the staged files below before committing the store.
-		if len(pending) == 0 || dry {
+		if (smart == nil || reload) && (len(pending) == 0 || dry) {
 			if err := s.agentCheck(view, allowEmpty); err != nil {
 				return false, err
 			}
 		}
-		if !s.manageSysProxyInCore() {
+		if reload && !s.manageSysProxyInCore() {
 			// The real commit already holds opMu.
 			if dry {
 				s.opMu.Lock()
@@ -721,7 +788,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		}
 		if s.engine.IsRunning() {
 			hot = s.agentHotSelection(view, method, p)
-			if remote && hot == nil && !dry && len(pending) == 0 {
+			if reload && remote && hot == nil && !dry && len(pending) == 0 {
 				if _, _, _, err := s.buildAndCheckStagedRuntimeLocked(action.Summary, view); err != nil {
 					return false, agent.ErrConfig
 				}
@@ -736,7 +803,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		if trafficRemap != nil {
 			remapAgentTraffic(trafficRemap, backup.Subscriptions.Profiles, view.Profiles())
 		}
-		if err := history.Save(action.ID, agentSnapshot{Override: oldOverride, Graph: graph, Action: action, Backup: backup, Files: backups, Entries: entries}); err != nil {
+		if err := history.Save(action.ID, agentSnapshot{Smart: smart, Override: oldOverride, Graph: graph, Action: action, Backup: backup, Files: backups, Entries: entries}); err != nil {
 			return false, err
 		}
 		saved = true
@@ -789,6 +856,11 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	} else {
 		s.opMu.Lock()
 		err = s.commitStagedLocked(action.Summary, mutate, stagedOptions{endpoint: ep, trafficRemap: trafficRemap, restoreFiles: restoreFiles})
+		if errors.Is(err, errSmartUnchanged) {
+			// Skip publishing the staged store, but keep an audit receipt.
+			action.CanUndo, action.SnapshotID = false, ""
+			err = nil
+		}
 		committed := err == nil
 		if committed {
 			// Store mutation is already durable on disk; never let deferred cleanup delete its undo snapshot.
@@ -803,12 +875,16 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 					result["wouldReload"] = false
 					result["requiresReload"] = false
 				} else if remote {
-					s.deferRemoteOperationLocked(ep, "", result)
+					s.deferRemoteOperationLocked(ep, "", restoreFiles != nil, result)
 				} else if reload {
-					err = s.reloadCoreIfRunningLocked()
+					if restoreFiles != nil {
+						err = s.reloadCoreIfRunningLocked()
+					} else {
+						_, err = s.reloadCoreIfRunningIfChangedLocked()
+					}
 				}
 			} else if remote && reload {
-				s.deferRemoteOperationLocked(ep, "", result)
+				s.deferRemoteOperationLocked(ep, "", restoreFiles != nil, result)
 			}
 		}
 		if err != nil && !committed && restoreFiles != nil {
@@ -861,7 +937,7 @@ func (s *Server) checkAgentDesktopLocked(method string, next *store.Store) error
 			return nil
 		}
 	default:
-		if s.state != model.StateRunning || (!s.activeSysProxy && !st.SystemProxyEnabled) || s.canPreserveSysProxyOnReloadLocked(next, st) {
+		if s.state != model.StateRunning || (!s.activeSysProxy && !st.SystemProxyEnabled) || s.canPreserveSysProxyOnReloadLocked(st) {
 			return nil
 		}
 	}
@@ -956,6 +1032,24 @@ func (s *Server) probeOnce(key [3]string, run func() error) error {
 var errProbeBusy = errors.New("latency test already running")
 
 func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentParams, ids []int64, result map[string]any, dry bool) error {
+	if method == "agent/smart/probe" || method == "agent/smart/reset" {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		if !s.agentActive(ep) {
+			return agent.ErrDenied
+		}
+		if !s.engine.IsRunning() {
+			return errAgentCoreStopped
+		}
+		st := s.store.Settings()
+		if st.SmartMode.ForGroup(st.SelectedGroupId, st.PolicyGroupsEnabled) == nil || strings.EqualFold(st.OutboundMode, "DIRECT") || !s.engine.SmartRunning() {
+			return errors.New("smart: inactive")
+		}
+		if dry {
+			return nil
+		}
+		return s.engine.SmartAction(method == "agent/smart/reset")
+	}
 	if method == "agent/core/start" && !dry {
 		return s.startCoreChecked(func() error {
 			if !s.agentActive(ep) {
@@ -1017,7 +1111,7 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		return nil
 	}
 	if ep != nil && ep.remote != nil && (method == "agent/core/stop" || method == "agent/core/reload") {
-		s.deferRemoteOperationLocked(ep, method, result)
+		s.deferRemoteOperationLocked(ep, method, method == "agent/core/reload", result)
 		return nil
 	}
 	switch method {
@@ -1055,7 +1149,7 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		if method == "agent/nodes/test" {
 			result["nodes"] = agentPage(nil, agent.RedactNodes(snap, p.Group, ""))
 		} else {
-			snap.RuntimeGroups = s.engine.OutboundGroups()
+			snap.RuntimeGroups = s.filteredRuntimeGroups(s.engine.OutboundGroups(), snap.Profiles)
 			result["groups"] = agentPage(nil, agent.RedactPolicy(snap))
 		}
 	default:

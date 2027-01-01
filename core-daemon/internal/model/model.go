@@ -2,9 +2,11 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/controller"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 )
 
 type ProxyProtocol string
@@ -242,6 +244,9 @@ type RoutingRule struct {
 	Domains            string `json:"domains"`
 	DomainSuffixes     string `json:"domainSuffixes"`
 	DomainKeywords     string `json:"domainKeywords"`
+	SourceIpCidrs      string `json:"sourceIpCidrs,omitempty"`
+	Protocols          string `json:"protocols,omitempty"`
+	Invert             bool   `json:"invert,omitempty"`
 	DomainRegexes      string `json:"domainRegexes,omitempty"`
 	IpCidrs            string `json:"ipCidrs"`
 	RuleSets           string `json:"ruleSets"`
@@ -363,9 +368,11 @@ func (a *AgentControl) UnmarshalJSON(data []byte) error {
 }
 
 type AppSettings struct {
-	AgentControl AgentControl `json:"agentControl,omitempty"`
+	SmartMode    topology.SmartCompileConfig `json:"smartMode"`
+	AgentControl AgentControl                `json:"agentControl,omitempty"`
 
 	OutboundMode            string          `json:"outboundMode"` // RULE | GLOBAL | DIRECT
+	CoreLogLevel            string          `json:"coreLogLevel"` // disabled | error | warn | info | debug
 	SystemProxyEnabled      bool            `json:"systemProxyEnabled"`
 	TunEnabled              bool            `json:"tunEnabled"`
 	WinBridgeEnabled        bool            `json:"winBridgeEnabled"` // Native per-app transparent proxy without TUN
@@ -414,6 +421,7 @@ type AppSettings struct {
 	LastProfileByGroup      map[int64]int64 `json:"lastProfileByGroup,omitempty"`
 	ProxyGridColumns        int             `json:"proxyGridColumns"`
 	ProxySortMode           string          `json:"proxySortMode"` // DEFAULT | LATENCY_ASC | NAME_ASC
+	HideTimeoutNodes        bool            `json:"hideTimeoutNodes"`
 	PolicyGroupsEnabled     bool            `json:"policyGroupsEnabled"`
 	ProxyViewMode           string          `json:"proxyViewMode"`
 	StripGroupEmojis        bool            `json:"stripGroupEmojis"`       // default true (UI display only)
@@ -506,10 +514,29 @@ func DefaultTunMTU() int {
 	return 9000
 }
 
+// NormalizeCoreLogLevel canonicalizes user/persisted core log level values.
+// Accepted canonical values: "disabled", "error", "warn", "info", "debug".
+// Legacy aliases: "warning" -> "warn", "silent"/"none"/"off" -> "disabled", unknown/empty -> "info".
+func NormalizeCoreLogLevel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "disabled", "silent", "none", "off":
+		return "disabled"
+	case "error":
+		return "error"
+	case "warn", "warning":
+		return "warn"
+	case "debug":
+		return "debug"
+	default:
+		return "info"
+	}
+}
+
 func DefaultAppSettings() AppSettings {
 	return AppSettings{
 		AgentControl:           DefaultAgentControl(),
 		OutboundMode:           "RULE",
+		CoreLogLevel:           "info",
 		SystemProxyEnabled:     true,
 		TunEnabled:             false,
 		MixedPort:              2080,
@@ -554,6 +581,7 @@ func DefaultAppSettings() AppSettings {
 		ActiveRoutingProfileID: DefaultRoutingProfileID,
 		ProxyGridColumns:       3,
 		ProxySortMode:          "DEFAULT",
+		SmartMode:              topology.DefaultSmartConfig(),
 		PolicyGroupsEnabled:    false,
 		ProxyViewMode:          "NODES",
 		StripGroupEmojis:       true,
@@ -636,19 +664,28 @@ type CoreStatsSnapshot struct {
 }
 
 type ActiveConnection struct {
-	ID          string `json:"id"`
-	Network     string `json:"network"`
-	Source      string `json:"source"`
-	Destination string `json:"destination"`
-	Domain      string `json:"domain"`
-	Protocol    string `json:"protocol"`
-	Outbound    string `json:"outbound"`
-	Rule        string `json:"rule"`
-	Process     string `json:"process"`
-	ProcessName string `json:"processName"`
-	StartTimeMs int64  `json:"startTimeMs"`
-	Upload      int64  `json:"upload"`
-	Download    int64  `json:"download"`
+	ID                string   `json:"id"`
+	Network           string   `json:"network"`
+	Source            string   `json:"source"`
+	Destination       string   `json:"destination"`
+	Domain            string   `json:"domain"`
+	Protocol          string   `json:"protocol"`
+	LabelsResolved    bool     `json:"labelsResolved,omitempty"`
+	IsDirect          bool     `json:"isDirect"`
+	Outbound          string   `json:"outbound"`
+	Rule              string   `json:"rule"`
+	Process           string   `json:"process"`
+	ProcessName       string   `json:"processName"`
+	StartTimeMs       int64    `json:"startTimeMs"`
+	Upload            int64    `json:"upload"`
+	Download          int64    `json:"download"`
+	Inbound           string   `json:"inbound,omitempty"`
+	Chains            []string `json:"chains,omitempty"`
+	OutboundType      string   `json:"outboundType,omitempty"`
+	OriginDestination string   `json:"originDestination,omitempty"`
+	FakeIP            bool     `json:"fakeIp,omitempty"`
+	UID               int32    `json:"uid"`
+	PID               uint32   `json:"pid,omitempty"`
 }
 
 type AppTrafficDelta struct {
@@ -698,8 +735,10 @@ type AppTrafficRankItem struct {
 }
 
 type NodeTrafficTotal struct {
-	TxBytes int64 `json:"txBytes"`
-	RxBytes int64 `json:"rxBytes"`
+	TxBytes     int64  `json:"txBytes"`
+	RxBytes     int64  `json:"rxBytes"`
+	ProfileName string `json:"profileName,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
 }
 
 type TrafficStatsResponse struct {

@@ -158,10 +158,14 @@ func (e *Engine) Start(configJson string) error {
 
 // StartWithController keeps device-local credentials out of previews and probes.
 func (e *Engine) StartWithController(configJson string, external controller.Settings) error {
-	return e.StartWithProfiles(configJson, external, controller.RuntimeProfiles{})
+	return e.startWithProfiles(configJson, external, controller.RuntimeProfiles{}, false)
 }
 
 func (e *Engine) StartWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles) error {
+	return e.startWithProfiles(configJson, external, profiles, true)
+}
+
+func (e *Engine) startWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles, labelsResolved bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -178,17 +182,20 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	if opts.Log == nil {
 		opts.Log = &option.LogOptions{}
 	}
-	opts.Log.DisableColor = true
-	if opts.Log.Output == "" {
+	logDisabled := opts.Log.Disabled
+	if logDisabled {
+		e.logHub.Clear()
+	} else {
+		opts.Log.DisableColor = true
 		opts.Log.Output = nullLogOutput()
-	}
-	maxLogLevel := log.LevelInfo
-	if opts.Log.Level != "" {
-		if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
-			maxLogLevel = parsed
+		maxLogLevel := log.LevelInfo
+		if opts.Log.Level != "" {
+			if parsed, parseErr := log.ParseLevel(opts.Log.Level); parseErr == nil {
+				maxLogLevel = parsed
+			}
 		}
+		e.logHub.SetMaxLevel(maxLogLevel)
 	}
-	e.logHub.SetMaxLevel(maxLogLevel)
 
 	if err := external.Apply(&opts); err != nil {
 		cancel()
@@ -203,6 +210,8 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	// native Windows/macOS TUN, DefaultInterfaceMonitor, and OS process searcher!
 	// Omit PlatformLogWriter from box.Options so sing-box skips spawning an unused duplicate
 	// trafficcontrol.Manager (1000 closed connection metadata cache).
+	// When opts.Log.Disabled is true, skip AttachPlatformWriter so sing-box runs on NewNOPFactory()
+	// with zero hot-path formatting/allocations.
 	instance, err := box.New(box.Options{
 		Context: ctx,
 		Options: opts,
@@ -212,7 +221,7 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 		return E.Cause(err, "create sing-box instance")
 	}
 	lf := service.FromContext[log.Factory](ctx)
-	if lf != nil {
+	if lf != nil && !logDisabled {
 		lf.AttachPlatformWriter(e.logHub)
 	}
 	if err := coreruntime.AttachClashModeIfNeeded(ctx, opts, lf); err != nil {
@@ -224,6 +233,8 @@ func (e *Engine) StartWithProfiles(configJson string, external controller.Settin
 	tracker := NewTrafficTracker()
 	tracker.recent = &e.recent
 	tracker.activeProfileID = profiles.ActiveID
+	tracker.tagNames = coreruntime.NewConnectionNames(profiles.Names)
+	tracker.labelsResolved = labelsResolved
 	instance.Router().AppendTracker(tracker)
 
 	err = instance.Start()
@@ -371,6 +382,21 @@ func (e *Engine) HasGroupMember(groupTag, targetTag string) bool {
 	}
 	group, ok := ob.(adapter.OutboundGroup)
 	return ok && slices.Contains(group.All(), targetTag)
+}
+
+func (e *Engine) SmartAction(reset bool) error {
+	_, instance := e.AgentRuntime()
+	return coreruntime.SmartAction(instance, reset)
+}
+
+func (e *Engine) SmartRunning() bool {
+	_, instance := e.AgentRuntime()
+	return coreruntime.SmartRunning(instance)
+}
+
+func (e *Engine) RemoveSmartCandidates(tags []string) bool {
+	_, instance := e.AgentRuntime()
+	return coreruntime.RemoveSmartCandidates(instance, tags)
 }
 
 func (e *Engine) OutboundGroups() []model.OutboundGroupSnapshot {
@@ -569,6 +595,20 @@ func (e *Engine) Connections() []model.ActiveConnection {
 		return []model.ActiveConnection{}
 	}
 	return tracker.Connections()
+}
+
+// UpdateProfileNames merges live node_<id> display-name updates into the active
+// tracker without restarting sing-box (e.g. after an in-place node rename).
+func (e *Engine) UpdateProfileNames(names map[string]string) {
+	if len(names) == 0 {
+		return
+	}
+	e.mu.Lock()
+	tracker := e.tracker
+	e.mu.Unlock()
+	if tracker != nil {
+		tracker.updateProfileNames(names)
+	}
 }
 
 func (e *Engine) DrainAppTrafficDeltas() []model.AppTrafficDelta {

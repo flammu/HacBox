@@ -38,3 +38,21 @@ func TestSubscriptionValidationReason(t *testing.T) {
 		t.Fatal("unrecognized message escaped the allowlist")
 	}
 }
+
+func TestMissingClashMemberCannotPromoteDirect(t *testing.T) {
+	for _, tc := range []struct {
+		members string
+		reject  bool
+	}{{"missing, DIRECT, exit", true}, {"missing, exit, DIRECT", false}} {
+		_, err := ParseFullSubscriptionJson(`proxies:
+  - {name: exit, type: http, server: relay.example, port: 8080}
+proxy-groups:
+  - {name: Main, type: select, proxies: [` + tc.members + `]}
+rules:
+  - RULE-SET,external,exit
+  - MATCH,Main`)
+		if (err != nil) != tc.reject {
+			t.Fatalf("%s: %v", tc.members, err)
+		}
+	}
+}

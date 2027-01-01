@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hacbox_core_client::{
     ActiveConnection, AgentAction, AgentStatusSummary, AppBundleInfo, AppSettings, CloudRemoteMeta,
@@ -28,6 +29,37 @@ use crate::renderer::{RendererMode, RendererOverride};
 
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 60;
 pub const MAX_TOASTS: usize = 4;
+
+/// Returns the current wall-clock Unix timestamp in milliseconds.
+pub fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionRate {
+    pub up_rate: u64,
+    pub down_rate: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConnectionRateSample {
+    pub upload: i64,
+    pub download: i64,
+    pub sampled_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionDetailState {
+    pub id: String,
+    pub snapshot: ActiveConnection,
+    pub up_rate: u64,
+    pub down_rate: u64,
+    pub closed: bool,
+    pub closed_at_ms: Option<i64>,
+}
 
 /// Shared [`rune::LiveText`] handles bound to the Sidebar speed readout and Tools Hub active
 /// connection counter so 1s `CoreEvent::Stats` ticks update those labels in place without
@@ -389,6 +421,7 @@ pub struct NodeEditorDraft {
     pub server: String,
     pub server_port: String,
     pub uuid_or_password: String,
+    pub password: String,
     pub username: String,
     pub method: String,
     pub transport: String,
@@ -422,6 +455,17 @@ pub struct NodeEditorDraft {
 }
 
 fn extra_str(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> String {
+    if let Some(items) = extra.get(key).and_then(|v| v.as_array()) {
+        return items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
     extra
         .get(key)
         .and_then(|v| {
@@ -439,7 +483,23 @@ fn extra_bool(extra: &BTreeMap<String, serde_json::Value>, key: &str) -> bool {
 
 impl NodeEditorDraft {
     pub fn from_profile(p: &ProxyProfile) -> Self {
-        let extra = p.config.extra.clone();
+        let mut extra = p.config.extra.clone();
+        for (legacy, key) in [
+            ("wsHost", "transportHost"),
+            ("wsPath", "transportPath"),
+            ("wsMaxEarlyData", "wsEarlyData"),
+            ("wsEarlyDataHeaderName", "wsEarlyDataHeader"),
+            ("privateKey", "wgPrivateKey"),
+            ("peerPublicKey", "wgPeerPublicKey"),
+            ("preSharedKey", "wgPreSharedKey"),
+            ("localAddress", "wgLocalAddresses"),
+            ("reserved", "wgReserved"),
+            ("mtu", "wgMtu"),
+        ] {
+            if let Some(value) = extra.remove(legacy) {
+                extra.entry(key.to_owned()).or_insert(value);
+            }
+        }
         Self {
             id: p.id,
             group_id: p.group_id,
@@ -447,12 +507,16 @@ impl NodeEditorDraft {
             protocol: p.protocol.clone(),
             server: p.config.server.clone(),
             server_port: p.config.server_port.to_string(),
-            uuid_or_password: p
-                .config
-                .uuid
-                .clone()
-                .or_else(|| p.config.password.clone())
-                .unwrap_or_default(),
+            uuid_or_password: if matches!(
+                p.protocol.as_str(),
+                "TUIC" | "JUICITY" | "VMESS" | "VLESS"
+            ) {
+                p.config.uuid.clone()
+            } else {
+                p.config.password.clone()
+            }
+            .unwrap_or_default(),
+            password: p.config.password.clone().unwrap_or_default(),
             username: p.config.username.clone().unwrap_or_default(),
             method: p.config.method.clone().unwrap_or_default(),
             transport: p.config.transport.clone().unwrap_or_default(),
@@ -818,6 +882,8 @@ impl PolicyGroupDraft {
 
 #[derive(Debug, Clone, Default)]
 pub struct RoutingRuleDraft {
+    pub origin_group_id: Option<i64>,
+    pub saving: bool,
     pub id: i64,
     pub name: String,
     pub enabled: bool,
@@ -840,6 +906,8 @@ pub struct RoutingRuleDraft {
 impl RoutingRuleDraft {
     pub fn from_rule(r: &RoutingRule) -> Self {
         Self {
+            origin_group_id: r.origin_group_id,
+            saving: false,
             id: r.id,
             name: r.name.clone(),
             enabled: r.enabled,
@@ -886,10 +954,11 @@ pub struct PerAppManualRuleDraft {
 #[derive(Debug, Clone, Default)]
 pub struct QuickRouteDraft {
     pub process_name: String,
-    pub domain_suffix: String,
+    pub domain: String,
     pub mode_by_domain: bool,
     pub outbound: String,
-    pub profile_id: String,
+    pub group_id: i64,
+    pub saving: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -984,6 +1053,13 @@ pub enum AgentAudit {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SmartSettingsDraft {
+    pub target_group_id: i64,
+    pub enabled: bool,
+    pub group: hacbox_core_client::SmartGroupConfig,
+}
+
 /// Active modal dialog overlay state (singleton field on `HacAppState`).
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::large_enum_variant)]
@@ -991,6 +1067,7 @@ pub enum ActiveModal {
     #[default]
     None,
     QrImport(QrImportDraft),
+    SmartSettings(SmartSettingsDraft),
     NodeEditor(NodeEditorDraft),
     ChainEditor(ChainEditorDraft),
     ImportDialog(ImportDraft),
@@ -1002,6 +1079,7 @@ pub enum ActiveModal {
     RuleSetsDialog,
     PerAppManualRule(PerAppManualRuleDraft),
     QuickRoute(QuickRouteDraft),
+    ConnectionDetail(ConnectionDetailState),
     SettingsTextEditor(SettingsTextEditorDraft),
     ControllerEditor(ControllerEditorDraft),
     AgentAudit(AgentAudit),
@@ -1202,6 +1280,7 @@ pub struct ToolUiState {
     // Connections
     pub conn_search_edit: TextEdit,
     pub conn_outbound_filter: usize,
+    pub conn_limit: usize,
 
     // Logs
     pub log_search_edit: TextEdit,
@@ -1267,6 +1346,7 @@ impl Default for ToolUiState {
             traffic_threshold_unit: 1, // MB
             conn_search_edit: TextEdit::default(),
             conn_outbound_filter: 0,
+            conn_limit: 120,
             log_search_edit: TextEdit::default(),
             log_paused: false,
             log_paused_at_seq: 0,
@@ -1316,11 +1396,13 @@ impl Default for ToolUiState {
 /// Persistent `TextEdit` scratchpads bound to `ActiveModal` forms so focus & IME state survive frames.
 #[derive(Default)]
 pub struct ModalEdits {
+    pub smart: Vec<TextEdit>,
     // NodeEditor
     pub node_name: TextEdit,
     pub node_server: TextEdit,
     pub node_port: TextEdit,
     pub node_auth: TextEdit,
+    pub node_password: TextEdit,
     pub node_username: TextEdit,
     pub node_method: TextEdit,
     pub node_transport: TextEdit,
@@ -1552,6 +1634,8 @@ pub struct HacAppState {
     pub proxy_grid_columns: usize,
     /// Each policy origin has its own accordion. An empty set means explicitly collapsed.
     pub expanded_policy_groups: BTreeMap<i64, HashSet<String>>,
+    /// True while inline policy group reorder controls are active in Policy Group Mode.
+    pub policy_reorder_mode: bool,
     /// Expanded subscription cards on Profiles page (default collapsed to align with local groups).
     pub expanded_profile_groups: HashSet<i64>,
     pub(crate) policy_projection: crate::pages::core_pages::PolicyProjectionCache,
@@ -1611,6 +1695,8 @@ pub struct HacAppState {
     pub traffic_stats: TrafficStatsResponse,
     pub traffic_range: String,
     pub connections: Vec<ActiveConnection>,
+    pub connection_rates: HashMap<String, ConnectionRate>,
+    connection_prev_samples: HashMap<String, ConnectionRateSample>,
     pub rule_sets: RuleSetsListResponse,
     pub updating_ruleset_tags: HashSet<String>,
     pub updating_all_rulesets: bool,
@@ -1633,6 +1719,8 @@ pub struct HacAppState {
     pub proxy_search: String,
     pub proxy_search_edit: TextEdit,
     pub proxy_group_filter: i64,
+    pub locate_pending: bool,
+    pub locate_flash: Option<(String, std::time::Instant)>,
     pub proxy_sort_local: Option<String>,
     pub testing_profile_ids: HashSet<i64>,
     pub testing_groups: HashSet<String>,
@@ -1664,6 +1752,7 @@ pub struct HacAppState {
     pub pending_clipboard_copy: Option<String>,
     pub pending_open_url: Option<String>,
     pub pending_qr_clipboard_group_id: Option<i64>,
+    pending_app_edits: std::collections::VecDeque<AppCommand>,
 }
 
 impl Default for HacAppState {
@@ -1813,6 +1902,7 @@ impl HacAppState {
             active_popover: None,
             proxy_grid_columns: 0,
             expanded_policy_groups: BTreeMap::new(),
+            policy_reorder_mode: false,
             expanded_profile_groups: HashSet::new(),
             policy_projection: Default::default(),
             toasts: ToastQueue::default(),
@@ -1866,6 +1956,8 @@ impl HacAppState {
             traffic_stats: TrafficStatsResponse::default(),
             traffic_range: "day".into(),
             connections: Vec::new(),
+            connection_rates: HashMap::new(),
+            connection_prev_samples: HashMap::new(),
             rule_sets: RuleSetsListResponse::default(),
             updating_ruleset_tags: HashSet::new(),
             updating_all_rulesets: false,
@@ -1884,6 +1976,8 @@ impl HacAppState {
             proxy_search: String::new(),
             proxy_search_edit: TextEdit::default(),
             proxy_group_filter: 0,
+            locate_pending: false,
+            locate_flash: None,
             proxy_sort_local: None,
             testing_profile_ids: HashSet::new(),
             testing_groups: HashSet::new(),
@@ -1908,6 +2002,60 @@ impl HacAppState {
             pending_clipboard_copy: None,
             pending_open_url: None,
             pending_qr_clipboard_group_id: None,
+            pending_app_edits: Default::default(),
+        }
+    }
+
+    pub fn dispatch_app_edit(&mut self, cmd: AppCommand) {
+        if self.bus.send(cmd.clone()) {
+            Self::apply_app_edit(&mut self.settings, &cmd);
+            self.pending_app_edits.push_back(cmd);
+        }
+    }
+
+    pub fn finish_app_edit(&mut self) {
+        self.pending_app_edits.pop_front();
+    }
+
+    pub fn restore_settings(&mut self, mut settings: AppSettings) {
+        // The RPC worker serializes edits. A snapshot can acknowledge an older
+        // click while a later click is still waiting for a reload.
+        for edit in &self.pending_app_edits {
+            Self::apply_app_edit(&mut settings, edit);
+        }
+        self.settings = settings;
+    }
+
+    fn apply_app_edit(settings: &mut AppSettings, cmd: &AppCommand) {
+        match cmd {
+            AppCommand::SaveAppProxy {
+                enabled,
+                bypass_mode,
+                entries,
+                bundles,
+            } => {
+                settings.per_app_enabled = *enabled;
+                settings.per_app_bypass_mode = *bypass_mode;
+                settings.per_app_entries.clone_from(entries);
+                settings.tun_app_bundles.clone_from(bundles);
+                if *bypass_mode {
+                    settings.per_app_bypass_entries = Some(entries.clone());
+                    settings.tun_bypass_bundles = Some(bundles.clone());
+                } else {
+                    settings.per_app_proxy_entries = Some(entries.clone());
+                    settings.tun_proxy_bundles = Some(bundles.clone());
+                }
+            }
+            AppCommand::SaveWinBridge {
+                enabled,
+                entries,
+                bundles,
+            } => {
+                settings.win_bridge_enabled = *enabled;
+                settings.win_bridge_entries.clone_from(entries);
+                settings.win_bridge_bundles.clone_from(bundles);
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -2174,6 +2322,12 @@ impl HacAppState {
         if self.page == next {
             return;
         }
+        self.policy_reorder_mode = false;
+        if self.page == NavPage::Connections {
+            self.dispatch(AppCommand::ConnectionsVisibilityChanged(false));
+            self.clear_connections(current_unix_ms());
+            self.tools.conn_limit = 120;
+        }
         let was_logs = self.page == NavPage::Logs;
         let was_dashboard = self.page == NavPage::Dashboard;
         self.page = next;
@@ -2200,7 +2354,7 @@ impl HacAppState {
                 }
                 self.dispatch(AppCommand::RefreshRemoteMcp);
             }
-            NavPage::Connections => self.dispatch(AppCommand::RefreshConnections),
+            NavPage::Connections => self.dispatch(AppCommand::ConnectionsVisibilityChanged(true)),
             NavPage::TrafficStats => {
                 self.dispatch(AppCommand::RefreshTrafficStats {
                     range: self.traffic_range.clone(),
@@ -2291,6 +2445,23 @@ impl HacAppState {
         self.toasts.dismiss(id);
     }
 
+    pub fn begin_egress_probe(&mut self, seq: u64) -> bool {
+        if seq < self.egress_probe_seq {
+            return false;
+        }
+        self.egress_probe_seq = seq;
+        true
+    }
+
+    pub fn defer_egress_probe(&mut self, seq: u64) {
+        if self.begin_egress_probe(seq) {
+            self.egress_ip = None;
+            self.egress_loading = false;
+            self.egress_has_probed = false;
+            self.egress_error = None;
+        }
+    }
+
     /// Applies a resolved egress IP payload and caches direct country code for disconnected landmarks.
     pub fn apply_egress_result(&mut self, info: EgressIpInfo) {
         let cc = info.country_code.trim();
@@ -2364,6 +2535,25 @@ impl HacAppState {
         self.groups.first().map(|g| g.id).unwrap_or(0)
     }
 
+    pub fn routing_origin(&self) -> Option<i64> {
+        let id = self.active_outbound_group_id();
+        self.groups
+            .iter()
+            .find(|g| {
+                id > 0
+                    && g.id == id
+                    && self.settings.policy_groups_enabled.unwrap_or(false)
+                    && g.import_mode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("FULL_CONFIG"))
+                    && (self.rules.iter().any(|r| r.origin_group_id == Some(id))
+                        || g.final_outbound
+                            .as_deref()
+                            .is_some_and(|v| !v.trim().is_empty()))
+            })
+            .map(|g| g.id)
+    }
+
     /// Full configurations without owned groups still use the global policy list.
     pub fn policy_origin_for_group(&self, id: i64) -> Option<i64> {
         (id > 0
@@ -2378,6 +2568,18 @@ impl HacAppState {
                 .iter()
                 .any(|pg| pg.origin_group_id == Some(id)))
         .then_some(id)
+    }
+
+    /// Count of distinct visible persisted policy groups in the currently active policy scope.
+    pub fn visible_scoped_policy_group_count(&self) -> usize {
+        let active = self.active_outbound_group_id();
+        let origin = self.policy_origin_for_group(active).unwrap_or_default();
+        let mut seen = HashSet::new();
+        self.policy_groups
+            .iter()
+            .filter(|pg| pg.origin_group_id.unwrap_or_default() == origin && !pg.hidden)
+            .filter(|pg| seen.insert(pg.tag.as_str()))
+            .count()
     }
 
     /// Resolves the currently viewed Proxies group tab (auto-falling back to active outbound group
@@ -2443,7 +2645,7 @@ impl HacAppState {
         }
         self.core_connected = true;
         self.core_error = snap.status.last_error.clone();
-        self.settings = snap.settings;
+        self.restore_settings(snap.settings);
         self.groups = snap.groups;
         self.profiles = snap.profiles;
         self.traffic_profile_index = OnceLock::new();
@@ -2454,6 +2656,12 @@ impl HacAppState {
         if let Some(pg) = snap.policy_groups {
             self.policy_groups = pg;
         }
+        if self.policy_reorder_mode
+            && (!self.settings.policy_groups_enabled.unwrap_or(false)
+                || self.visible_scoped_policy_group_count() < 2)
+        {
+            self.policy_reorder_mode = false;
+        }
         if snap.status.state == CoreState::Stopped {
             self.set_runtime_groups(Vec::new());
         } else if let Some(rg) = snap.runtime_groups {
@@ -2463,6 +2671,9 @@ impl HacAppState {
             self.tailscale_status = ts;
         }
         self.status = snap.status;
+        if self.status.state != CoreState::Running {
+            self.clear_connections(current_unix_ms());
+        }
         self.privilege = snap.privilege;
         if !self.settings.dashboard_style.trim().is_empty() {
             self.dashboard_style = DashboardStyle::from_code(&self.settings.dashboard_style);
@@ -2606,6 +2817,9 @@ impl HacAppState {
                     .node_auth
                     .replace_text(d.uuid_or_password.clone());
                 self.modal_edits
+                    .node_password
+                    .replace_text(d.password.clone());
+                self.modal_edits
                     .node_username
                     .replace_text(d.username.clone());
                 self.modal_edits.node_method.replace_text(d.method.clone());
@@ -2641,16 +2855,16 @@ impl HacAppState {
                     .replace_text(extra_str(&d.extra, "alterId"));
                 self.modal_edits
                     .node_ws_host
-                    .replace_text(extra_str(&d.extra, "wsHost"));
+                    .replace_text(extra_str(&d.extra, "transportHost"));
                 self.modal_edits
                     .node_ws_path
-                    .replace_text(extra_str(&d.extra, "wsPath"));
+                    .replace_text(extra_str(&d.extra, "transportPath"));
                 self.modal_edits
                     .node_ws_early_data
-                    .replace_text(extra_str(&d.extra, "wsMaxEarlyData"));
+                    .replace_text(extra_str(&d.extra, "wsEarlyData"));
                 self.modal_edits
                     .node_ws_early_header
-                    .replace_text(extra_str(&d.extra, "wsEarlyDataHeaderName"));
+                    .replace_text(extra_str(&d.extra, "wsEarlyDataHeader"));
                 self.modal_edits
                     .node_grpc_service
                     .replace_text(extra_str(&d.extra, "grpcServiceName"));
@@ -2677,22 +2891,22 @@ impl HacAppState {
                     .replace_text(extra_str(&d.extra, "hopInterval"));
                 self.modal_edits
                     .node_wg_priv_key
-                    .replace_text(extra_str(&d.extra, "privateKey"));
+                    .replace_text(extra_str(&d.extra, "wgPrivateKey"));
                 self.modal_edits
                     .node_wg_peer_pub
-                    .replace_text(extra_str(&d.extra, "peerPublicKey"));
+                    .replace_text(extra_str(&d.extra, "wgPeerPublicKey"));
                 self.modal_edits
                     .node_wg_psk
-                    .replace_text(extra_str(&d.extra, "preSharedKey"));
+                    .replace_text(extra_str(&d.extra, "wgPreSharedKey"));
                 self.modal_edits
                     .node_wg_addrs
-                    .replace_text(extra_str(&d.extra, "localAddress"));
+                    .replace_text(extra_str(&d.extra, "wgLocalAddresses"));
                 self.modal_edits
                     .node_wg_reserved
-                    .replace_text(extra_str(&d.extra, "reserved"));
+                    .replace_text(extra_str(&d.extra, "wgReserved"));
                 self.modal_edits
                     .node_wg_mtu
-                    .replace_text(extra_str(&d.extra, "mtu"));
+                    .replace_text(extra_str(&d.extra, "wgMtu"));
                 self.modal_edits
                     .node_mux_max_conns
                     .replace_text(extra_str(&d.extra, "muxMaxConnections"));
@@ -2965,8 +3179,10 @@ impl HacAppState {
                 self.modal_edits.mode_guide_tab = 0;
             }
             ActiveModal::None
+            | ActiveModal::SmartSettings(_)
             | ActiveModal::QrImport(_)
             | ActiveModal::QuickRoute(_)
+            | ActiveModal::ConnectionDetail(_)
             | ActiveModal::ConfigPreview(_)
             | ActiveModal::AgentAudit(_)
             | ActiveModal::AgentHelp
@@ -2991,6 +3207,90 @@ impl HacAppState {
             camera_phase: QrCameraPhase::Idle,
             camera_error: None,
             camera_session: 0,
+        });
+    }
+
+    pub(crate) fn expire_locate_flash(&mut self, now: std::time::Instant, tx: &mut Tx) -> bool {
+        let Some((_, until)) = self.locate_flash.as_ref() else {
+            return false;
+        };
+        if *until <= now {
+            self.locate_flash = None;
+            return true;
+        }
+        tx.wake_after(until.saturating_duration_since(now));
+        false
+    }
+
+    pub fn smart_active(&self) -> bool {
+        let cfg = &self.settings.smart_mode;
+        cfg.enabled
+            && cfg.active
+            && cfg.active_group_id == self.active_outbound_group_id()
+            && !self.settings.policy_groups_enabled.unwrap_or(false)
+            && !self
+                .settings
+                .outbound_mode
+                .trim()
+                .eq_ignore_ascii_case("DIRECT")
+    }
+
+    pub fn smart_target(&self) -> Option<(&ProxyProfile, i64)> {
+        if !self.smart_active() || !self.is_running() {
+            return None;
+        }
+        let group = self
+            .runtime_groups
+            .iter()
+            .find(|g| g.tag == "proxy" && g.group_type == "smart")?;
+        let id = group.resolved.strip_prefix("node_")?.parse::<i64>().ok()?;
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| (p, group.delay_ms))
+    }
+
+    pub fn smart_title(&self) -> String {
+        self.smart_target()
+            .map(|(p, _)| format!("Smart {}", p.name))
+            .unwrap_or_else(|| "Smart".into())
+    }
+
+    pub fn open_smart_settings(&mut self) {
+        self.close_popover();
+        let target_group_id = {
+            let gid = self.effective_proxy_group_id();
+            if gid > 0 {
+                gid
+            } else {
+                self.active_outbound_group_id()
+            }
+        };
+        let mut cfg = self
+            .settings
+            .smart_mode
+            .effective_group_config(target_group_id);
+        if cfg.probe_interval_sec < 60 {
+            cfg.probe_interval_sec = 60;
+        }
+        self.modal_edits.smart = [
+            cfg.latency_weight.to_string(),
+            cfg.stability_weight.to_string(),
+            cfg.throughput_weight.to_string(),
+            cfg.sticky_ttl_sec.to_string(),
+            cfg.tolerance_ms.to_string(),
+            cfg.probe_interval_sec.to_string(),
+            cfg.include_regex.clone(),
+            cfg.exclude_regex.clone(),
+            cfg.priority_rules.clone(),
+        ]
+        .into_iter()
+        .map(TextEdit::new)
+        .collect();
+        self.modal = ActiveModal::SmartSettings(SmartSettingsDraft {
+            target_group_id,
+            enabled: self.settings.smart_mode.enabled,
+            group: cfg,
         });
     }
 
@@ -3110,9 +3410,133 @@ impl HacAppState {
         self.sync_modal_edits_from_active();
     }
 
+    pub fn finish_rule_save(&mut self, rule: &RoutingRule, error: Option<&str>) {
+        let pending = match &mut self.modal {
+            ActiveModal::QuickRoute(d) if Some(d.group_id) == rule.quick_group_id => {
+                std::mem::take(&mut d.saving)
+            }
+            ActiveModal::RoutingRuleEditor(d)
+                if rule.quick_group_id.is_none() && d.id == rule.id =>
+            {
+                std::mem::take(&mut d.saving)
+            }
+            _ => false,
+        };
+        if let Some(message) = error {
+            self.push_toast(ToastTone::Error, message.to_owned());
+        } else {
+            if pending {
+                self.close_modal();
+            }
+            if rule.quick_group_id.is_some() {
+                self.push_toast(ToastTone::Success, rule.name.clone());
+            }
+        }
+    }
+
     pub fn open_quick_route(&mut self, draft: QuickRouteDraft) {
         self.close_popover();
         self.modal = ActiveModal::QuickRoute(draft);
+    }
+
+    pub fn open_connection_detail(&mut self, conn: &ActiveConnection) {
+        self.close_popover();
+        let rate = self
+            .connection_rates
+            .get(&conn.id)
+            .copied()
+            .unwrap_or_default();
+        self.modal = ActiveModal::ConnectionDetail(ConnectionDetailState {
+            id: conn.id.clone(),
+            snapshot: conn.clone(),
+            up_rate: rate.up_rate,
+            down_rate: rate.down_rate,
+            closed: false,
+            closed_at_ms: None,
+        });
+    }
+
+    /// Updates active connections, computes client-side per-connection byte/s rates from
+    /// consecutive snapshots, and live-updates or freezes an open `ConnectionDetail` modal.
+    pub fn apply_connections(&mut self, conns: Vec<ActiveConnection>, now_ms: i64) {
+        let mut next_rates = HashMap::with_capacity(conns.len());
+        let mut next_samples = HashMap::with_capacity(conns.len());
+
+        for conn in &conns {
+            if let Some(prev) = self.connection_prev_samples.get(&conn.id) {
+                let dt_ms = now_ms.saturating_sub(prev.sampled_at_ms);
+                if dt_ms >= 250 {
+                    let du = conn.upload.saturating_sub(prev.upload).max(0) as u128;
+                    let dd = conn.download.saturating_sub(prev.download).max(0) as u128;
+                    let dt = dt_ms as u128;
+                    let rate = ConnectionRate {
+                        up_rate: ((du * 1000) / dt) as u64,
+                        down_rate: ((dd * 1000) / dt) as u64,
+                    };
+                    next_rates.insert(conn.id.clone(), rate);
+                    next_samples.insert(
+                        conn.id.clone(),
+                        ConnectionRateSample {
+                            upload: conn.upload,
+                            download: conn.download,
+                            sampled_at_ms: now_ms,
+                        },
+                    );
+                } else {
+                    let prev_rate = self
+                        .connection_rates
+                        .get(&conn.id)
+                        .copied()
+                        .unwrap_or_default();
+                    next_rates.insert(conn.id.clone(), prev_rate);
+                    next_samples.insert(conn.id.clone(), *prev);
+                }
+            } else {
+                next_rates.insert(conn.id.clone(), ConnectionRate::default());
+                next_samples.insert(
+                    conn.id.clone(),
+                    ConnectionRateSample {
+                        upload: conn.upload,
+                        download: conn.download,
+                        sampled_at_ms: now_ms,
+                    },
+                );
+            }
+        }
+
+        if let ActiveModal::ConnectionDetail(ref mut detail) = self.modal {
+            if let Some(live) = conns.iter().find(|c| c.id == detail.id) {
+                let rate = next_rates.get(&live.id).copied().unwrap_or_default();
+                detail.snapshot = live.clone();
+                detail.up_rate = rate.up_rate;
+                detail.down_rate = rate.down_rate;
+                detail.closed = false;
+                detail.closed_at_ms = None;
+            } else if !detail.closed {
+                detail.closed = true;
+                detail.up_rate = 0;
+                detail.down_rate = 0;
+                detail.closed_at_ms = Some(now_ms);
+            }
+        }
+
+        self.connections = conns;
+        self.connection_rates = next_rates;
+        self.connection_prev_samples = next_samples;
+    }
+
+    pub fn clear_connections(&mut self, now_ms: i64) {
+        self.connections.clear();
+        self.connection_rates.clear();
+        self.connection_prev_samples.clear();
+        if let ActiveModal::ConnectionDetail(ref mut detail) = self.modal
+            && !detail.closed
+        {
+            detail.closed = true;
+            detail.up_rate = 0;
+            detail.down_rate = 0;
+            detail.closed_at_ms = Some(now_ms);
+        }
     }
 
     pub fn open_agent_audit(&mut self) {
@@ -3436,6 +3860,9 @@ impl HacAppState {
             self.set_runtime_groups(Vec::new());
         }
         self.status = status;
+        if self.status.state != CoreState::Running {
+            self.clear_connections(current_unix_ms());
+        }
         true
     }
 

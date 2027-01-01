@@ -30,6 +30,9 @@ pub mod rpc_method {
     pub const SETTINGS_UPDATE: &str = "settings/update";
 
     // Profiles, groups & subscriptions (16)
+    pub const SMART_SELECT: &str = "smart/select";
+    pub const SMART_PROBE: &str = "smart/probe";
+    pub const SMART_RESET: &str = "smart/reset";
     pub const PROFILE_SELECT: &str = "profile/select";
     pub const GROUP_ACTIVATE: &str = "group/activate";
     pub const PROFILE_SAVE: &str = "profile/save";
@@ -122,7 +125,7 @@ pub mod rpc_method {
     pub const REMOTE_MCP_ROTATE: &str = "agent/remote/rotate";
     pub const REMOTE_MCP_COPY: &str = "agent/remote/copy";
 
-    pub const ALL: [&str; 94] = [
+    pub const ALL: [&str; 97] = [
         REMOTE_MCP_STATUS,
         REMOTE_MCP_UPDATE,
         REMOTE_MCP_ROTATE,
@@ -148,6 +151,9 @@ pub mod rpc_method {
         CORE_CHECK_CONFIG,
         CORE_PREVIEW_CONFIG,
         SETTINGS_UPDATE,
+        SMART_SELECT,
+        SMART_PROBE,
+        SMART_RESET,
         PROFILE_SELECT,
         GROUP_ACTIVATE,
         PROFILE_SAVE,
@@ -290,6 +296,7 @@ pub enum CoreEvent {
     AgentStatus(AgentStatusSummary),
     CoreState(CoreStatus),
     StateSync(Box<StateSnapshot>),
+    RuntimeGroups(Vec<crate::models::OutboundGroupSnapshot>),
     Stats(CoreStatsSnapshot),
     Log(CoreLogEntry),
     UrlTestResult(Value),
@@ -326,6 +333,13 @@ impl CoreEvent {
                         params,
                     }
                 }
+            },
+            "event/runtimeGroups" => match serde_json::from_value(params.clone()) {
+                Ok(groups) => CoreEvent::RuntimeGroups(groups),
+                Err(_) => CoreEvent::Custom {
+                    method: method.into(),
+                    params,
+                },
             },
             "event/stats" => match serde_json::from_value(params.clone()) {
                 Ok(v) => CoreEvent::Stats(v),
@@ -392,6 +406,7 @@ impl CoreEvent {
         match self {
             CoreEvent::CoreState(_) => "event/coreState",
             CoreEvent::StateSync(_) => "event/stateSync",
+            CoreEvent::RuntimeGroups(_) => "event/runtimeGroups",
             CoreEvent::Stats(_) => "event/stats",
             CoreEvent::Log(_) | CoreEvent::StderrLog(_) => "event/log",
             CoreEvent::UrlTestResult(_) => "event/urlTestResult",

@@ -79,6 +79,7 @@ import com.hacrubin.hacbox.data.repo.isAppUpdateAvailable
 import com.hacrubin.hacbox.ui.components.FlCard
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismConfirmDialog
 import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDropdownRow
 import com.hacrubin.hacbox.ui.components.PrismGroupLabel
@@ -162,8 +163,10 @@ fun SettingsScreen(
     }
 
     var langMenuOpen by remember { mutableStateOf(false) }
+    var showDisableBatteryOptDialog by remember { mutableStateOf(false) }
     var proxyArchMenuOpen by remember { mutableStateOf(false) }
     var serviceModeMenuOpen by remember { mutableStateOf(false) }
+    var coreLogLevelMenuOpen by remember { mutableStateOf(false) }
     val isEnglish = isEnglishLanguage(settings.language)
     var ipv6MenuOpen by remember { mutableStateOf(false) }
     var ruleSourceMenuOpen by remember { mutableStateOf(false) }
@@ -402,22 +405,22 @@ fun SettingsScreen(
                         }
                         if (batteryOptSupported) {
                             PrismHairlineDivider()
-                            PrismSettingRow(
+                            PrismSwitchRow(
                                 title = strings.ignoreBatteryOptimizationTitle,
                                 subtitle = strings.ignoreBatteryOptimizationSub,
-                                valueText = if (batteryOptIgnored) {
-                                    strings.batteryOptimizationEnabled
-                                } else {
-                                    strings.batteryOptimizationDisabled
-                                },
-                                onClick = {
-                                    val launched = BatteryOptimizationHelper.launchSettings(
-                                        context = context,
-                                        launcher = batteryOptLauncher,
-                                        currentlyIgnored = batteryOptIgnored,
-                                    )
-                                    if (!launched) {
-                                        Toast.makeText(context, strings.batterySettingsUnavailable, Toast.LENGTH_LONG).show()
+                                checked = batteryOptIgnored,
+                                onCheckedChange = {
+                                    if (batteryOptIgnored) {
+                                        showDisableBatteryOptDialog = true
+                                    } else {
+                                        val launched = BatteryOptimizationHelper.launchSettings(
+                                            context = context,
+                                            launcher = batteryOptLauncher,
+                                            currentlyIgnored = false,
+                                        )
+                                        if (!launched) {
+                                            Toast.makeText(context, strings.batterySettingsUnavailable, Toast.LENGTH_LONG).show()
+                                        }
                                     }
                                 },
                             )
@@ -524,6 +527,23 @@ fun SettingsScreen(
                                     Toast.makeText(context, strings.controllerConflict, Toast.LENGTH_SHORT).show()
                                 } else {
                                     onUpdateCoreSettings { it.copy(allowLan = v) }
+                                }
+                            },
+                        )
+                        PrismHairlineDivider()
+                        PrismDropdownRow(
+                            title = strings.coreLogLevelLabel,
+                            valueText = strings.coreLogLevelOptionLabel(settings.coreLogLevel),
+                            expanded = coreLogLevelMenuOpen,
+                            onExpandedChange = { coreLogLevelMenuOpen = it },
+                            actions = {
+                                val activeLevel = com.hacrubin.hacbox.data.model.normalizeCoreLogLevel(settings.coreLogLevel)
+                                AppSettings.CORE_LOG_LEVELS.map { level ->
+                                    PrismMenuAction(
+                                        title = strings.coreLogLevelOptionLabel(level),
+                                        selected = activeLevel == level,
+                                        onClick = { onUpdateCoreSettings { it.copy(coreLogLevel = level) } },
+                                    )
                                 }
                             },
                         )
@@ -724,6 +744,12 @@ fun SettingsScreen(
                             checked = settings.proxyFloatingTestFab,
                             onCheckedChange = { v -> onUpdateUiSettings { it.copy(proxyFloatingTestFab = v) } },
                         )
+                        PrismHairlineDivider()
+                        PrismSwitchRow(
+                            title = strings.proxyFloatingLocateFabTitle,
+                            checked = settings.proxyFloatingLocateFab,
+                            onCheckedChange = { v -> onUpdateUiSettings { it.copy(proxyFloatingLocateFab = v) } },
+                        )
                     }
                 }
             }
@@ -807,6 +833,27 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(2.dp))
         }
+    }
+
+    if (showDisableBatteryOptDialog) {
+        PrismConfirmDialog(
+            title = strings.disableBatteryOptDialogTitle,
+            hint = strings.disableBatteryOptDialogMessage,
+            confirmText = strings.openSettingsAction,
+            cancelText = strings.cancel,
+            onConfirm = {
+                showDisableBatteryOptDialog = false
+                val launched = BatteryOptimizationHelper.launchSettings(
+                    context = context,
+                    launcher = batteryOptLauncher,
+                    currentlyIgnored = true,
+                )
+                if (!launched) {
+                    Toast.makeText(context, strings.batterySettingsUnavailable, Toast.LENGTH_LONG).show()
+                }
+            },
+            onDismiss = { showDisableBatteryOptDialog = false },
+        )
     }
 }
 

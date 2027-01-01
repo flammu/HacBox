@@ -72,7 +72,7 @@ val LocalPrismSurfaces = staticCompositionLocalOf {
         card = Color(0xFFFFFFFF),
         block = Color(0xFFF2F3F7),
         inset = Color(0xFFE9EBF0),
-        glassFill = Color(0xD6FFFFFF),
+        glassFill = Color(0xECF0F0F0),
     )
 }
 
@@ -242,7 +242,7 @@ fun HacBoxTheme(
                 card = if (pureBlackDark) Color(0xFF1A1A1A) else Color(0xFF1C1C1E),
                 block = if (pureBlackDark) Color(0xFF262626) else Color(0xFF262628),
                 inset = if (pureBlackDark) Color(0xFF333333) else Color(0xFF333336),
-                glassFill = if (pureBlackDark) Color(0xE6222224) else Color(0xE6262628),
+                glassFill = if (pureBlackDark) Color(0xEB242428) else Color(0xEB2B2B2E),
             )
         } else {
             PrismSurfaces(
@@ -251,7 +251,7 @@ fun HacBoxTheme(
                 card = Color(0xFFFFFFFF),
                 block = Color(0xFFF2F3F7),
                 inset = Color(0xFFE9EBF0),
-                glassFill = Color(0xB8FFFFFF),
+                glassFill = Color(0xECF0F0F0),
             )
         }
     }

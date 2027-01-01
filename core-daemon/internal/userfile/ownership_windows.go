@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -32,15 +33,56 @@ func SetTargetOwnerFromSpec(spec string) {
 }
 
 func isSafeWindowsSID(s string) bool {
-	if !strings.HasPrefix(s, "S-1-") || len(s) < 6 || len(s) > 128 {
+	if !strings.HasPrefix(s, "S-1-") || len(s) > 184 {
 		return false
 	}
-	for _, r := range s[4:] {
-		if (r < '0' || r > '9') && r != '-' {
-			return false
+	sid, err := windows.StringToSid(s)
+	if err != nil || !sid.IsValid() || sid.String() != s {
+		return false
+	}
+	// The endpoint contains a private RPC token. These are groups, not users.
+	return !sid.IsWellKnown(windows.WinWorldSid) && !sid.IsWellKnown(windows.WinBuiltinUsersSid) &&
+		!sid.IsWellKnown(windows.WinAuthenticatedUserSid) && !sid.IsWellKnown(windows.WinInteractiveSid)
+}
+
+// Older services did not pin the desktop SID. Resolve the exact Windows
+// profile first. For a portable directory use its user owner, never a group.
+func legacyEndpointSID(dir string) (string, error) {
+	if home, _, ok := standardWindowsProfileFromDataDir(dir); ok {
+		key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, registry.ENUMERATE_SUB_KEYS)
+		if err == nil {
+			defer key.Close()
+			names, _ := key.ReadSubKeyNames(-1)
+			for _, name := range names {
+				if isSafeWindowsSID(name) && strings.EqualFold(profileHome(name), home) {
+					return name, nil
+				}
+			}
 		}
 	}
-	return true
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return "", err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return "", err
+	}
+	return legacyOwnerSID(owner)
+}
+
+func legacyOwnerSID(owner *windows.SID) (string, error) {
+	if owner != nil && owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		// No individual owner. Keep the existing SYSTEM + Administrators ACL.
+		return "", nil
+	}
+	if owner != nil && profileHome(owner.String()) != "" {
+		_, _, kind, lookupErr := owner.LookupAccount("")
+		if lookupErr == nil && kind == windows.SidTypeUser {
+			return owner.String(), nil
+		}
+	}
+	return "", os.ErrPermission
 }
 
 // DesktopUserDirs prefers the service's explicit --user-sid, falls back to the

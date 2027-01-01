@@ -87,8 +87,10 @@ func (s *bridgeSession) preparePacket(pkt []byte, addr *WinDivertAddress) bool {
 			return true
 		}
 		isV6 = true
-		hdrLen = 40
-		proto = pkt[6]
+		hdrLen, proto = ipv6Transport(pkt)
+		if hdrLen == 0 {
+			return true
+		}
 		var s6, d6 [16]byte
 		copy(s6[:], pkt[8:24])
 		copy(d6[:], pkt[24:40])
@@ -239,5 +241,33 @@ func swapIPAddrs(pkt []byte, isV6 bool) {
 		copy(tmp[:], pkt[8:24])
 		copy(pkt[8:24], pkt[24:40])
 		copy(pkt[24:40], tmp[:])
+	}
+}
+
+func ipv6Transport(pkt []byte) (int, byte) {
+	if len(pkt) < 40 {
+		return 0, 0
+	}
+	off, next := 40, pkt[6]
+	for {
+		if off+2 > len(pkt) {
+			return 0, 0
+		}
+		n := int(pkt[off+1])
+		switch next {
+		case 0, 43, 60:
+			n = (n + 1) * 8
+		case 51:
+			n = (n + 2) * 4
+		case 44:
+			if off+8 > len(pkt) || binary.BigEndian.Uint16(pkt[off+2:])&0xfff9 != 0 {
+				return 0, 0
+			}
+			n = 8
+		default:
+			return off, next
+		}
+		next = pkt[off]
+		off += n
 	}
 }

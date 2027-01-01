@@ -3,7 +3,6 @@ package subscription
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -298,12 +297,12 @@ func matchesExportFilter(pg topology.PolicyGroupInput, profile topology.ProfileI
 		name = firstNonEmpty(profile.Config.SourceName, name)
 	}
 	if pattern := strings.TrimSpace(pg.IncludeRegex); pattern != "" {
-		if match, err := regexp.MatchString(pattern, name); err != nil || !match {
+		if match, err := topology.CompileFilterRegex(pattern); err != nil || !match.MatchString(name) {
 			return false
 		}
 	}
 	if pattern := strings.TrimSpace(pg.ExcludeRegex); pattern != "" {
-		if match, err := regexp.MatchString(pattern, name); err != nil || match {
+		if match, err := topology.CompileFilterRegex(pattern); err != nil || match.MatchString(name) {
 			return false
 		}
 	}

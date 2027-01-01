@@ -49,6 +49,7 @@ func TestRenderSystemdUnitAndValidation(t *testing.T) {
 		t.Fatalf("renderSystemdUnit failed: %v", err)
 	}
 	for _, want := range []string{
+		"Type=notify",
 		"Environment=HACBOX_SYSTEMD_SERVICE=1",
 		`ExecStart="/usr/local/libexec/hacbox/hacbox-core" --service --data-dir "/home/alice/.config/HacBox" --ruleset-dir "/usr/local/libexec/hacbox/rulesets" --user-sid "1000:1000"`,
 		"CAP_NET_ADMIN",
@@ -56,10 +57,16 @@ func TestRenderSystemdUnitAndValidation(t *testing.T) {
 		"CAP_PERFMON",
 		"LimitMEMLOCK=64M",
 		"RuntimeDirectory=hacbox",
+		"StateDirectory=hacbox-dns",
+		"StateDirectoryMode=0700",
 	} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("unit missing %q:\n%s", want, unit)
 		}
+	}
+
+	if strings.Contains(unit, "CAP_SETUID") || strings.Contains(unit, "CAP_SETGID") {
+		t.Fatal("network service must not change desktop credentials")
 	}
 
 	if _, err := renderSystemdUnit("/bin/x", "/home/alice\nExecStartPost=/evil", "", "1000:1000"); err == nil {

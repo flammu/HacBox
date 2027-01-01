@@ -54,6 +54,9 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                         record(AgentAction(event.method, event.scope, event.success), repo.settings.current())
                     }
                     else -> {
+                        if (controller.coreState.value == CoreState.STARTING) {
+                            controller.awaitRunningOrReloadSettled(5000L)
+                        }
                         val request = readOptions.decodeFromString<AgentParams>(paramsJson)
                         views.read(method, request, repo.settings.current())?.let { return@runBlocking it.toString() }
                         val strict = Json.decodeFromString<AgentParams>(paramsJson)
@@ -141,7 +144,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             authorize()
             if (p.dryRun) return
             val dir = if (before.tags.isEmpty()) null else RuleSetManager.rulesetDir(app)
-            snapshotId = audit.save(method, p.scope, before, dir, keep)
+            snapshotId = audit.save(method, p.scope, before, dir, keep, pending = keep.isNotEmpty())
             authorize()
         }
 
@@ -176,6 +179,13 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 )
                 "agent/routing/ruleEdit", "agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle" -> changeRules()
                 "agent/routing/ruleMove" -> moveRule()
+                "agent/smart/set", "agent/smart/select" -> {
+                    reload = controller.applyAgentSmart(
+                        app, settings, p, method == "agent/smart/select",
+                        backup = { undo -> backup(AgentSnapshot(smartEdit = true, smartUndo = undo)) },
+                        authorize = ::authorize,
+                    )
+                }
                 "agent/nodes/select" -> selectNode()
                 "agent/nodes/test" -> testNode()
                 "agent/policy/test", "agent/policy/select" -> policy()
@@ -394,8 +404,9 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                                 }
                                 "agent/nodes/removeFailed" -> {
                                     requireNotNull(db.groupDao().getById(p.groupId))
-                                    val rows = repo.getProfilesInGroup(p.groupId).filter { it.latencyMs == 0 }
-                                    repo.deleteFailedRows(p.groupId, controller.testingProfileIds.value)
+                                    val keepId = repo.settings.current().selectedProfileId
+                                    val rows = repo.getProfilesInGroup(p.groupId).filter { it.latencyMs == 0 && it.id != keepId }
+                                    repo.deleteFailedRows(p.groupId, controller.testingProfileIds.value, keepId = keepId)
                                     rows
                                 }
                                 else -> listOf(requireNotNull(repo.getProfile(p.id.toLong())).also { db.profileDao().delete(it) })
@@ -656,13 +667,28 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
 
         private suspend fun restore() {
             val id = p.snapshotId ?: audit.list(p.scope).first().snapshotId
+            var committed = false
+            try {
+                restoreSnapshot(id)
+                committed = true
+            } finally {
+                if (snapshotId.isNotBlank()) {
+                    audit.finishRestore(snapshotId, id, committed)
+                    if (!committed) snapshotId = ""
+                }
+            }
+        }
+
+        private suspend fun restoreSnapshot(id: String) {
             val saved = audit.load(id, p.scope)
-            val next = settings.restoreAgentBackup(saved.settings)
+            // Whole-mode snapshots lack the expected values needed for a safe merge.
+            if (saved.smartEdit && saved.smartUndo == null) throw AgentFailure(AgentError.CONFIG_REJECTED)
+            val next = saved.smartUndo?.restore(settings) ?: settings.restoreAgentBackup(saved.settings)
             if (p.scope == "control" && saved.overrideEdit && settings.overrideJson != next.overrideJson) {
                 fun merge(raw: String) = if (raw.isBlank()) null else Json.parseToJsonElement(raw).jsonObject["jsonMergePatch"]
                 requireAgentPermission(merge(settings.overrideJson) == merge(next.overrideJson))
             }
-            val before = db.withTransaction {
+            suspend fun snapshot() = db.withTransaction {
                 AgentSnapshot(
                     settings.agentBackup(saved.settings.keys),
                     ruleId = saved.ruleId,
@@ -682,10 +708,10 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                     entries = repo.getAllCustomRuleSets().filter { it.tag in saved.tags },
                     adminOnly = saved.adminOnly,
                     profiles = saved.profiles?.let { db.routingProfileDao().getAll() },
-                    graph = saved.graph, overrideEdit = saved.overrideEdit,
+                    graph = saved.graph, overrideEdit = saved.overrideEdit, smartEdit = saved.smartEdit,
+                    smartUndo = saved.smartUndo?.let { settings.smartUndo(next, it.groupId) },
                 )
             }
-            backup(before, keep = id)
             if ("exit" in saved.settings && controller.coreState.value == CoreState.RUNNING) {
                 val status = CoreBridge.getTailscaleStatus()
                 require(status.endpointActive && status.backendState == "Running")
@@ -693,7 +719,15 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 val stableId = if (exit.isBlank()) "" else status.peers.single {
                     it.online && it.exitNodeOption && (exit in it.tailscaleIps || exit == it.hostName || exit == it.dnsName)
                 }.stableId
-                if (!p.dryRun) controller.setTailscaleExitNode(stableId, exit, ::authorize).getOrThrow()
+                if (!p.dryRun) {
+                    repo.configurationMutex.withLock {
+                        repo.settings.withWriteLock { live, _ ->
+                            check(live == settings) { "Settings changed during rollback" }
+                            backup(snapshot(), keep = id)
+                        }
+                    }
+                    controller.setTailscaleExitNode(stableId, exit, ::authorize).getOrThrow()
+                }
                 return
             }
             saved.tags.filterNot { RuleSetManager.isBundledTag(it) || saved.entries.any { row -> row.tag == it } }
@@ -702,9 +736,13 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 // Rule-set snapshots are independent from settings/subscription snapshots.
                 require(saved.entries.all { it.tag in saved.tags && !RuleSetManager.isBundledTag(it.tag) })
                 app.cloudSync.publishLocalRuleSets(saved.tags.toSet(), awaitReload = false, authorize = ::authorize) { dir ->
+                    backup(snapshot(), keep = id)
                     audit.restoreFiles(id, saved, dir)
                     saved.tags.filterNot(RuleSetManager::isBundledTag).forEach { repo.deleteCustomRuleSet(it) }
                     saved.entries.forEach { repo.saveCustomRuleSet(it) }
+                    if (controller.coreState.value == CoreState.RUNNING) {
+                        repo.validateCandidateConfig(app, settings).checkedAgentConfig()
+                    }
                     authorize()
                 }
                 reload = true
@@ -714,6 +752,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 repo.configurationMutex.withLock {
                     repo.settings.withWriteLock { live, publish ->
                         check(live == settings) { "Settings changed during rollback" }
+                        val before = snapshot()
                         repo.restoreAgentConfiguration(saved.nodes) {
                             saved.groups?.let { groups ->
                                 val liveGroups = repo.getAllGroups().associateBy { it.id }
@@ -760,6 +799,22 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                                 }
                             }
                             saved.entries.forEach { repo.saveCustomRuleSet(it) }
+                            saved.smartUndo?.let { undo ->
+                                if (undo.groupId > 0 && undo.groupId.toString() in next.smartMode.groupOverrides) {
+                                    requireNotNull(repo.getGroup(undo.groupId))
+                                }
+                                val group = next.selectedGroupId
+                                if (next.smartMode.active && settings.smartSelectionOrPoolChanged(next)) {
+                                    // DIRECT skips runtime validation but still needs a valid Smart fallback.
+                                    val mode = next.smartMode.effectiveForGroup(group)
+                                    val nodes = CoreBridge.smartCandidates(mode, repo.getProfilesInGroup(group))
+                                    if (nodes.none { it.id == next.selectedProfileId }) {
+                                        throw AgentFailure(AgentError.CONFIG_REJECTED)
+                                    }
+                                } else if (next.selectedProfileId > 0) {
+                                    require(repo.getProfile(next.selectedProfileId)?.groupId == group)
+                                }
+                            }
                             if ("selection" in saved.settings && next.selectedProfileId > 0) {
                                 requireNotNull(repo.getProfile(next.selectedProfileId))
                             }
@@ -769,7 +824,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                             ).checkedAgentConfig()
                             repo.validateCandidateConfig(app, next, verifyPolicy = true).checkedAgentConfig()
                             if (p.dryRun) throw PreviewComplete()
-                            authorize()
+                            backup(before, keep = id)
                             if (next != settings) publish(next)
                         }
                     }
@@ -777,7 +832,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             } catch (_: PreviewComplete) {
                 // Do not commit a preview.
             }
-            reload = true
+            reload = !saved.smartEdit || settings.smartRuntimeChanged(next)
         }
     }
 

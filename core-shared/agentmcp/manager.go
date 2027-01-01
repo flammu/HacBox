@@ -109,8 +109,9 @@ func (m *Manager) Configure(cfg Config, keys Secrets, instance *box.Box, parents
 			return err
 		}
 	}
+	authChanged := old == nil || cfg != prev || keys != old.keys
 	change := cfg.Tailnet != prev.Tailnet || cfg.Funnel != prev.Funnel || cfg.TailnetPort != prev.TailnetPort || cfg.FunnelPort != prev.FunnelPort || m.instance != instance
-	if old == nil || cfg != prev || keys != old.keys || change {
+	if authChanged {
 		m.epoch++
 	}
 	if cfg.Enabled() {

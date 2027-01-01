@@ -25,30 +25,39 @@ import (
 var _ adapter.ConnectionTracker = (*TrafficTracker)(nil)
 
 type trackedConnection struct {
-	profileID   int64
-	id          string
-	network     string
-	source      string
-	destination string
-	domain      string
-	protocol    string
-	outbound    string
-	isDirect    bool
-	rule        string
-	process     string
-	processName string
-	startTimeMs int64
-	upload      *atomic.Int64
-	download    *atomic.Int64
-	drainedUp   atomic.Int64
-	drainedDown atomic.Int64
-	failure     atomic.Pointer[agentmcp.ConnectionFailure]
-	closer      io.Closer
+	profileID         int64
+	id                string
+	network           string
+	inbound           string
+	source            string
+	destination       string
+	originDestination string
+	fakeIP            bool
+	domain            string
+	protocol          string
+	outbound          string
+	outboundType      string
+	chains            []string
+	isDirect          bool
+	rule              string
+	process           string
+	processName       string
+	uid               int32
+	pid               uint32
+	startTimeMs       int64
+	upload            *atomic.Int64
+	download          *atomic.Int64
+	drainedUp         atomic.Int64
+	drainedDown       atomic.Int64
+	failure           atomic.Pointer[agentmcp.ConnectionFailure]
+	closer            io.Closer
 }
 
 type TrafficTracker struct {
 	recent             *agentmcp.Ring
 	activeProfileID    int64
+	tagNames           coreruntime.ConnectionNames
+	labelsResolved     bool
 	mu                 sync.RWMutex
 	active             map[string]*trackedConnection
 	pendingApp         map[coreruntime.AppTrafficKey]*model.AppTrafficDelta
@@ -65,6 +74,12 @@ func NewTrafficTracker() *TrafficTracker {
 		pendingApp:    make(map[coreruntime.AppTrafficKey]*model.AppTrafficDelta),
 		pendingDomain: make(map[string]*model.DomainTrafficDelta),
 	}
+}
+
+func (t *TrafficTracker) updateProfileNames(names map[string]string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tagNames.Update(names)
 }
 
 func normalizeRootDomain(raw string) string {
@@ -122,6 +137,31 @@ func (t *TrafficTracker) newEntry(
 	if matchOutbound != nil {
 		outboundTag = matchOutbound.Tag()
 	}
+	var chains []string
+	outboundType := ""
+	for _, ob := range metadata.OutboundChain {
+		if ob == nil {
+			continue
+		}
+		if tag := ob.Tag(); tag != "" {
+			chains = append(chains, tag)
+		}
+		outboundType = ob.Type()
+	}
+	if len(chains) == 0 && outboundTag != "" {
+		chains = []string{outboundTag}
+	}
+	if outboundType == "" && matchOutbound != nil {
+		outboundType = matchOutbound.Type()
+	}
+	inbound := ""
+	if metadata.InboundType != "" && metadata.Inbound != "" {
+		inbound = metadata.InboundType + "/" + metadata.Inbound
+	} else if metadata.InboundType != "" {
+		inbound = metadata.InboundType
+	} else {
+		inbound = metadata.Inbound
+	}
 	ruleStr := "final"
 	if matchedRule != nil {
 		ruleStr = matchedRule.String()
@@ -130,29 +170,53 @@ func (t *TrafficTracker) newEntry(
 	if domain == "" && metadata.Destination.IsFqdn() {
 		domain = metadata.Destination.Fqdn
 	}
+	destination := metadata.Destination.String()
+	originDestination := ""
+	if metadata.OriginDestination.IsValid() {
+		if orig := metadata.OriginDestination.String(); orig != "" && orig != destination {
+			originDestination = orig
+		}
+	}
 	processPath := ""
 	processName := ""
-	if metadata.ProcessInfo != nil && metadata.ProcessInfo.ProcessPath != "" {
-		processPath = metadata.ProcessInfo.ProcessPath
-		processName = filepath.Base(processPath)
+	uid := int32(-1)
+	var pid uint32
+	if metadata.ProcessInfo != nil {
+		if metadata.ProcessInfo.ProcessPath != "" {
+			processPath = metadata.ProcessInfo.ProcessPath
+			processName = filepath.Base(processPath)
+		}
+		if metadata.ProcessInfo.UserId >= 0 {
+			uid = metadata.ProcessInfo.UserId
+		}
+		if metadata.ProcessInfo.ProcessID > 0 {
+			pid = metadata.ProcessInfo.ProcessID
+		}
 	}
 	entry := &trackedConnection{
-		id:          id.String(),
-		network:     metadata.Network,
-		source:      metadata.Source.String(),
-		destination: metadata.Destination.String(),
-		domain:      domain,
-		protocol:    metadata.Protocol,
-		outbound:    outboundTag,
-		isDirect:    direct,
-		profileID:   profileID,
-		rule:        ruleStr,
-		process:     processPath,
-		processName: processName,
-		startTimeMs: time.Now().UnixMilli(),
-		upload:      up,
-		download:    down,
-		closer:      closer,
+		id:                id.String(),
+		network:           metadata.Network,
+		inbound:           inbound,
+		source:            metadata.Source.String(),
+		destination:       destination,
+		originDestination: originDestination,
+		fakeIP:            metadata.FakeIP,
+		domain:            domain,
+		protocol:          metadata.Protocol,
+		outbound:          outboundTag,
+		outboundType:      outboundType,
+		chains:            chains,
+		isDirect:          direct,
+		profileID:         profileID,
+		rule:              ruleStr,
+		process:           processPath,
+		processName:       processName,
+		uid:               uid,
+		pid:               pid,
+		startTimeMs:       time.Now().UnixMilli(),
+		upload:            up,
+		download:          down,
+		closer:            closer,
 	}
 	return entry
 }
@@ -269,12 +333,13 @@ func (t *TrafficTracker) removeEntry(entry *trackedConnection) {
 		t.recordEntryDeltaLocked(entry)
 		delete(t.active, entry.id)
 	}
+	outbound := t.tagNames.Label(entry.outbound)
 	t.mu.Unlock()
 	if existed {
 		up := entry.upload.Load()
 		down := entry.download.Load()
 		if t.recent != nil {
-			t.recent.Record(entry.network, entry.rule, entry.outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
+			t.recent.Record(entry.network, entry.rule, outbound, time.UnixMilli(entry.startTimeMs), up, down, agentmcp.ConnectionDetails{
 				Destination: entry.destination, Domain: entry.domain, Process: entry.processName, Failure: entry.failure.Load(),
 			})
 		}
@@ -351,19 +416,28 @@ func (t *TrafficTracker) Connections() []model.ActiveConnection {
 	list := make([]model.ActiveConnection, 0, len(t.active))
 	for _, entry := range t.active {
 		list = append(list, model.ActiveConnection{
-			ID:          entry.id,
-			Network:     entry.network,
-			Source:      entry.source,
-			Destination: entry.destination,
-			Domain:      entry.domain,
-			Protocol:    entry.protocol,
-			Outbound:    entry.outbound,
-			Rule:        entry.rule,
-			Process:     entry.process,
-			ProcessName: entry.processName,
-			StartTimeMs: entry.startTimeMs,
-			Upload:      entry.upload.Load(),
-			Download:    entry.download.Load(),
+			ID:                entry.id,
+			Network:           entry.network,
+			Source:            entry.source,
+			Destination:       entry.destination,
+			Domain:            entry.domain,
+			Protocol:          entry.protocol,
+			Outbound:          t.tagNames.Label(entry.outbound),
+			LabelsResolved:    t.labelsResolved || len(t.tagNames) > 0,
+			IsDirect:          entry.isDirect || isDirectOutbound(entry.outbound),
+			Rule:              entry.rule,
+			Process:           entry.process,
+			ProcessName:       entry.processName,
+			StartTimeMs:       entry.startTimeMs,
+			Upload:            entry.upload.Load(),
+			Download:          entry.download.Load(),
+			Inbound:           entry.inbound,
+			Chains:            t.tagNames.Chain(entry.chains),
+			OutboundType:      entry.outboundType,
+			OriginDestination: entry.originDestination,
+			FakeIP:            entry.fakeIP,
+			UID:               entry.uid,
+			PID:               entry.pid,
 		})
 	}
 	t.mu.RUnlock()

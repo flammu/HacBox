@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -138,6 +139,13 @@ object PrismOverscrollPhysics {
     }
 }
 
+enum class PrismOverscrollStyle {
+    /** Full-screen pages: generous elastic stretch + full linear-motor edge bounce haptic. */
+    PAGE,
+    /** Compact floating bottom sheets: tighter cushioned travel + whisper-light micro-tick. */
+    SHEET,
+}
+
 /**
  * Global vertical elastic overscroll bounce for Compose scrollable containers
  * (`LazyColumn`, `LazyVerticalGrid`, `verticalScroll`).
@@ -148,12 +156,28 @@ object PrismOverscrollPhysics {
  */
 fun Modifier.prismVerticalOverscroll(
     enabled: Boolean = true,
+    allowTopOverscroll: Boolean = true,
+    style: PrismOverscrollStyle = PrismOverscrollStyle.PAGE,
+    allowTopOverscrollProvider: (() -> Boolean)? = null,
 ): Modifier = composed {
     if (!enabled) return@composed this
 
     val scope = rememberCoroutineScope()
     val view = LocalView.current
-    val hapticThresholdPx = with(LocalDensity.current) { 4.dp.toPx() }
+    val isSheet = style == PrismOverscrollStyle.SHEET
+    val dragDamping = if (isSheet) 0.28f else PrismOverscrollPhysics.DragDampingFactor
+    val maxPeakRatio = if (isSheet) 0.055f else PrismOverscrollPhysics.MaxOverFlingPeakRatio
+    val overFlingMaxRatio = if (isSheet) 0.22f else PrismOverscrollPhysics.OverFlingMaxRatio
+    val springStiffness = if (isSheet) 340f else PrismOverscrollPhysics.SpringBackStiffness
+    val springSpec = remember(springStiffness) {
+        spring<Float>(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = springStiffness,
+            visibilityThreshold = 0.5f,
+        )
+    }
+    val hapticThresholdPx = with(LocalDensity.current) { (if (isSheet) 16.dp else 4.dp).toPx() }
+    val hapticCooldownMs = if (isSheet) 340L else 180L
     val overscrollOffset = remember { mutableFloatStateOf(0f) }
     val stateHolder = remember {
         object {
@@ -163,12 +187,40 @@ fun Modifier.prismVerticalOverscroll(
         }
     }
 
+    fun canOverscrollTop(): Boolean = allowTopOverscrollProvider?.invoke() ?: allowTopOverscroll
+
+    fun calcDamped(deltaPx: Float, currentOffsetPx: Float, viewportPx: Float): Float {
+        if (deltaPx == 0f || viewportPx <= 0f) return 0f
+        val ratio = min(abs(currentOffsetPx) / viewportPx, 1f)
+        return deltaPx * (1f - ratio) * dragDamping
+    }
+
+    fun calcBounceVelocity(edgeVelocityPxPerSec: Float, viewportPx: Float): Float {
+        if (abs(edgeVelocityPxPerSec) < PrismOverscrollPhysics.MinOverFlingVelocityPxPerSec || viewportPx <= 0f) {
+            return 0f
+        }
+        val rawDist = edgeVelocityPxPerSec * (if (isSheet) 0.022f else 0.032f)
+        val maxDist = viewportPx * overFlingMaxRatio
+        val denom = sqrt((rawDist * rawDist + maxDist * maxDist).toDouble()).toFloat()
+        if (denom <= 0f) return 0f
+        val dampedPeak = (rawDist * maxDist) / denom
+        val clampedPeak = dampedPeak.coerceIn(-viewportPx * maxPeakRatio, viewportPx * maxPeakRatio)
+        val omega = sqrt(springStiffness.toDouble()).toFloat()
+        return clampedPeak * E.toFloat() * omega
+    }
+
     fun triggerEdgeHaptic() {
         val now = SystemClock.uptimeMillis()
-        if (now - stateHolder.lastHapticTimeMs >= 180L) {
+        if (now - stateHolder.lastHapticTimeMs >= hapticCooldownMs) {
             stateHolder.lastHapticTimeMs = now
             // Post past the active Choreographer draw frame so vibrator IPC never stalls impact rebound.
-            view.post { HacHaptics.overscrollEdge(view) }
+            view.post {
+                if (isSheet) {
+                    HacHaptics.sheetOverscrollTick(view)
+                } else {
+                    HacHaptics.overscrollEdge(view)
+                }
+            }
         }
     }
 
@@ -187,7 +239,7 @@ fun Modifier.prismVerticalOverscroll(
                     initialValue = overscrollOffset.floatValue,
                     targetValue = 0f,
                     initialVelocity = initialVelocity,
-                    animationSpec = PrismOverscrollPhysics.SpringBackSpec,
+                    animationSpec = springSpec,
                 ) { value, _ ->
                     overscrollOffset.floatValue = value
                 }
@@ -203,18 +255,25 @@ fun Modifier.prismVerticalOverscroll(
         stateHolder.reboundJob = job
     }
 
-    val connection = remember(scope, view, hapticThresholdPx) {
+    val connection = remember(scope, view, hapticThresholdPx, allowTopOverscroll, allowTopOverscrollProvider, style) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
                 val current = overscrollOffset.floatValue
                 if (abs(current) <= 0.01f || available.y == 0f) return Offset.Zero
 
-                val (next, consumedY) = PrismOverscrollPhysics.applyDragDelta(
-                    currentOffsetPx = current,
-                    deltaPx = available.y,
-                    viewportSizePx = stateHolder.viewportHeightPx,
-                )
+                val pullingFurther = sign(available.y) == sign(current)
+                val (next, consumedY) = if (pullingFurther) {
+                    val damped = calcDamped(available.y, current, stateHolder.viewportHeightPx)
+                    (current + damped) to available.y
+                } else {
+                    val candidate = current + available.y
+                    if (sign(candidate) == sign(current)) {
+                        candidate to available.y
+                    } else {
+                        0f to -current
+                    }
+                }
                 snapOffsetSync(next)
                 return Offset(0f, consumedY)
             }
@@ -226,13 +285,10 @@ fun Modifier.prismVerticalOverscroll(
             ): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
                 if (available.y == 0f) return Offset.Zero
+                if (available.y > 0f && !canOverscrollTop()) return Offset.Zero
 
                 val current = overscrollOffset.floatValue
-                val damped = PrismOverscrollPhysics.calcRealOverScrollDist(
-                    deltaPx = available.y,
-                    currentOffsetPx = current,
-                    viewportSizePx = stateHolder.viewportHeightPx,
-                )
+                val damped = calcDamped(available.y, current, stateHolder.viewportHeightPx)
                 if (damped != 0f) {
                     snapOffsetSync(current + damped)
                 }
@@ -242,7 +298,6 @@ fun Modifier.prismVerticalOverscroll(
             override suspend fun onPreFling(available: Velocity): Velocity {
                 val current = overscrollOffset.floatValue
                 if (abs(current) > 0.5f) {
-                    // Trigger tactile edge bounce feedback on release from overscroll
                     if (abs(current) >= hapticThresholdPx) {
                         triggerEdgeHaptic()
                     }
@@ -250,10 +305,7 @@ fun Modifier.prismVerticalOverscroll(
                     val releaseVel = if (inward) {
                         (available.y * 0.25f).coerceIn(-2400f, 2400f)
                     } else {
-                        PrismOverscrollPhysics.calcOverFlingBounceVelocity(
-                            edgeVelocityPxPerSec = available.y * 0.5f,
-                            viewportSizePx = stateHolder.viewportHeightPx,
-                        )
+                        calcBounceVelocity(available.y * 0.5f, stateHolder.viewportHeightPx)
                     }
                     launchRebound(initialVelocity = releaseVel)
                     return Velocity(0f, available.y)
@@ -272,12 +324,11 @@ fun Modifier.prismVerticalOverscroll(
                     }
                     return Velocity(0f, available.y)
                 }
-                val bounceVel = PrismOverscrollPhysics.calcOverFlingBounceVelocity(
-                    edgeVelocityPxPerSec = available.y,
-                    viewportSizePx = stateHolder.viewportHeightPx,
-                )
+                if (available.y > 0f && consumed.y <= 0f && !canOverscrollTop()) {
+                    return Velocity.Zero
+                }
+                val bounceVel = calcBounceVelocity(available.y, stateHolder.viewportHeightPx)
                 if (bounceVel != 0f) {
-                    // Trigger subtle edge impact feedback on over-fling bounce
                     triggerEdgeHaptic()
                     launchRebound(initialVelocity = bounceVel)
                     return Velocity(0f, available.y)
@@ -294,7 +345,7 @@ fun Modifier.prismVerticalOverscroll(
             }
         }
         .nestedScroll(connection)
-        .pointerInput(view, hapticThresholdPx) {
+        .pointerInput(view, hapticThresholdPx, style) {
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Final)
@@ -314,8 +365,16 @@ fun Modifier.prismVerticalOverscroll(
         .drawWithContent {
             val dy = overscrollOffset.floatValue
             if (abs(dy) > 0.1f) {
-                translate(top = dy) {
-                    this@drawWithContent.drawContent()
+                if (isSheet) {
+                    clipRect {
+                        translate(top = dy) {
+                            this@drawWithContent.drawContent()
+                        }
+                    }
+                } else {
+                    translate(top = dy) {
+                        this@drawWithContent.drawContent()
+                    }
                 }
             } else {
                 drawContent()

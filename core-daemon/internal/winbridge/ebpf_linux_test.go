@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,6 +146,37 @@ func TestListenerRetry(t *testing.T) {
 	}
 }
 
+func TestRunningExecutableMatchesKernelMapping(t *testing.T) {
+	exe, err := os.Readlink("/proc/self/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newLinuxMatcher(false, []model.PerAppEntry{{Enabled: true, MatchMode: model.MatchModeExactPath, Pattern: exe}})
+	id, ok, err := inspectProcess("/proc/self", m, uint32(os.Getpid()), 0, 1)
+	if err != nil || !ok {
+		t.Fatalf("inspect self: %v, matched=%t", err, ok)
+	}
+	mappings, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(mappings), "\n") {
+		if !strings.HasSuffix(line, " "+exe) {
+			continue
+		}
+		fields := strings.Fields(line)
+		var major, minor uint32
+		if _, err := fmt.Sscanf(fields[3], "%x:%x", &major, &minor); err != nil {
+			t.Fatal(err)
+		}
+		if id.Device != major<<20|minor || fmt.Sprint(id.Inode) != fields[4] {
+			t.Fatalf("process identity %+v disagrees with maps %s %s", id, fields[3], fields[4])
+		}
+		return
+	}
+	t.Fatal("executable mapping not found")
+}
+
 func TestExecutableIndexScope(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
@@ -168,7 +201,12 @@ func TestExecutableIndexScope(t *testing.T) {
 	if err := unix.Stat(tool, &st); err != nil {
 		t.Fatal(err)
 	}
-	id := executableID{Inode: st.Ino, Device: unix.Major(st.Dev)<<20 | unix.Minor(st.Dev), Epoch: 7}
+	// The test tool lives directly on the temp directory's mount.
+	var parent unix.Stat_t
+	if err := unix.Stat(dir, &parent); err != nil {
+		t.Fatal(err)
+	}
+	id := executableID{Inode: st.Ino, Device: unix.Major(parent.Dev)<<20 | unix.Minor(parent.Dev), Epoch: 7}
 	copy(id.Name[:], "selected")
 	if _, ok := index[id]; !ok || truncated || len(index) != 1 {
 		t.Fatalf("unexpected executable identities: %v", index)

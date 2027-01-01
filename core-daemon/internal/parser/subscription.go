@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -77,19 +78,18 @@ func FetchSubscriptionForGroup(
 	preferredUserAgent string,
 	allowFullConfig, requirePolicies bool,
 ) (*SubscriptionFetchResult, error) {
-	transport := &http.Transport{
-		Proxy: nil,
-	}
-	defer transport.CloseIdleConnections()
-	if proxyPort > 0 {
-		if pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   12 * time.Second,
-	}
+	return FetchSubscriptionForGroupViaProxy(ctx, rawURL, subscription.MixedProxy(proxyPort), preferredUserAgent, allowFullConfig, requirePolicies)
+}
+
+func FetchSubscriptionForGroupViaProxy(
+	ctx context.Context,
+	rawURL string,
+	proxy subscription.ProxyFunc,
+	preferredUserAgent string,
+	allowFullConfig, requirePolicies bool,
+) (*SubscriptionFetchResult, error) {
+	client := &http.Client{Transport: subscription.NewHTTPTransport(proxy), Timeout: 20 * time.Second}
+	defer client.CloseIdleConnections()
 
 	cleanedPreferred := NormalizeStoredUserAgent(preferredUserAgent)
 	candidates := []string{
@@ -110,73 +110,106 @@ func FetchSubscriptionForGroup(
 		userAgents = append(userAgents, ua)
 	}
 
-	var lastErr error
-	for _, ua := range userAgents {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", ua)
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			// Transport/DNS/timeout errors will not be cured by rotating User-Agent; fail fast
-			// so the caller can immediately try proxy/direct fallback or surface the error.
-			break
-		}
-		const maxBody = 16 << 20
-		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-		resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("subscription HTTP %d", resp.StatusCode)
-			continue
-		}
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if len(bodyBytes) > maxBody {
-			return nil, fmt.Errorf("subscription exceeds the size limit")
-		}
-		rawBody := subscription.DecodeEnvelope(string(bodyBytes))
-		if requirePolicies && !subscription.HasPolicies(rawBody) {
-			lastErr = fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
-			continue
-		}
-		// Always reject routing-only sing-box JSON skeletons during network subscription fetch
-		// (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents are tried instead of saving
-		// a placeholder CUSTOM node.
-		proxies := ParseSubscriptionContentWithOptions(rawBody, true)
-		if len(proxies) == 0 && !(allowFullConfig && looksLikeFullSubscriptionPayload(rawBody)) {
-			lastErr = fmt.Errorf("no valid proxy nodes found in subscription")
-			continue
-		}
-		if len(proxies) > 0 && !(allowFullConfig && strings.Contains(rawBody, "proxy-providers:")) {
-			var incompatible error
-			for _, node := range proxies {
-				incompatible = topology.CompatibilityError(node.Config.TopologyConfig())
-				if incompatible == nil {
-					break
-				}
+	trimmedURL := strings.TrimSpace(rawURL)
+	isLoopbackTarget := false
+	if parsedTarget, parseErr := url.ParseRequestURI(trimmedURL); parseErr == nil {
+		isLoopbackTarget = subscription.IsLoopbackHost(parsedTarget.Hostname())
+	}
+	fetchOnce := func(c *http.Client) (*SubscriptionFetchResult, bool, error) {
+		var lastErr error
+		gatewayFailure := false
+		for _, ua := range userAgents {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmedURL, nil)
+			if err != nil {
+				return nil, false, fmt.Errorf("invalid subscription URL")
 			}
-			if incompatible != nil {
-				lastErr = fmt.Errorf("no compatible subscription nodes: %w", incompatible)
+			req.Header.Set("User-Agent", ua)
+			resp, err := c.Do(req)
+			if err != nil {
+				// A transport failure on a later UA must not mask an earlier HTTP or parse error.
+				if lastErr != nil {
+					return nil, gatewayFailure, lastErr
+				}
+				if e, ok := err.(*url.Error); ok {
+					err = e.Err
+				}
+				return nil, true, err
+			}
+			const maxBody = 16 << 20
+			bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				lastErr = fmt.Errorf("subscription HTTP %d", resp.StatusCode)
+				if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+					gatewayFailure = true
+					if isLoopbackTarget {
+						return nil, true, lastErr
+					}
+				}
 				continue
 			}
+			if readErr != nil {
+				lastErr = readErr
+				continue
+			}
+			if len(bodyBytes) > maxBody {
+				return nil, false, fmt.Errorf("subscription exceeds the size limit")
+			}
+			rawBody := subscription.DecodeEnvelope(string(bodyBytes))
+			if requirePolicies && !subscription.HasPolicies(rawBody) {
+				lastErr = fmt.Errorf("subscription returned nodes without policies; existing configuration preserved")
+				continue
+			}
+			// Always reject routing-only sing-box JSON skeletons during network subscription fetch
+			// (both NODES_ONLY and FULL_CONFIG) so fallback User-Agents are tried instead of saving
+			// a placeholder CUSTOM node.
+			proxies := ParseSubscriptionContentWithOptions(rawBody, true)
+			if len(proxies) == 0 && !(allowFullConfig && looksLikeFullSubscriptionPayload(rawBody)) {
+				lastErr = fmt.Errorf("no valid proxy nodes found in subscription")
+				continue
+			}
+			if len(proxies) > 0 && !(allowFullConfig && strings.Contains(rawBody, "proxy-providers:")) {
+				var incompatible error
+				for _, node := range proxies {
+					incompatible = topology.CompatibilityError(node.Config.TopologyConfig())
+					if incompatible == nil {
+						break
+					}
+				}
+				if incompatible != nil {
+					lastErr = fmt.Errorf("no compatible subscription nodes: %w", incompatible)
+					continue
+				}
+			}
+			title := extractSubscriptionTitle(resp.Header, rawURL)
+			userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
+			return &SubscriptionFetchResult{
+				Title:    title,
+				UserInfo: userInfo,
+				Proxies:  proxies,
+				RawBody:  rawBody,
+			}, false, nil
 		}
-		title := extractSubscriptionTitle(resp.Header, rawURL)
-		userInfo := ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo"))
-		return &SubscriptionFetchResult{
-			Title:    title,
-			UserInfo: userInfo,
-			Proxies:  proxies,
-			RawBody:  rawBody,
-		}, nil
+		if lastErr != nil {
+			return nil, gatewayFailure, lastErr
+		}
+		return nil, gatewayFailure, fmt.Errorf("failed to fetch subscription")
 	}
-	if lastErr != nil {
-		return nil, lastErr
+
+	res, retryable, err := fetchOnce(client)
+	// A local converter (127.0.0.1/localhost) can still be reached directly if the
+	// mixed proxy cannot dial it (e.g. GLOBAL mode). Never replay remote URLs or
+	// follow redirects outside the proxy.
+	if err != nil && retryable && proxy != nil && ctx.Err() == nil && isLoopbackTarget {
+		local := &http.Client{
+			Transport:     subscription.NewHTTPTransport(nil),
+			Timeout:       20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		defer local.CloseIdleConnections()
+		res, _, err = fetchOnce(local)
 	}
-	return nil, fmt.Errorf("failed to fetch subscription")
+	return res, err
 }
 
 func looksLikeFullSubscriptionPayload(raw string) bool {
@@ -276,7 +309,7 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 	// 1. JSON (sing-box config, V2Ray config/array, or SIP008 array)
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		if res := parseJSONPayload(trimmed, nodesOnly); len(res) > 0 {
-			return deduplicateNames(res)
+			return finalizeNodes(res)
 		}
 	}
 
@@ -297,7 +330,7 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 	// 3. Clash / Mihomo YAML
 	if strings.Contains(trimmed, "proxies:") {
 		if res := parseClashYAML(trimmed); len(res) > 0 {
-			return deduplicateNames(res)
+			return finalizeNodes(res)
 		}
 	}
 
@@ -316,12 +349,12 @@ func ParseSubscriptionContentWithOptions(raw string, nodesOnly bool) []ParsedPro
 		cleanDec := strings.TrimSpace(strings.TrimPrefix(dec, "\uFEFF"))
 		if strings.HasPrefix(cleanDec, "{") || strings.HasPrefix(cleanDec, "[") {
 			if res := parseJSONPayload(cleanDec, nodesOnly); len(res) > 0 {
-				return deduplicateNames(res)
+				return finalizeNodes(res)
 			}
 		}
 		if strings.Contains(cleanDec, "proxies:") {
 			if res := parseClashYAML(cleanDec); len(res) > 0 {
-				return deduplicateNames(res)
+				return finalizeNodes(res)
 			}
 		}
 		for _, line := range strings.Split(cleanDec, "\n") {
@@ -372,6 +405,7 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 			if !ok {
 				continue
 			}
+			before := len(res.proxies)
 			epType := strings.ToLower(strings.TrimSpace(strVal(ep["type"])))
 			switch epType {
 			case "openconnect":
@@ -407,8 +441,12 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 					res.hasUnknownCustom = true
 				}
 			}
+			if len(res.proxies) > before {
+				res.proxies[before].DialerProxyName = strings.TrimSpace(strVal(ep["detour"]))
+			}
 		}
 	}
+	directTags := make(map[string]bool)
 	if obs, ok := doc["outbounds"].([]any); ok {
 		for _, obRaw := range obs {
 			ob, ok := obRaw.(map[string]any)
@@ -416,6 +454,11 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 				continue
 			}
 			obType := strings.ToLower(strings.TrimSpace(strVal(ob["type"])))
+			if obType == "direct" {
+				if tag := strings.TrimSpace(strVal(ob["tag"])); tag != "" {
+					directTags[tag] = true
+				}
+			}
 			if isRoutingSingBoxOutboundType(obType) {
 				continue
 			}
@@ -433,6 +476,21 @@ func extractOutboundsFromJSONDocWithMeta(doc map[string]any) jsonExtractResult {
 				res.hasUnknownCustom = true
 			}
 		}
+	}
+	if len(directTags) > 0 && len(res.proxies) > 0 {
+		filtered := res.proxies[:0]
+		for _, p := range res.proxies {
+			if directTags[p.DialerProxyName] {
+				// A named direct outbound cannot supply an omitted destination.
+				if strings.TrimSpace(p.Config.Server) == "" {
+					res.rejectedKnown++
+					continue
+				}
+				p.DialerProxyName = ""
+			}
+			filtered = append(filtered, p)
+		}
+		res.proxies = filtered
 	}
 	return res
 }
@@ -617,9 +675,13 @@ func parseV2RayOutbound(ob map[string]any) []ParsedProxy {
 		}
 		sec := strings.ToLower(strVal(stream["security"]))
 		switch sec {
-		case "tls":
+		case "tls", "xtls":
 			cfg.TlsEnabled = true
-			if tlsMap, ok := stream["tlsSettings"].(map[string]any); ok {
+			tlsMap, _ := stream[sec+"Settings"].(map[string]any)
+			if tlsMap == nil {
+				tlsMap, _ = stream["tlsSettings"].(map[string]any)
+			}
+			if tlsMap != nil {
 				cfg.Sni = firstNonEmpty(strVal(tlsMap["serverName"]), cfg.Sni)
 				cfg.AllowInsecure = boolVal(tlsMap["allowInsecure"])
 				if alpn := anyToStringSlice(tlsMap["alpn"]); len(alpn) > 0 {
@@ -1003,7 +1065,8 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	case "direct", "block", "dns", "selector", "urltest", "":
 		return nil, false
 	}
-	server := strVal(ob["server"])
+	server := strings.TrimSpace(strVal(ob["server"]))
+	omitted := subscription.OmittedDetourAddress(ob)
 	rawPort, hasExplicitPort := ob["server_port"]
 	port := intVal(rawPort, 0)
 	if hasExplicitPort && (port < 1 || port > 65535) && t != "hysteria2" && t != "mieru" {
@@ -1019,7 +1082,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 	if port <= 0 && t == "mieru" {
 		port = parseFirstPortFromPortsSpec(strVal(ob["port_range"]))
 	}
-	if port <= 0 {
+	if port <= 0 && !omitted {
 		if hasExplicitPort || t == "hysteria2" && !hasRealm && len(anyToStringSlice(ob["server_ports"])) == 0 {
 			return nil, false
 		}
@@ -1029,14 +1092,20 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 			port = 443
 		}
 	}
-	if server == "" || port < 1 || port > 65535 {
+	if !omitted && (server == "" || port < 1 || port > 65535) {
 		return nil, false
 	}
 	cfg := model.DefaultProxyConfig()
 	cfg.Server = server
 	cfg.ServerPort = port
 	cfg.TCPOnly = subscription.SingBoxTCPOnly(ob["network"])
-	name := firstNonEmpty(strVal(ob["tag"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
+	name := strings.TrimSpace(strVal(ob["tag"]))
+	if name == "" {
+		name = strings.ToUpper(t)
+		if server != "" {
+			name += fmt.Sprintf(" %s:%d", server, port)
+		}
+	}
 
 	switch t {
 	case "vless":
@@ -1264,7 +1333,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 			cfg.TransportHost = hosts[0]
 		}
 	}
-	return &ParsedProxy{Name: name, Config: cfg}, true
+	return &ParsedProxy{Name: name, Config: cfg, DialerProxyName: strings.TrimSpace(strVal(ob["detour"]))}, true
 }
 
 func parseWireGuardConf(raw string) (*ParsedProxy, bool) {
@@ -1583,7 +1652,7 @@ func parseClashProxyMap(m map[string]any, dnsCfg subscription.ClashDNSConfig) (*
 	if !ok {
 		return nil, false
 	}
-	return &ParsedProxy{Name: p.Name, Config: model.FromTopologyConfig(p.Config)}, true
+	return &ParsedProxy{Name: p.Name, Config: model.FromTopologyConfig(p.Config), DialerProxyName: p.DialerProxyName}, true
 }
 
 func parseFirstPortFromPortsSpec(spec string) int {
@@ -1665,4 +1734,30 @@ func deduplicateNames(items []ParsedProxy) []ParsedProxy {
 		out[i] = it
 	}
 	return out
+}
+
+// Bind original names before display-name de-duplication. A missing or
+// circular upstream must never turn a dependent node into a direct dial.
+func finalizeNodes(nodes []ParsedProxy) []ParsedProxy {
+	if !slices.ContainsFunc(nodes, func(p ParsedProxy) bool { return p.DialerProxyName != "" }) {
+		return deduplicateNames(nodes)
+	}
+	b := &subscription.ParsedBundle{Proxies: make([]subscription.ParsedProxy, 0, len(nodes))}
+	for _, n := range nodes {
+		b.Proxies = append(b.Proxies, subscription.ParsedProxy{Name: n.Name, DialerProxyName: n.DialerProxyName, Config: n.Config.TopologyConfig()})
+	}
+	if err := subscription.ResolveNodeDetours(b); err != nil {
+		subscription.PruneBrokenDetourNodes(b)
+		if subscription.ResolveNodeDetours(b) != nil {
+			return nil
+		}
+		nodes = make([]ParsedProxy, len(b.Proxies))
+		for i, n := range b.Proxies {
+			nodes[i] = ParsedProxy{Name: n.Name, Config: model.FromTopologyConfig(n.Config), DialerProxyName: n.DialerProxyName}
+		}
+	}
+	for i, n := range b.Proxies {
+		nodes[i].DialerProxyIndex = n.DialerProxyIndex
+	}
+	return deduplicateNames(nodes)
 }

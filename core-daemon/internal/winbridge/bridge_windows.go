@@ -240,7 +240,7 @@ func New() *Bridge {
 
 // Available reports whether official signed WinDivert.dll + WinDivert64.sys are present beside hacbox-core.exe.
 func Available(coreExecPath string) bool {
-	dllPath, sysPath := resolveWinDivertPaths(coreExecPath)
+	dllPath, sysPath := ResolveWinDivertPaths(coreExecPath)
 	if dllPath == "" || sysPath == "" {
 		return false
 	}
@@ -253,7 +253,7 @@ func Available(coreExecPath string) bool {
 	return true
 }
 
-func resolveWinDivertPaths(coreExecPath string) (string, string) {
+func ResolveWinDivertPaths(coreExecPath string) (string, string) {
 	if coreExecPath == "" {
 		if exe, err := os.Executable(); err == nil {
 			coreExecPath = exe
@@ -304,7 +304,7 @@ func (b *Bridge) loadDLL(coreExecPath string) error {
 		return nil
 	}
 	if b.dll == nil {
-		dllPath, _ := resolveWinDivertPaths(coreExecPath)
+		dllPath, _ := ResolveWinDivertPaths(coreExecPath)
 		if dllPath == "" {
 			return errors.New("WinDivert.dll / WinDivert64.sys not found alongside hacbox-core.exe")
 		}

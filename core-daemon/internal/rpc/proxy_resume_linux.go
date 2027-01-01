@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-daemon/internal/elevate"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
@@ -35,28 +36,24 @@ func (s *Server) restoreBackgroundProxy(gen, epoch uint64, clear bool) {
 		case <-time.After(wait):
 		}
 		err := s.syncBackgroundProxy(gen, epoch, clear, s.syncUserProxy)
-		if err == nil || errors.Is(err, sysproxy.ErrProxyChanged) || errors.Is(err, context.Canceled) {
+		if err == nil || errors.Is(err, sysproxy.ErrProxyRecoveryDeferred) || errors.Is(err, sysproxy.ErrProxyChanged) || errors.Is(err, context.Canceled) {
 			return
 		}
 		s.logDiagnostic(3, "[sysproxy] background wake check failed: "+err.Error())
 	}
 }
 
-func (s *Server) beginBackgroundProxyLocked(clear bool) (context.Context, context.CancelFunc, string, []string) {
+func (s *Server) beginBackgroundProxyLocked() (context.Context, context.CancelFunc, string) {
 	settings := s.store.Settings()
 	if !s.activeSysProxy || !settings.SystemProxyEnabled || !settings.AutoLightweight || settings.LightweightMode != "CORE" {
-		return nil, nil, "", nil
+		return nil, nil, ""
 	}
 	target := fmt.Sprintf("127.0.0.1:%d", settings.MixedPort)
-	var extra []string
-	if !clear {
-		extra = s.effectiveSysProxyBypassExtras(settings)
-	}
 	s.clientsMu.Lock()
 	defer s.clientsMu.Unlock()
 	for client := range s.clients {
 		if client.authed {
-			return nil, nil, "", nil
+			return nil, nil, ""
 		}
 	}
 	if s.proxyCancel != nil {
@@ -64,7 +61,7 @@ func (s *Server) beginBackgroundProxyLocked(clear bool) (context.Context, contex
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	s.proxyCancel = cancel
-	return ctx, cancel, target, extra
+	return ctx, cancel, target
 }
 
 type proxySyncFunc func(context.Context, string, []string, bool) error
@@ -86,7 +83,11 @@ func (s *Server) syncBackgroundProxy(gen, epoch uint64, clear bool, syncProxy pr
 		s.opMu.Unlock()
 		return nil
 	}
-	ctx, cancel, target, extra := s.beginBackgroundProxyLocked(clear)
+	begin := s.beginBackgroundProxyLocked
+	if clear && s.recoveryCycleExhausted {
+		begin = s.beginShutdownProxyCleanupLocked
+	}
+	ctx, cancel, target := begin()
 	s.opMu.Unlock()
 	if ctx == nil {
 		return nil
@@ -100,7 +101,7 @@ func (s *Server) syncBackgroundProxy(gen, epoch uint64, clear bool, syncProxy pr
 		case <-ctx.Done():
 		}
 	}()
-	err := syncProxy(ctx, target, extra, clear)
+	err := syncProxy(ctx, target, nil, clear)
 	if clear && err == nil {
 		s.opMu.Lock()
 		if ctx.Err() == nil && s.runtimeGen == gen && s.powerEpoch == epoch && s.state == model.StateStopped {
@@ -134,8 +135,8 @@ func (s *Server) beginShutdownProxyCleanupLocked() (context.Context, context.Can
 	return ctx, cancel, target
 }
 
-// Service shutdown cleans up any Linux desktop proxy owned by this core instance
-// so system shutdown/restart or systemctl stop never leaves dead local proxy settings.
+// A restricted system service leaves the ownership record and XDG recovery
+// entry intact for the next desktop startup or user login.
 func (s *Server) clearDetachedProxyOnShutdown() {
 	if s.manageSysProxyInCore() || s.store == nil {
 		return
@@ -148,7 +149,9 @@ func (s *Server) clearDetachedProxyOnShutdown() {
 	}
 	defer cancel()
 	if err := s.syncUserProxy(ctx, target, nil, true); err != nil {
-		s.logDiagnostic(3, "[sysproxy] service shutdown cleanup failed: "+err.Error())
+		if !errors.Is(err, sysproxy.ErrProxyRecoveryDeferred) {
+			s.logDiagnostic(3, "[sysproxy] service shutdown cleanup failed: "+err.Error())
+		}
 		return
 	}
 	s.opMu.Lock()
@@ -165,6 +168,9 @@ func (s *Server) syncUserProxy(ctx context.Context, target string, extra []strin
 	}
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required to spawn user-session proxy helper from service")
+	}
+	if !elevate.CanSwitchUser() {
+		return sysproxy.ErrProxyRecoveryDeferred
 	}
 	uid, gid, ok := userfile.ParseOwnerSpec(s.userSID)
 	if !ok {

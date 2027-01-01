@@ -165,93 +165,34 @@ if (-not (Test-Path (Join-Path $UnpackedDir "HacBox.exe"))) {
     throw "Expected HacBox.exe not found in $UnpackedDir"
 }
 
-# Stop running UI cleanly before replacing files (and user-mode core only when upgrading core)
-Get-Process -Name "HacBox" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-Process -Name "hacbox-desktop" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-if (-not $SkipCore) {
-    Get-Process -Name "hacbox-core" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-}
-Start-Sleep -Milliseconds 400
-
-$svc = Get-Service -Name "HacBoxCoreService" -ErrorAction SilentlyContinue
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$svcWasRunning = ($null -ne $svc -and $svc.Status -eq 'Running')
-if ($svcWasRunning -and $isAdmin -and -not $SkipCore) {
-    Write-Host "[HacBox] Stopping HacBoxCoreService for clean upgrade..." -ForegroundColor Yellow
-    Stop-Service -Name "HacBoxCoreService" -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 600
-}
-
-Write-Host "[HacBox] Installing to $InstallDir ..." -ForegroundColor Cyan
+# Keep the SCM binding, protected copies, and rollback in the native updater.
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-
-# Clean up stale .old binaries from prior in-place upgrades
-Get-ChildItem -Path (Join-Path $InstallDir "resources\bin") -Filter "*.old" -ErrorAction SilentlyContinue |
-    Remove-Item -Force -ErrorAction SilentlyContinue
-
-# If a running LocalSystem HacBoxCoreService still holds binaries open (non-admin install),
-# skip overwriting hash-identical binaries, or rename changed locked files aside.
-$BinDir = Join-Path $InstallDir "resources\bin"
-$UnpackedBinDir = Join-Path $UnpackedDir "resources\bin"
-$CoreRenamedAside = $false
-$SkipLockedFiles = @()
-
-foreach ($fname in @("hacbox-core.exe", "WinDivert.dll", "WinDivert64.sys")) {
-    $dstFile = Join-Path $BinDir $fname
-    $srcFile = Join-Path $UnpackedBinDir $fname
-    if ((Test-Path $dstFile) -and (Test-Path $srcFile)) {
-        if ($SkipCore -and $fname -eq "hacbox-core.exe") {
-            $SkipLockedFiles += $fname
-            continue
-        }
-        $sameHash = $false
-        try {
-            $h1 = (Get-FileHash -Algorithm SHA256 -Path $dstFile).Hash
-            $h2 = (Get-FileHash -Algorithm SHA256 -Path $srcFile).Hash
-            $sameHash = ($h1 -eq $h2)
-        } catch { }
-        if ($sameHash) {
-            $SkipLockedFiles += $fname
-            continue
-        }
-        try {
-            Remove-Item -Path $dstFile -Force -ErrorAction Stop
-        } catch {
-            $oldName = "$fname.$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()).old"
-            try {
-                Move-Item -Path $dstFile -Destination (Join-Path $BinDir $oldName) -Force -ErrorAction Stop
-                if ($fname -eq "hacbox-core.exe") { $CoreRenamedAside = $true }
-                Write-Host "[HacBox] Running service binary moved aside ($oldName); installing updated $fname..." -ForegroundColor Yellow
-            } catch {
-                $SkipLockedFiles += $fname
-                Write-Host "[HacBox] $fname is currently locked by service; keeping existing file in place." -ForegroundColor Yellow
-            }
-        }
+if ($SkipCore) {
+    $root = $InstallDir.TrimEnd('\') + '\'
+    Get-Process -Name 'HacBox','hacbox-desktop' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } |
+        Stop-Process -Force -ErrorAction Stop
+    & robocopy $UnpackedDir $InstallDir /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NC /NS /XF hacbox-core.exe WinDivert.dll WinDivert64.sys | Out-Null
+    if ($LASTEXITCODE -gt 7) { throw "robocopy install failed with exit code $LASTEXITCODE" }
+    $global:LASTEXITCODE = 0
+} else {
+    $updater = Join-Path $UnpackedDir 'resources\bin\hacbox-core.exe'
+    if (-not (Test-Path -LiteralPath $updater -PathType Leaf)) { throw "Missing staged core executable" }
+    $planFile = New-TemporaryFile
+    try {
+        $plan = @{ sourceDir = $UnpackedDir; installDir = $InstallDir; keepSource = $true }
+        [IO.File]::WriteAllText($planFile.FullName, ($plan | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        & $updater --apply-update $planFile.FullName
+        if ($LASTEXITCODE -ne 0) { throw "Native HacBox install failed with exit code $LASTEXITCODE" }
+    } finally {
+        Remove-Item -LiteralPath $planFile.FullName -Force
     }
 }
 
-# Sync staged pure-Rust bundle cleanly into $InstallDir without hanging on locked files
-$roboArgs = @($UnpackedDir, $InstallDir, "/E", "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS")
-if ($SkipLockedFiles.Count -gt 0) {
-    $roboArgs += "/XF"
-    $roboArgs += $SkipLockedFiles
-}
-& robocopy @roboArgs | Out-Null
-if ($LASTEXITCODE -gt 7) {
-    throw "robocopy install failed with exit code $LASTEXITCODE"
-}
-$global:LASTEXITCODE = 0
-
-if ($svcWasRunning -and $isAdmin -and -not $SkipCore) {
-    Write-Host "[HacBox] Restarting HacBoxCoreService..." -ForegroundColor Cyan
-    Start-Service -Name "HacBoxCoreService" -ErrorAction SilentlyContinue
-} elseif ($CoreRenamedAside) {
-    Write-Host "[HacBox] Note: HacBoxCoreService is still running the previous binary in memory; restart service or reboot to switch service to the new binary." -ForegroundColor Yellow
-}
-
 $ExePath = Join-Path $InstallDir "HacBox.exe"
-$IconPath = Join-Path $InstallDir "resources\icons\icon.ico"
-$ShortcutIcon = if (Test-Path $IconPath) { "$IconPath,0" } else { "$ExePath,0" }
+# Use the same embedded icon as the MSI shortcuts.
+$ShortcutIcon = "$ExePath,0"
 
 if ($CreateShortcuts) {
     $WshShell = New-Object -ComObject WScript.Shell

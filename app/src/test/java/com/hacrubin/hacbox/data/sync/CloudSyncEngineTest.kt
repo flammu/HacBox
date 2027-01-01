@@ -205,17 +205,24 @@ class CloudSyncEngineTest {
 
     @Test
     fun restoreKeepsDeviceStateAcrossRenumbering() {
-        val local = comparisonState(50, 100)
+        val local = comparisonState(50, 100).let { state ->
+            state.copy(settings = state.settings.copy(
+                selectedGroupId = 50, selectedProfileId = 100,
+                smartMode = state.settings.smartMode.copy(enabled = true, active = true, activeGroupId = 50, priorityRules = "local-choice:2"),
+            ))
+        }
         val base = comparisonState(1, 10)
         val remote = base.copy(
             settings = base.settings.copy(
                 outboundMode = OutboundMode.DIRECT, proxyGridColumns = 4,
+                smartMode = base.settings.smartMode.copy(priorityRules = "remote-choice:3"),
                 proxySortMode = com.hacrubin.hacbox.data.model.ProxySortMode.LATENCY_ASC,
             ),
             policyGroups = listOf(base.policyGroups.single().copy(selected = "direct")),
         )
         val (payload, _) = CloudSyncEngine.composePushPayload(remote, null, SyncModuleIds.ALL, "Desktop")
         // Shared with TestRestoreKeepsDeviceStateAcrossRenumbering in the desktop engine.
+        assertFalse(payload.modules.values.any { "remote-choice" in it.data.toString() || "smartMode" in it.data.toString() })
         assertEquals("24a04d05481a4af2", payload.modules[SyncModuleIds.SUBSCRIPTIONS]?.hash)
         val raw = CloudSyncCrypto.encodeEnvelope(payload, "")
         val modules = listOf(SyncModuleIds.ROUTING, SyncModuleIds.POLICY_GROUPS, SyncModuleIds.PROXY_NETWORK)
@@ -250,6 +257,29 @@ class CloudSyncEngineTest {
             val (groups, profiles) = result.groupsAndProfiles!!
             val p = profiles.single()
             val g = groups.single()
+            assertEquals(local.settings.smartMode, result.settings.smartMode)
+            // The commit step, after Room assigns IDs, remaps the local selection.
+            val groupRec = CloudSyncEngine.reconcilePreservedGroupRefs(local.groups, groups)
+            val nodeRec = CloudSyncEngine.reconcilePreservedNodeRefs(local.profiles, profiles, groupRec, local.groups, groups)
+            val committed = CloudSyncPendingCommitStore.applyUnifiedSyncedSettings(
+                local.settings, payload, listOf(SyncModuleIds.SUBSCRIPTIONS), 1000L,
+                local.groups, local.profiles, true, listOf(g.id), mapOf(g.id to listOf(p.id)), nodeRec, groupRec,
+                insertedProfiles = profiles,
+            ).first
+            assertEquals(local.settings.smartMode.copy(activeGroupId = g.id), committed.smartMode)
+            assertEquals(p.id, committed.selectedProfileId)
+            val deleted = CloudSyncEngine.reconcileSelectedSettings(
+                local.settings, nodeRec, CloudSyncEngine.reconcilePreservedGroupRefs(local.groups, emptyList()),
+                emptyList(), emptyMap(),
+            )
+            assertEquals(local.settings.smartMode.deselect(), deleted.smartMode)
+            val emptyGroup = CloudSyncEngine.reconcileSelectedSettings(
+                local.settings, CloudSyncEngine.reconcilePreservedNodeRefs(emptyList(), emptyList()), groupRec,
+                listOf(g.id, 7L), mapOf(g.id to emptyList(), 7L to listOf(70L)),
+            )
+            assertEquals(local.settings.smartMode.deselect(), emptyGroup.smartMode)
+            assertEquals(7L, emptyGroup.selectedGroupId)
+            assertEquals(1, profiles.size)
             assertEquals(35, p.latencyMs)
             assertEquals(123L, p.uplinkBytes)
             assertEquals(456L, p.downlinkBytes)
@@ -270,6 +300,90 @@ class CloudSyncEngineTest {
             """{"protocol":"NAIVE","config":{"protocol":"NAIVE","server":"n.example","serverPort":443}}""",
         )
         assertFalse(legacy.config.naiveUot)
+    }
+
+    @Test
+    fun reconcileSmartModeDeselectsWhenAllRemappedGroupProfilesIneligible() {
+        val local = comparisonState(50, 100)
+        val group = ProxyGroupEntity(
+            id = 1L, type = "SUBSCRIPTION", name = "S", subscriptionUrl = "https://sub.example/test",
+        )
+        val groupRec = CloudSyncEngine.reconcilePreservedGroupRefs(local.groups, listOf(group))
+        fun profile(id: Long, name: String, protocol: String = "VLESS") = ProxyProfileEntity(
+            id = id, groupId = 1L, name = name, protocol = protocol,
+            server = "node$id.example", serverPort = 443,
+            configJson = """{"protocol":"$protocol","server":"node$id.example","serverPort":443}""",
+        )
+        fun runReconcile(
+            smart: com.hacrubin.hacbox.data.model.SmartModeSettings,
+            newProfiles: List<ProxyProfileEntity>,
+        ): AppSettings {
+            val cur = local.settings.copy(
+                selectedGroupId = 50L,
+                selectedProfileId = 100L,
+                smartMode = smart,
+            )
+            val nodeRec = CloudSyncEngine.reconcilePreservedNodeRefs(
+                local.profiles, newProfiles, groupRec, local.groups, listOf(group),
+            )
+            return CloudSyncEngine.reconcileSelectedSettings(
+                cur = cur,
+                nodeRec = nodeRec,
+                groupRec = groupRec,
+                insertedGroupIds = listOf(1L),
+                insertedProfileByGroup = mapOf(1L to newProfiles.map { it.id }),
+                insertedProfiles = newProfiles,
+            )
+        }
+
+        val baseSmart = local.settings.smartMode.copy(enabled = true, active = true, activeGroupId = 50L)
+        fun expectOff(smart: com.hacrubin.hacbox.data.model.SmartModeSettings, profiles: List<ProxyProfileEntity>) =
+            assertEquals(smart.toString(), smart.deselect(), runReconcile(smart, profiles).smartMode)
+        fun expectOn(smart: com.hacrubin.hacbox.data.model.SmartModeSettings, profiles: List<ProxyProfileEntity>) =
+            assertEquals(smart.toString(), smart.copy(activeGroupId = 1L), runReconcile(smart, profiles).smartMode)
+
+        // 1. Only info node in remapped group -> deselected when excludeInfoNodes=true, kept when false
+        val infoOnly = listOf(profile(11L, "剩余流量: 100GB"))
+        expectOff(baseSmart.copy(excludeInfoNodes = true), infoOnly)
+        expectOn(baseSmart.copy(excludeInfoNodes = false), infoOnly)
+
+        // 2. Only CUSTOM or SHADOWTLS nodes -> deselected
+        expectOff(baseSmart, listOf(profile(12L, "HK-Custom", "CUSTOM")))
+        expectOff(baseSmart, listOf(profile(13L, "HK-STLS", "SHADOWTLS")))
+
+        // 3. Include / exclude regex filters out all profiles -> deselected; matching profile -> stays active
+        val jpOnly = listOf(profile(14L, "JP-Tokyo"))
+        expectOff(baseSmart.copy(includeRegex = "(?i)HK|SG"), jpOnly)
+        expectOff(baseSmart.copy(excludeRegex = "(?i)JP"), jpOnly)
+        val mixed = listOf(profile(11L, "Expire 2026-12-31"), profile(15L, "HK-01"))
+        expectOn(baseSmart.copy(includeRegex = "(?i)HK"), mixed)
+        expectOn(baseSmart, jpOnly)
+
+        // 4. Lookahead regex & invalid regex
+        expectOff(baseSmart.copy(includeRegex = "(?i)^(?!.*JP).*$"), jpOnly)
+        expectOn(baseSmart.copy(includeRegex = "(?i)^(?!.*JP).*$"), mixed)
+        expectOff(baseSmart.copy(includeRegex = "[unclosed"), mixed)
+
+        // 5. End-to-end applyUnifiedSyncedSettings path deselects Smart when restored subscription has only ineligible nodes
+        val remoteIneligible = local.copy(groups = listOf(group), profiles = infoOnly)
+        val (payload, _) = CloudSyncEngine.composePushPayload(remoteIneligible, null, listOf(SyncModuleIds.SUBSCRIPTIONS), "Desktop")
+        val nodeRec = CloudSyncEngine.reconcilePreservedNodeRefs(local.profiles, infoOnly, groupRec, local.groups, listOf(group))
+        val committed = CloudSyncPendingCommitStore.applyUnifiedSyncedSettings(
+            cur = local.settings.copy(selectedGroupId = 50L, selectedProfileId = 100L, smartMode = baseSmart),
+            remote = payload,
+            selectedModules = listOf(SyncModuleIds.SUBSCRIPTIONS),
+            nowMs = 1000L,
+            usedGroupsForPull = local.groups,
+            usedProfilesForPull = local.profiles,
+            subsApplied = true,
+            insertedGroupIds = listOf(1L),
+            insertedProfileByGroup = mapOf(1L to infoOnly.map { it.id }),
+            nodeRec = nodeRec,
+            groupRec = groupRec,
+            insertedProfiles = infoOnly,
+        ).first
+        assertEquals(baseSmart.deselect(), committed.smartMode)
+        assertEquals(11L, committed.selectedProfileId)
     }
 
 
@@ -856,8 +970,9 @@ class CloudSyncEngineTest {
         assertEquals("node:10", rec.reconcileRuleOutbound("node:10"))
         // Moved node at colliding ID 42 remaps cleanly to ID 88 instead of hijacking to US-Different!
         assertEquals("node:88", rec.reconcileRuleOutbound("node:42"))
+        assertEquals("node:88", rec.reconcileRuleOutbound("chain:42"))
         // Deleted node at colliding ID 55 falls back safely to "proxy" instead of routing via EU-Different!
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:55"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:55"))
         // Non-node outbounds stay untouched.
         assertEquals("direct", rec.reconcileRuleOutbound("direct"))
         assertEquals("pg:Auto", rec.reconcileRuleOutbound("pg:Auto"))
@@ -943,9 +1058,9 @@ class CloudSyncEngineTest {
             ),
         )
         val rec = CloudSyncEngine.reconcilePreservedNodeRefs(oldProfiles, newProfiles)
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:10"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:10"))
         assertEquals("node:20", rec.reconcileRuleOutbound("node:20"))
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:30"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:30"))
         assertNull(rec.reconcileProfileId(10L))
         assertEquals(20L, rec.reconcileProfileId(20L))
         assertNull(rec.reconcileProfileId(30L))
@@ -1014,7 +1129,7 @@ class CloudSyncEngineTest {
             selectedModules = listOf(SyncModuleIds.ROUTING),
             localProfiles = deviceBProfiles,
         )
-        assertEquals("proxy", failClosed.rules?.single()?.outbound)
+        assertEquals("block", failClosed.rules?.single()?.outbound)
     }
 
     @Test
@@ -1164,7 +1279,7 @@ class CloudSyncEngineTest {
                 ProxyProfileEntity(id = 99L, groupId = 1L, name = "Local99", protocol = "VLESS", server = "l99.test", serverPort = 443),
             ),
         )
-        assertEquals("proxy", rec.reconcileRuleOutbound("node:99"))
+        assertEquals("block", rec.reconcileRuleOutbound("node:99"))
         assertNull(rec.reconcileProfileId(99L))
     }
 
@@ -1243,7 +1358,7 @@ class CloudSyncEngineTest {
             newGroups = listOf(subBNew),
         )
         assertNull("same generic name across different sub/server/UUID must be rejected", crossSubNodeRec.reconcileProfileId(10L))
-        assertEquals("proxy", crossSubNodeRec.reconcileRuleOutbound("node:10"))
+        assertEquals("block", crossSubNodeRec.reconcileRuleOutbound("node:10"))
 
         // P1-03: proxy_network-only pull reconciles overrideJson node refs & drops stale deleted nodes!
         val proxyNetDev = AndroidSyncState(
@@ -1343,6 +1458,32 @@ class CloudSyncEngineTest {
         )
         assertEquals("b55fbecb971cc917", vecPayload.modules[SyncModuleIds.ROUTING]?.hash)
         assertEquals("d720a1d185185a2e", vecPayload.modules[SyncModuleIds.POLICY_GROUPS]?.hash)
+    }
+
+    @Test
+    fun repeatedPushOfFullConfigKeepsDesktopRuleOccurrencesAndIds() {
+        val base = comparisonState(7L, 42L)
+        val desktop = RoutingRuleEntity(
+            id = 11L, name = "Desktop", originGroupId = 7L, processNames = "demo.exe",
+            orderIndex = 1, outbound = "node:42", protocols = "tls",
+        )
+        val local = base.copy(
+            groups = listOf(base.groups.single().copy(importMode = "FULL_CONFIG")),
+            rules = base.rules + desktop + desktop.copy(id = 12L),
+        )
+        val both = listOf(SyncModuleIds.SUBSCRIPTIONS, SyncModuleIds.ROUTING)
+        var remote = CloudSyncEngine.composePushPayload(local, null, both, "Phone").first
+        val renumbered = local.copy(rules = local.rules.map { it.copy(id = it.id + 100) })
+        for (modules in listOf(both, listOf(SyncModuleIds.ROUTING), both)) {
+            remote = CloudSyncEngine.composePushPayload(renumbered, remote, modules, "Phone").first
+            val rules = CloudSyncCompactJson.decodeFromJsonElement(
+                RoutingModuleData.serializer(), remote.modules.getValue(SyncModuleIds.ROUTING).data,
+            ).rules
+            assertEquals(3, rules.size)
+            val kept = rules.filter { it.processNames == "demo.exe" }
+            assertEquals(listOf(11L, 12L), kept.map { it.id })
+            assertTrue(kept.all { it.originGroupId == 7L && it.outbound == "node:42" && it.protocols == "tls" })
+        }
     }
 
     @Test

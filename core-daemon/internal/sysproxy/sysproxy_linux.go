@@ -742,6 +742,9 @@ func Disable(_ string) error {
 
 	mu.Lock()
 	defer mu.Unlock()
+	if activeServer == "" {
+		return nil
+	}
 	return clearLocked(ctx, activeServer)
 }
 

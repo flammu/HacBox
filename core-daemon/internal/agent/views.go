@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/config"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 	"github.com/hacrubin/hacbox/core-shared/agentmcp"
+	"github.com/hacrubin/hacbox/core-shared/topology"
 	"github.com/sagernet/sing-box/log"
 )
 
@@ -54,6 +56,7 @@ func ReadView(method string, params json.RawMessage, state model.StateSnapshot, 
 }
 
 func label(s string) string        { return agentmcp.Label(s) }
+func regexLabel(s string) string   { return agentmcp.RegexLabel(s) }
 func domainLabel(s string) string  { return agentmcp.DomainLabel(s) }
 func ruleSetLabel(s string) string { return agentmcp.RuleSetLabel(s) }
 
@@ -86,6 +89,7 @@ func maskedHost(host string) string {
 func RedactStatus(state model.StateSnapshot) map[string]any {
 	s, st := state.Settings, state.Status
 	return map[string]any{
+		"smart": SmartStatus(state),
 		"state": st.State, "outboundMode": s.OutboundMode, "permission": s.AgentControl.Permission,
 		"activeProfileId": st.ActiveProfileId, "selectedProfileId": s.SelectedProfileId,
 		"selectedGroupId": s.SelectedGroupId, "connectedSinceMs": st.ConnectedSinceMs,
@@ -167,7 +171,7 @@ func RedactSettings(s model.AppSettings) map[string]any {
 		detourMode = "PROXY"
 	}
 	return map[string]any{
-		"outboundMode": s.OutboundMode, "systemProxyEnabled": s.SystemProxyEnabled, "tunEnabled": s.TunEnabled,
+		"outboundMode": s.OutboundMode, "coreLogLevel": model.NormalizeCoreLogLevel(s.CoreLogLevel), "systemProxyEnabled": s.SystemProxyEnabled, "tunEnabled": s.TunEnabled,
 		"winBridgeEnabled": s.WinBridgeEnabled, "mixedPort": s.MixedPort, "allowLan": s.AllowLan, "strictRoute": s.StrictRoute,
 		"ipv6Mode": s.Ipv6Mode, "tunMtu": s.TunMtu, "tunStack": s.TunStack, "ruleSetSource": s.RuleSetSource,
 		"sniffEnabled": s.SniffEnabled, "resolveDestination": s.ResolveDestination, "bypassLan": s.BypassLan, "bypassLanInCore": s.BypassLanInCore,
@@ -406,6 +410,7 @@ func connectionRuleType(rule string) string {
 }
 
 func RedactConnections(items []model.ActiveConnection) []map[string]any {
+	nowMs := time.Now().UnixMilli()
 	out := make([]map[string]any, 0, len(items))
 	for _, c := range items {
 		host, portText, err := net.SplitHostPort(c.Destination)
@@ -415,9 +420,34 @@ func RedactConnections(items []model.ActiveConnection) []map[string]any {
 		if host == "" {
 			host = c.Domain
 		}
-		row := map[string]any{"id": c.ID, "network": label(c.Network), "protocol": label(c.Protocol), "outbound": label(c.Outbound),
-			"destinationHostMasked": maskedHost(host), "ruleType": connectionRuleType(c.Rule),
-			"processName": label(c.ProcessName), "startTimeMs": c.StartTimeMs, "upload": c.Upload, "download": c.Download}
+		row := map[string]any{
+			"id":                    c.ID,
+			"network":               label(c.Network),
+			"protocol":              label(c.Protocol),
+			"outbound":              label(c.Outbound),
+			"isDirect":              c.IsDirect,
+			"destinationHostMasked": maskedHost(host),
+			"ruleType":              connectionRuleType(c.Rule),
+			"processName":           label(c.ProcessName),
+			"startTimeMs":           c.StartTimeMs,
+			"upload":                c.Upload,
+			"download":              c.Download,
+		}
+		if c.StartTimeMs > 0 && nowMs >= c.StartTimeMs {
+			row["durationMs"] = nowMs - c.StartTimeMs
+		}
+		if c.Inbound != "" {
+			row["inbound"] = label(c.Inbound)
+		}
+		if c.OutboundType != "" {
+			row["outboundType"] = label(c.OutboundType)
+		}
+		if len(c.Chains) > 0 {
+			row["chains"] = labels(c.Chains)
+		}
+		if c.FakeIP {
+			row["fakeIp"] = true
+		}
 		if port, err := strconv.ParseUint(portText, 10, 16); err == nil && port > 0 {
 			row["destinationPort"] = int(port)
 		}
@@ -439,4 +469,93 @@ func RedactTraffic(s model.CoreStatsSnapshot) map[string]any {
 		"proxyUplinkTotal": s.ProxyUplinkTotal, "proxyDownlinkTotal": s.ProxyDownlinkTotal,
 		"directUplinkTotal": s.DirectUplinkTotal, "directDownlinkTotal": s.DirectDownlinkTotal,
 		"uplinkRate": s.UplinkRate, "downlinkRate": s.DownlinkRate, "activeConnections": s.ActiveConnections}
+}
+
+// The persisted selection survives DIRECT and stopped sessions. Never report
+// the fallback profile as the live Smart leaf.
+func SmartStatus(state model.StateSnapshot) map[string]any {
+	st := state.Settings
+	cfg := st.SmartMode
+	active := cfg.Enabled && cfg.Active && !st.PolicyGroupsEnabled && !strings.EqualFold(st.OutboundMode, "DIRECT")
+	out := map[string]any{"enabled": cfg.Enabled, "active": active, "activeGroupId": cfg.ActiveGroupID,
+		"running": false, "resolvedNodeId": int64(0), "resolvedNodeName": "", "delayMs": 0}
+	if !active || state.Status.State != model.StateRunning {
+		return out
+	}
+	for _, g := range state.RuntimeGroups {
+		if g.Type != "smart" || g.Tag != "proxy" {
+			continue
+		}
+		out["running"] = true
+		id, ok := topology.ParseProfileIDFromTag(g.Resolved)
+		for _, p := range state.Profiles {
+			if ok && p.ID == id && p.GroupID == cfg.ActiveGroupID {
+				out["resolvedNodeId"], out["resolvedNodeName"], out["delayMs"] = id, label(p.Name), g.DelayMs
+				break
+			}
+		}
+		break
+	}
+	return out
+}
+
+func SmartView(state model.StateSnapshot, groupID int64) (map[string]any, error) {
+	cfg := state.Settings.SmartMode
+	if groupID > 0 {
+		found := false
+		for _, g := range state.Groups {
+			if g.ID == groupID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, ErrInvalid
+		}
+	}
+	out := SmartStatus(state)
+	eff := cfg.EffectiveForGroup(groupID)
+	if _, err := eff.CandidateFilter(); err != nil {
+		return nil, ErrConfig
+	}
+	_, custom := cfg.GroupOverrides[strconv.FormatInt(groupID, 10)]
+	out["groupOverride"] = custom
+	out["effective"] = map[string]any{
+		"strategy": label(eff.Strategy), "latencyWeight": eff.LatencyWeight, "stabilityWeight": eff.StabilityWeight, "throughputWeight": eff.ThroughputWeight,
+		"stickySession": eff.StickySession, "stickyTtlSec": eff.StickyTTLSec, "toleranceMs": eff.ToleranceMs, "fastFailover": eff.FastFailover,
+		"probeIntervalSec": eff.ProbeIntervalSec, "excludeInfoNodes": eff.ExcludeInfoNodes, "includeRegex": regexLabel(eff.IncludeRegex),
+		"excludeRegex": regexLabel(eff.ExcludeRegex), "excludedNodeNames": labels(eff.ExcludedNodeNames), "priorityRules": regexLabel(eff.PriorityRules),
+	}
+	candidateGroup := groupID
+	if candidateGroup == 0 {
+		if cfg.Active && cfg.ActiveGroupID > 0 {
+			candidateGroup = cfg.ActiveGroupID
+		} else {
+			candidateGroup = state.Settings.SelectedGroupId
+		}
+	}
+	candEff := eff
+	if candidateGroup != groupID {
+		candEff = cfg.EffectiveForGroup(candidateGroup)
+	}
+	eligible, err := candEff.CandidateFilter()
+	if err != nil {
+		return nil, ErrConfig
+	}
+	_, candCustom := cfg.GroupOverrides[strconv.FormatInt(candidateGroup, 10)]
+	ids := []int64{}
+	for _, p := range state.Profiles {
+		if p.GroupID != candidateGroup || p.ID <= 0 {
+			continue
+		}
+		proto := strings.TrimSpace(string(p.Protocol))
+		if proto == "" {
+			proto = string(p.Config.Protocol)
+		}
+		if eligible(p.Name, proto) {
+			ids = append(ids, p.ID)
+		}
+	}
+	out["candidateGroupId"], out["candidateGroupOverride"], out["candidateCount"], out["candidateIds"] = candidateGroup, candCustom, len(ids), ids
+	return out, nil
 }

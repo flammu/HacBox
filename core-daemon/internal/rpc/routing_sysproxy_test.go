@@ -3,9 +3,11 @@ package rpc
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/cloudsync"
+	"github.com/hacrubin/hacbox/core-daemon/internal/config"
 	"github.com/hacrubin/hacbox/core-daemon/internal/engine"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
@@ -34,7 +37,7 @@ func newIsolatedRPCServer(t *testing.T) *Server {
 	}
 }
 
-func TestEffectiveSysProxyBypassIsolatesActiveProfile(t *testing.T) {
+func TestEffectiveSysProxyBypassExcludesManualRules(t *testing.T) {
 	s := newIsolatedRPCServer(t)
 	inactive, err := s.store.SaveRoutingProfile(model.RoutingProfile{Name: "Campus"}, false)
 	if err != nil {
@@ -50,11 +53,12 @@ func TestEffectiveSysProxyBypassIsolatesActiveProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := s.store.SaveRule(model.RoutingRule{
-		ProfileID: model.DefaultRoutingProfileID,
-		Enabled:   true,
-		Name:      "Default Direct",
-		Domains:   "active-direct.example",
-		Outbound:  "direct",
+		ProfileID:      model.DefaultRoutingProfileID,
+		Enabled:        true,
+		Name:           "Default Direct",
+		Domains:        "active-direct.example",
+		DomainSuffixes: "internal.example",
+		Outbound:       "direct",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +68,8 @@ func TestEffectiveSysProxyBypassIsolatesActiveProfile(t *testing.T) {
 		slices.Contains(snap.EffectiveSysProxyBypass, "demo.example") {
 		t.Fatalf("inactive profile domains leaked into effectiveSysProxyBypass: %v", snap.EffectiveSysProxyBypass)
 	}
-	if !slices.Contains(snap.EffectiveSysProxyBypass, "active-direct.example") {
-		t.Fatalf("active profile direct domain missing from effectiveSysProxyBypass: %v", snap.EffectiveSysProxyBypass)
+	if snap.EffectiveSysProxyBypass == nil || len(snap.EffectiveSysProxyBypass) != 0 {
+		t.Fatalf("manual rules must stay in core: %v", snap.EffectiveSysProxyBypass)
 	}
 
 	// GLOBAL mode must never emit rule-based OS bypass exceptions.
@@ -778,5 +782,106 @@ func TestRuleSetUpdateUnchangedSkipsCoreReload(t *testing.T) {
 	if enableCalls.Load() != initEnable || disableCalls.Load() != initDisable {
 		t.Fatalf("ruleset reload churned OS system proxy: enable=%d->%d disable=%d->%d",
 			initEnable, enableCalls.Load(), initDisable, disableCalls.Load())
+	}
+}
+
+func TestManualDirectMixedInboundTraffic(t *testing.T) {
+	for _, tc := range []struct {
+		host, suffix string
+		routing      bool
+	}{
+		{"office.example", "", true},
+		{"site.campus.example", "campus.example", true},
+		{"site.campus.example", "campus.example", false},
+	} {
+		t.Run(fmt.Sprintf("%s-routing-%t", tc.host, tc.routing), func(t *testing.T) {
+			s := newTestRPCServer(t)
+			settings, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.OutboundMode = "RULE"
+				st.SystemProxyEnabled = true
+				st.DirectDns = "192.0.2.1"
+				st.EnableDnsRouting = tc.routing
+				st.ResolveDestination = false
+				st.LocalDnsDomainSuffixes = tc.suffix
+				st.BypassLanInCore = false
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rule := model.RoutingRule{Name: "Office", Enabled: true, Outbound: "direct", DomainSuffixes: tc.suffix}
+			if tc.suffix == "" {
+				rule.Domains = tc.host
+			}
+			rule, err = s.store.SaveRule(rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.stateSnapshot().EffectiveSysProxyBypass; len(got) != 0 {
+				t.Fatalf("OS bypass: %v", got)
+			}
+			raw, err := config.BuildRuntimeConfig(model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "127.0.0.1", ServerPort: 1}, settings, []model.RoutingRule{rule}, nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep the generated DNS rules, but isolate both resolvers from the host.
+			var doc map[string]any
+			if err = json.Unmarshal([]byte(raw), &doc); err != nil {
+				t.Fatal(err)
+			}
+			servers := doc["dns"].(map[string]any)["servers"].([]any)
+			for i, item := range servers {
+				tag := item.(map[string]any)["tag"].(string)
+				if tag != "dns-local" && tag != "dns-direct" {
+					continue
+				}
+				records := map[string]string{"unused.example": "192.0.2.1"}
+				if (tag == "dns-local") == (tc.suffix != "") {
+					records[tc.host] = "127.0.0.1"
+				}
+				servers[i] = map[string]any{"type": "hosts", "tag": tag, "predefined": records}
+			}
+			data, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Start only the core. No OS proxy driver is involved.
+			if err := s.engine.Start(string(data)); err != nil {
+				t.Fatal(err)
+			}
+			defer s.engine.Stop()
+			// Keep the response in flight until the active connection is inspected.
+			release := make(chan struct{})
+			const payload = "direct response"
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, payload)
+				w.(http.Flusher).Flush()
+				<-release
+			}))
+			defer target.Close()
+			defer close(release)
+			proxy, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", settings.MixedPort))
+			client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}, Timeout: 4 * time.Second}
+			defer client.CloseIdleConnections()
+			resp, err := client.Get(strings.Replace(target.URL, "127.0.0.1", tc.host, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body := make([]byte, len(payload))
+			if _, err = io.ReadFull(resp.Body, body); err != nil || string(body) != payload {
+				t.Fatalf("direct response %q: %v", body, err)
+			}
+			conns := s.engine.Connections()
+			if len(conns) != 1 || conns[0].Outbound != "direct" || !strings.Contains(conns[0].Rule, "example") {
+				t.Fatalf("active connection: %+v", conns)
+			}
+			// The peer can read the payload before the writer accounts for it.
+			waitForCondition(t, time.Second, "direct traffic accounted", func() bool {
+				return s.engine.Stats().DirectDownlinkTotal > 0
+			})
+			if st := s.engine.Stats(); st.ProxyDownlinkTotal != 0 {
+				t.Fatalf("traffic: %+v", st)
+			}
+		})
 	}
 }

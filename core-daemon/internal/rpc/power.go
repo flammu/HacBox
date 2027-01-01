@@ -418,7 +418,7 @@ func (s *Server) recoverCoreLocked() error {
 	// The desktop or the detached core will check ownership once recovery succeeds.
 	return s.startCoreWithOptionsLocked(nil, startCoreOptions{
 		allowControllerFallback: true,
-		preserveSystemProxy:     platformSupportsPowerProxySync(),
+		preserveSystemProxy:     platformSupportsPowerProxySync() && (s.activeSysProxy || !s.manageSysProxyInCore()),
 	})
 }
 
@@ -902,6 +902,7 @@ func (s *Server) executeControlledRecoveryWithBudget(
 					s.stuckPauseStreak = 0
 					if s.recoveryCycleEpoch == expectedPowerEpoch {
 						s.recoveryCycleActive = false
+						s.wantRunningAfterRecovery = false
 					}
 					if s.pendingResume.dispatching {
 						s.pendingResume = pendingResumeState{}
@@ -1368,6 +1369,7 @@ func (s *Server) tickRecoveryWatchdog(now time.Time) {
 				s.powerEpoch == p.powerEpoch &&
 				!s.deviceSuspended {
 				s.pendingResume = pendingResumeState{}
+				s.wantRunningAfterRecovery = false
 				s.stuckPauseStreak = 0
 				s.winBridgeWaiting = false
 				s.winBridgeRecovering = false

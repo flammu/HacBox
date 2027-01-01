@@ -185,7 +185,10 @@ func readKeyValueLine(path, key string) string {
 
 func upsertKeyValueLine(path, key, val string) error {
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	raw, _ := os.ReadFile(path)
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	keyLow := strings.ToLower(key)
 	updated := false
@@ -258,7 +261,10 @@ func readSimpleIniKey(path, section, key string) string {
 
 func upsertIniSectionKey(path, section, key, val string, quoteVal bool) error {
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	raw, _ := os.ReadFile(path)
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	formattedVal := val
 	if quoteVal {

@@ -20,6 +20,15 @@ class SubscriptionCandidateTest {
     )
 
     @Test
+    fun smartIsScopedToTheSubscriptionUnderValidation() {
+        val state = current.copy(smartMode = current.smartMode.copy(enabled = true, active = true, activeGroupId = 2))
+        val candidates = HacBoxRepository.subscriptionCandidates(state, 1, incoming, active, true, emptyMap())
+        assertEquals(state.smartMode.deselect(), candidates.first().smartMode)
+        assertEquals(state.smartMode, candidates.last().smartMode)
+        assertEquals(true, state.smartMode.active)
+    }
+
+    @Test
     fun policyAndChainDependenciesCheckBothGroupsWithStagedOverrides() {
         fun candidates(policy: Boolean, chain: Boolean) = HacBoxRepository.subscriptionCandidates(
             current.copy(policyGroupsEnabled = policy),
@@ -239,10 +248,23 @@ class SubscriptionCandidateTest {
         // Disabled rule referencing removed node does not affect live runtime either.
         assertEquals(false, nodeRemovalAffectsActiveRuntime(setOf(42L), ruleSettings, plainConfig, listOf(RoutingRuleEntity(id = 3L, name = "r3", enabled = false, outbound = "node:42")), "proxy"))
 
-        // Selected node, policy mode, active chain/detour, or enabled rule/final ref must trigger reload.
+        // Selected node, affected policy group, active detour/hop, or enabled rule/final ref must trigger reload.
         assertEquals(true, nodeRemovalAffectsActiveRuntime(setOf(10L), ruleSettings, plainConfig, listOf(directRule), "proxy"))
         assertEquals(true, nodeRemovalAffectsActiveRuntime(setOf(42L), ruleSettings.copy(policyGroupsEnabled = true), plainConfig, listOf(directRule), "proxy"))
-        assertEquals(true, nodeRemovalAffectsActiveRuntime(setOf(42L), ruleSettings, plainConfig.copy(detourRef = "node:99"), listOf(directRule), "proxy"))
+        assertEquals(
+            false,
+            nodeRemovalAffectsActiveRuntime(
+                setOf(42L),
+                ruleSettings.copy(policyGroupsEnabled = true),
+                plainConfig,
+                listOf(directRule),
+                "proxy",
+                policyGroupAffected = { false },
+            ),
+        )
+        // Unrelated non-chained detour does not trigger reload; deleting the actual detour hop does.
+        assertEquals(false, nodeRemovalAffectsActiveRuntime(setOf(42L), ruleSettings, plainConfig.copy(detourRef = "node:99"), listOf(directRule), "proxy"))
+        assertEquals(true, nodeRemovalAffectsActiveRuntime(setOf(99L), ruleSettings, plainConfig.copy(detourRef = "node:99"), listOf(directRule), "proxy"))
         assertEquals(true, nodeRemovalAffectsActiveRuntime(setOf(42L), ruleSettings, plainConfig, listOf(RoutingRuleEntity(id = 4L, name = "r4", enabled = true, outbound = "node:42")), "proxy"))
         assertEquals(true, nodeRemovalAffectsActiveRuntime(setOf(42L), ruleSettings, plainConfig, emptyList(), "node:42"))
         // Enabled rule pointing to a chained node conservatively triggers reload.

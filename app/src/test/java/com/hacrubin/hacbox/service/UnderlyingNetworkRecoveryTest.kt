@@ -478,4 +478,19 @@ class UnderlyingNetworkRecoveryTest {
         assertTrue(replacement.shouldResetCore)
         assertFalse(replacement.closeIdleConnections)
     }
+
+    @Test
+    fun unknownStartupNetworkDoesNotResetPendingHandshake() {
+        val state = UnderlyingNetworkStateMachine()
+        state.seedInitial(null)
+        val wifi = UnderlyingNetworkSnapshot(handle = 1)
+        val first = state.onPhysicalNetworkUpdate(wifi, "initial")
+        assertTrue(first.adoptNetwork && first.shouldWakeNetwork && first.syncInterfaceAndDns)
+        assertFalse(first.shouldResetCore)
+        assertFalse(state.onNetworkLost(2).shouldResetCore)
+        assertFalse(state.onPhysicalNetworkUpdate(wifi, "capabilities").shouldResetCore)
+        assertTrue(state.onNetworkLost(1).shouldResetCore)
+        assertTrue(state.onPhysicalNetworkUpdate(wifi, "recovered").shouldResetCore)
+        assertTrue(state.onPhysicalNetworkUpdate(wifi.copy(handle = 2), "switch").shouldResetCore)
+    }
 }

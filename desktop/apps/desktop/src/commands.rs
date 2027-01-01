@@ -141,6 +141,10 @@ pub enum AppCommand {
     },
 
     // Nodes, groups & subscriptions
+    SelectSmart(i64),
+    SmartAction {
+        reset: bool,
+    },
     SelectNode(i64),
     ActivateGroup(i64),
     SaveNode(Box<ProxyProfile>),
@@ -285,6 +289,7 @@ pub enum AppCommand {
     ResetTrafficStats {
         include_profiles: bool,
     },
+    ConnectionsVisibilityChanged(bool),
     RefreshConnections,
     CloseConnection(String),
     CloseAllConnections,
@@ -319,7 +324,11 @@ pub enum AppCommand {
     },
 
     // Cloud sync & backup
-    CloudSyncTest,
+    CloudSyncTest {
+        url: String,
+        username: String,
+        password: String,
+    },
     CloudSyncInspect,
     CloudSyncUpload {
         modules: Vec<String>,

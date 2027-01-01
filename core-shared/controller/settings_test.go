@@ -316,3 +316,30 @@ func TestClashCustomHost(t *testing.T) {
 		t.Fatalf("CheckEffectiveConflicts rejected non-overlapping hosts: %v", err)
 	}
 }
+
+func TestControllerRuntimeEqual(t *testing.T) {
+	a := Defaults()
+	b := Defaults()
+	b.Port = 19090
+	b.Secret = "changed-secret"
+	b.PanelURL = "https://other.example/ui"
+	b.Native.Port = 19091
+	b.Native.Secret = "changed-native"
+	b.Native.Dashboard = false
+	if !a.RuntimeEqual(b) {
+		t.Fatal("disabled controller field edits must be runtime-equal")
+	}
+
+	a.Enabled = true
+	a.Secret = "secret-1234"
+	a.PanelURL = "https://d.metacubex.one/"
+	b = a
+	b.PanelURL = "https://d.metacubex.one/subpath"
+	if !a.ClashRuntimeEqual(b) {
+		t.Fatal("same-origin PanelURL subpath edit must be runtime-equal")
+	}
+	b.PanelURL = "https://yacd.metacubex.one/"
+	if a.ClashRuntimeEqual(b) {
+		t.Fatal("different-origin PanelURL edit must not be runtime-equal (CORS origin changed)")
+	}
+}

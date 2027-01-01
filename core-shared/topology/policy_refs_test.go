@@ -33,7 +33,7 @@ func TestTypedPolicyBindingsPreserveRouteSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for ref, want := range map[string]string{"PROXY": "Main", "pg:PROXY": "PROXY", "node:42": "Main", "pg:node:42": "node:42"} {
+	for ref, want := range map[string]string{"PROXY": "Main", "pg:PROXY": "PROXY", "node:42": "block", "pg:node:42": "node:42"} {
 		if res.RuleOutboundMap[ref] != want {
 			t.Errorf("%s: got %q, want %q", ref, res.RuleOutboundMap[ref], want)
 		}

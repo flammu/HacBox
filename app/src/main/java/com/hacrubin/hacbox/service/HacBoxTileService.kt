@@ -36,9 +36,6 @@ class HacBoxTileService : TileService() {
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var listenJob: Job? = null
 
-    @Volatile
-    private var cachedSelectedName: String = ""
-
     companion object {
         fun requestTileRefresh(context: Context) {
             runCatching {
@@ -54,24 +51,17 @@ class HacBoxTileService : TileService() {
         listenJob = tileScope.launch {
             combine(
                 app.coreController.coreState,
-                app.coreController.activeProfileName,
+                app.coreController.activeOutboundTitle,
                 app.settingsRepository.settingsFlow,
             ) { state, activeName, settings ->
                 Triple(state, activeName, settings)
             }.collect { (state, activeName, settings) ->
                 val strings = resolveStrings(settings.language)
-                val resolvedName = if (settings.outboundMode == OutboundMode.DIRECT) {
-                    strings.modeDirect
-                } else {
-                    activeName.ifBlank {
-                        val selected = if (settings.selectedProfileId > 0L) {
-                            app.repository.getProfile(settings.selectedProfileId)?.name.orEmpty()
-                        } else {
-                            ""
-                        }
-                        cachedSelectedName = selected
-                        selected
-                    }
+                val resolvedName = when {
+                    state == CoreState.RUNNING -> activeName
+                    settings.outboundMode == OutboundMode.DIRECT -> strings.modeDirect
+                    settings.smartMode.forGroup(settings.selectedGroupId, settings.policyGroupsEnabled) != null -> "Smart"
+                    else -> app.repository.getProfile(settings.selectedProfileId)?.name.orEmpty()
                 }
                 renderTile(
                     state = state,
@@ -146,8 +136,11 @@ class HacBoxTileService : TileService() {
                 launchHeadlessVpnPermissionRequest()
                 return@launch
             }
-            val tileTitle = if (isDirectMode) strings.modeDirect else selectedProfile!!.name
-            cachedSelectedName = tileTitle
+            val tileTitle = when {
+                isDirectMode -> strings.modeDirect
+                settings.smartMode.forGroup(settings.selectedGroupId, settings.policyGroupsEnabled) != null -> "Smart"
+                else -> selectedProfile!!.name
+            }
             renderTile(
                 state = CoreState.STARTING,
                 nodeName = tileTitle,
@@ -201,6 +194,8 @@ class HacBoxTileService : TileService() {
         tile.updateTile()
     }
 
+    // The PendingIntent overload is only available from API 34.
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
     @Suppress("DEPRECATION")
     private fun launchHeadlessVpnPermissionRequest() {
         val intent = Intent(this, VpnRequestActivity::class.java).apply {

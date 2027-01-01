@@ -97,6 +97,53 @@ rules:
 	}
 }
 
+func TestSingBoxDirectPortConditions(t *testing.T) {
+	for _, number := range []any{53, int64(53), float64(53)} {
+		if ports := anyToStringSlice(number); len(ports) != 1 || ports[0] != "53" {
+			t.Fatalf("%T: %v", number, ports)
+		}
+	}
+	for _, tc := range []struct{ input, want string }{
+		{`"port":53`, "53"},
+		{`"port":[53,443]`, "53,443"},
+		{`"port_range":"8000:8100"`, "8000:8100"},
+		{`"port":53,"port_range":["8000:8100","9000:9100"]`, "53,8000:8100,9000:9100"},
+	} {
+		b, err := ParseFullConfig(`{"outbounds":[{"type":"http","tag":"exit","server":"127.0.0.1","server_port":1},{"type":"direct","tag":"local"}],
+			"route":{"rules":[{"domain":"scope.example",` + tc.input + `,"outbound":"local"}],"final":"exit"}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = FinalizeFullBundle(b, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Rules) != 1 || b.Rules[0].Domains != "scope.example" || b.Rules[0].Ports != tc.want || b.Rules[0].Outbound != "DIRECT" {
+			t.Fatalf("%s: %+v", tc.input, b.Rules)
+		}
+	}
+}
+
+func TestLegacyDNSOutboundIsNeverARoute(t *testing.T) {
+	b, err := ParseFullConfig(`{"outbounds":[
+		{"type":"http","tag":"exit","server":"127.0.0.1","server_port":8080},
+		{"type":"dns","tag":"dns-out"},{"type":"direct","tag":"local"}
+	],"route":{"rules":[
+		{"port":53,"outbound":"dns-out"},
+		{"type":"logical","mode":"or","rules":[{"port":53},{"protocol":"dns"}],"action":"route","outbound":"dns-out"},
+		{"port":[53],"outbound":"dns-out"},
+		{"port":[53],"outbound":"exit"}
+	],"final":"local"}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FinalizeFullBundle(b, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Warnings) != 0 || len(b.Rules) != 1 || b.Rules[0].Ports != "53" || b.Rules[0].Outbound != "exit" {
+		t.Fatalf("rules=%+v warnings=%v", b.Rules, b.Warnings)
+	}
+}
+
 func TestParseFullConfigRejectsRoutingOnlySingBoxSkeleton(t *testing.T) {
 	skeleton := `{
   "outbounds": [
@@ -706,5 +753,26 @@ proxy-groups:
 	}
 	if len(provBundle.ProviderFetchFailures) != 0 || len(provBundle.Proxies) != 1 || provBundle.Proxies[0].Name != "Direct-Node" {
 		t.Fatalf("expected HTTP 403 via proxy to fall back to direct, got failures=%v proxies=%+v", provBundle.ProviderFetchFailures, provBundle.Proxies)
+	}
+}
+
+func TestServerlessDetourRequiresResolvableUpstream(t *testing.T) {
+	const outer = `{"type":"shadowtls","tag":"shell","version":3,"password":"test","server":"edge.example","server_port":443,"tls":{"enabled":true}}`
+	for _, extra := range []string{``, `"detour":"DIRECT",`, `"detour":"local-alias",`, `"detour":"absent",`, `"detour":"inner",`, `"detour":"shell","server_port":0,`, `"detour":"shell","server":"bad",`} {
+		doc := `{"outbounds":[{"type":"direct","tag":"local-alias"},{"type":"shadowsocks","tag":"inner",` + extra + `"method":"aes-128-gcm","password":"test"},` + outer + `]}`
+		b, err := ParseFullConfig(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = FinalizeFullBundle(b, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Proxies) != 1 || b.Proxies[0].Name != "shell" {
+			t.Fatalf("invalid inner survived %q", extra)
+		}
+	}
+	const cycle = `{"outbounds":[{"type":"vmess","tag":"a","detour":"b"},{"type":"trojan","tag":"b","detour":"a"}]}`
+	if b, err := ParseFullConfig(cycle); err == nil && FinalizeFullBundle(b, nil) == nil {
+		t.Fatal("cycle accepted")
 	}
 }

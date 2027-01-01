@@ -5,22 +5,23 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hacbox_core_client::CoreState;
+use hacbox_core_client::{CoreState, normalize_core_log_level};
 use hacbox_linux_runtime::{
     LinuxPrivilegeEnvironment, LinuxPrivilegeHint, evaluate_linux_privilege_hint,
 };
 use hacbox_platform::{DesktopTarget, PlatformKind};
 use hacbox_ui::{
-    AlertTone, HacGlyph, HacTheme, PaletteId, PrismButtonSize, PrismButtonVariant,
-    PrismSettingRowSpec, ResolvedLocale, SegmentOption, StatusTone, ThemeAppearance, ToastTone,
-    UiStrings, color_swatch_button, format_bytes, format_speed, format_timestamp_datetime,
-    hac_icon, hacbox_art_wordmark, hacbox_emblem_hero_interactive_for, hairline_divider,
-    hairline_divider_inset, inline_alert_banner, prism_card, prism_embedded_header,
-    prism_group_label, prism_grouped_card, prism_inset_subcard_rows, prism_pill_button,
-    prism_segmented_control, prism_segmented_control_glass, prism_segmented_control_inset,
-    prism_setting_row, prism_setting_row_static, prism_sticky_page_for, prism_switch_row,
-    prism_switch_row_detached, prism_top_icon_button, prism_top_scroll_fade_for, progress_bar,
-    status_badge, theme_mode_preview_tile, updates_atmospheric_backdrop_for,
+    AlertTone, HacGlyph, HacTheme, PaletteId, Placement, PrismButtonSize, PrismButtonVariant,
+    PrismSelectOption, PrismSettingRowSpec, ResolvedLocale, SegmentOption, StatusTone,
+    ThemeAppearance, ToastTone, UiStrings, color_swatch_button, format_bytes, format_speed,
+    format_timestamp_datetime, hac_icon, hacbox_art_wordmark, hacbox_emblem_hero_interactive_for,
+    hairline_divider, hairline_divider_inset, inline_alert_banner, prism_card,
+    prism_embedded_header, prism_group_label, prism_grouped_card, prism_inset_subcard_rows,
+    prism_pill_button, prism_segmented_control, prism_segmented_control_glass,
+    prism_segmented_control_inset, prism_select, prism_setting_row, prism_setting_row_static,
+    prism_sticky_page_for, prism_switch_row, prism_switch_row_detached, prism_top_icon_button,
+    prism_top_scroll_fade_for, progress_bar, status_badge, theme_mode_preview_tile,
+    updates_atmospheric_backdrop_for,
 };
 use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase};
 use rune::{
@@ -1037,6 +1038,25 @@ pub fn view_settings(
                     return;
                 }
                 st.settings.policy_groups_enabled = Some(enabled);
+                if enabled {
+                    let has_nodes_only_sub = st.groups.iter().any(|g| {
+                        g.group_type.eq_ignore_ascii_case("SUBSCRIPTION")
+                            && !g
+                                .import_mode
+                                .as_deref()
+                                .is_some_and(|m| m.eq_ignore_ascii_case("FULL_CONFIG"))
+                            && !st
+                                .policy_groups
+                                .iter()
+                                .any(|pg| pg.origin_group_id == Some(g.id))
+                    });
+                    if has_nodes_only_sub {
+                        st.push_toast(
+                            ToastTone::Info,
+                            st.strings().policy_mode_sub_full_config_hint,
+                        );
+                    }
+                }
                 if enabled && st.policy_groups.is_empty() {
                     st.dispatch(AppCommand::ApplyDefaultPolicyGroups {
                         language: st.settings.language.clone(),
@@ -1088,7 +1108,36 @@ pub fn view_settings(
             .settings
             .rule_set_source
             .trim()
-            .eq_ignore_ascii_case("GITHUB"),
+            .eq_ignore_ascii_case("GITHUB_FIRST"),
+    );
+    let cur_log_level = normalize_core_log_level(state.settings.core_log_level.as_deref());
+    let log_level_opts = [
+        PrismSelectOption::new("disabled", s.log_level_disabled),
+        PrismSelectOption::new("error", "Error"),
+        PrismSelectOption::new("warn", "Warn"),
+        PrismSelectOption::new("info", "Info"),
+        PrismSelectOption::new("debug", "Debug"),
+    ];
+    let log_level_select = prism_select(
+        theme,
+        "settings-core-log-level-select",
+        s.settings_core_log_level,
+        &log_level_opts,
+        cur_log_level,
+        state.is_popover_open("settings-core-log-level-select"),
+        false,
+        Placement::BottomEnd,
+        |st: &mut HacAppState| st.toggle_popover("settings-core-log-level-select"),
+        |st: &mut HacAppState, v: &str| {
+            let next = normalize_core_log_level(Some(v));
+            if normalize_core_log_level(st.settings.core_log_level.as_deref()) == next {
+                return;
+            }
+            st.settings.core_log_level = Some(next.to_string());
+            save_single_field(st, "coreLogLevel", true);
+        },
+        |st: &mut HacAppState| st.close_popover(),
+        layer,
     );
 
     let mixed_port_title = s.mixed_port_label.to_string();
@@ -1280,13 +1329,21 @@ pub fn view_settings(
                 false,
                 |st: &mut HacAppState, idx| {
                     st.settings.rule_set_source = if idx == 1 {
-                        "GITHUB".to_string()
+                        "GITHUB_FIRST".to_string()
                     } else {
-                        "JSDELIVR".to_string()
+                        "JSDELIVR_FIRST".to_string()
                     };
                     save_single_field(st, "ruleSetSource", false);
                 },
             )),
+        ),
+        hairline_divider_inset(theme, 52.0, 18.0),
+        prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("settings-core-log-level-row", s.settings_core_log_level)
+                .glyph(HacGlyph::Logs)
+                .show_chevron(false),
+            Some(log_level_select),
         ),
     ]);
     let core_group = col()
@@ -2964,5 +3021,94 @@ mod tests {
         assert!(rt.find("priv-install-btn").is_none());
         let texts_ready: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(!texts_ready.iter().any(|t| t == "已就绪"));
+    }
+
+    #[test]
+    fn settings_core_log_level_and_v01_policy_mode_toast() {
+        use hacbox_core_client::ProxyGroup;
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.2".to_string(),
+            "C:\\Temp\\hacbox".to_string(),
+        );
+        st.settings.language = "en".into();
+        st.settings.policy_groups_enabled = Some(false);
+        st.groups.push(ProxyGroup {
+            id: 1,
+            name: "Main Sub".into(),
+            group_type: "SUBSCRIPTION".into(),
+            import_mode: Some("NODES_ONLY".into()),
+            ..Default::default()
+        });
+
+        fn full_settings_view(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_settings(s, &theme, strings(Locale::En), cx, &mut layer);
+            rune_kit::root(
+                col().key("settings-test-root").w_full().h_full().child(ui),
+                layer,
+            )
+        }
+
+        let mut rt = Runtime::new(
+            st,
+            full_settings_view,
+            (1100.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("settings-core-log-level-select").is_some());
+
+        // Toggle Policy Groups ON with existing NODES_ONLY subscription -> emits concise hint toast.
+        let (px, py) = rt
+            .find("settings-proxy-mode-seg-1")
+            .expect("missing Policy mode segment");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.05);
+        assert_eq!(rt.state.settings.policy_groups_enabled, Some(true));
+        assert!(
+            rt.state
+                .toasts
+                .items()
+                .iter()
+                .any(|t| t.message == strings(Locale::En).policy_mode_sub_full_config_hint),
+            "expected V-01 Full Config hint toast"
+        );
+        while rx.try_recv().is_ok() {}
+
+        // Open Core Log Level dropdown and pick "disabled".
+        let (lx, ly) = rt
+            .find("settings-core-log-level-select")
+            .expect("missing log level select");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.05);
+        let (dx, dy) = rt
+            .find("settings-core-log-level-select-opt-0")
+            .expect("missing disabled option");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.settings.core_log_level.as_deref(),
+            Some("disabled")
+        );
+        match rx.try_recv().expect("must dispatch SaveSettings") {
+            AppCommand::SaveSettings {
+                settings,
+                fields,
+                reload_if_running,
+            } => {
+                assert_eq!(settings.core_log_level.as_deref(), Some("disabled"));
+                assert_eq!(fields, vec!["coreLogLevel".to_string()]);
+                assert!(reload_if_running);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

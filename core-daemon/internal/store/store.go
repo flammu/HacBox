@@ -186,6 +186,7 @@ func OpenWithNetworkCheck(dataDir string, authorized func(model.AppSettings) boo
 		d := persistedData{
 			Settings: model.AppSettings{
 				AutoCheckUpdate: true,
+				SmartMode:       topology.DefaultSmartConfig(),
 				AgentControl:    model.DefaultAgentControl(),
 			},
 		}
@@ -476,6 +477,18 @@ func (s *Store) normalizeLocked() {
 	}
 	if s.data.Settings.OutboundMode == "" {
 		s.data.Settings.OutboundMode = "RULE"
+	}
+	s.data.Settings.CoreLogLevel = model.NormalizeCoreLogLevel(s.data.Settings.CoreLogLevel)
+	// A legacy interval in an unopened subscription must not block a later settings save.
+	smart := &s.data.Settings.SmartMode
+	if smart.ProbeIntervalSec > 0 && smart.ProbeIntervalSec < 60 {
+		smart.ProbeIntervalSec = 60
+	}
+	for key, cfg := range smart.GroupOverrides {
+		if cfg.ProbeIntervalSec > 0 && cfg.ProbeIntervalSec < 60 {
+			cfg.ProbeIntervalSec = 60
+			smart.GroupOverrides[key] = cfg
+		}
 	}
 	if s.data.Settings.Ipv6Mode == "" {
 		s.data.Settings.Ipv6Mode = "ENABLE"
@@ -1029,6 +1042,11 @@ func (s *Store) DeleteGroup(id int64) error {
 	}
 	s.data.Rules = nextRules
 
+	if s.data.Settings.SmartMode.ActiveGroupID == id {
+		s.data.Settings.SmartMode.Active = false
+		s.data.Settings.SmartMode.ActiveGroupID = 0
+	}
+	s.data.Settings.SmartMode = s.data.Settings.SmartMode.WithoutGroup(id)
 	if s.data.Settings.LastProfileByGroup != nil {
 		delete(s.data.Settings.LastProfileByGroup, id)
 	}
@@ -1171,6 +1189,15 @@ func (s *Store) ReplaceGroupProfiles(groupID int64, profiles []model.ProxyProfil
 // ReplaceGroupProfilesWithRemap returns the same identity decisions used for
 // policy references. Staged callers publish them only after committing the view.
 func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.ProxyProfile) ([]model.ProxyProfile, map[int64]int64, error) {
+	return s.ReplaceGroupProfilesWithDetours(groupID, profiles, nil)
+}
+
+// ReplaceGroupProfilesWithDetours binds batch-local dependencies under the
+// same lock as ID allocation, before default selection and identity remapping.
+func (s *Store) ReplaceGroupProfilesWithDetours(groupID int64, profiles []model.ProxyProfile, detours map[int]int) ([]model.ProxyProfile, map[int64]int64, error) {
+	if err := validateDetours(profiles, detours); err != nil {
+		return nil, nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
@@ -1195,7 +1222,11 @@ func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.Pr
 	}
 	added := make([]model.ProxyProfile, 0, len(profiles))
 	now := model.NowMs()
+	firstID := s.data.NextProfileID
 	for i, p := range profiles {
+		if target, ok := detours[i]; ok {
+			p.Config.DetourRef = fmt.Sprintf("node:%d", firstID+int64(target))
+		}
 		p.ID = s.data.NextProfileID
 		s.data.NextProfileID++
 		p.GroupID = groupID
@@ -1231,6 +1262,12 @@ func (s *Store) ReplaceGroupProfilesWithRemap(groupID int64, profiles []model.Pr
 		s.data.Settings.SelectedGroupId = groupID
 	}
 	s.syncSelectedGroupToProfileLocked()
+	// A subscription refresh cannot opt the user out of Smart. Unlike an
+	// explicit deletion, reject a replacement that empties the active pool.
+	if smart := prev.Settings.SmartMode; smart.Active && smart.ActiveGroupID == groupID && !s.data.Settings.SmartMode.Active {
+		s.data = prev
+		return nil, nil, errors.New("smart: no eligible proxy in refreshed group; existing configuration preserved")
+	}
 	if err := s.commitLocked(prev); err != nil {
 		return nil, nil, err
 	}
@@ -1707,10 +1744,8 @@ func (s *Store) AddProfiles(groupID int64, profiles []model.ProxyProfile) ([]mod
 
 // AddProfilesWithDetours binds file-local indices only to IDs reserved by this append.
 func (s *Store) AddProfilesWithDetours(groupID int64, profiles []model.ProxyProfile, detours map[int]int) ([]model.ProxyProfile, error) {
-	for i, target := range detours {
-		if i < 0 || target < 0 || i >= len(profiles) || target >= len(profiles) || target == i {
-			return nil, errors.New("invalid upstream index")
-		}
+	if err := validateDetours(profiles, detours); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1852,9 +1887,10 @@ func (s *Store) DeleteTimedOutProfiles(groupID int64) (int, error) {
 			finals[g.ID] = g
 		}
 	}
+	selectedID := s.data.Settings.SelectedProfileId
 	kept := s.data.Profiles[:0]
 	for _, p := range s.data.Profiles {
-		if (groupID <= 0 || p.GroupID == groupID) && p.LatencyMs == 0 {
+		if (groupID <= 0 || p.GroupID == groupID) && p.LatencyMs == 0 && p.ID != selectedID {
 			if g := finals[p.GroupID]; g != nil && g.FinalOutbound == "node:"+strconv.FormatInt(p.ID, 10) {
 				g.FinalOutbound = "block"
 			}
@@ -2199,10 +2235,15 @@ func (s *Store) DeduplicateProfiles(groupID int64) (int, map[int64]int64, bool, 
 }
 
 func isLikelyInfoNode(p model.ProxyProfile) bool {
+	host := strings.Trim(strings.ToLower(strings.TrimSpace(p.Config.Server)), "[]")
+	switch host {
+	case "127.0.0.1", "0.0.0.0", "::1", "localhost", "example.com":
+		return true
+	}
 	lower := strings.ToLower(strings.TrimSpace(p.Name))
 	for _, kw := range []string{
-		"剩余流量", "过期时间", "套餐到期", "到期时间", "距离下次重置",
-		"官网", "最新地址", "备用地址", "防失联", "客服", "续费", "公告",
+		"剩余流量", "过期时间", "套餐到期", "到期时间", "距离下次重置", "重置流量",
+		"官网", "网址", "最新地址", "备用地址", "防失联", "客服", "续费", "公告", "群组",
 		"traffic", "expire", "remaining", "reset day", "official",
 	} {
 		if strings.Contains(lower, kw) {
@@ -2230,9 +2271,10 @@ func PickDefaultProfile(profiles []model.ProxyProfile, preferredID int64) (model
 	}
 	// Keep incompatible rows available for inspection without automatically
 	// selecting one on first import. An explicit remembered choice wins above.
+	shells := ShadowTLSTransports(profiles)
 	selectable := make([]model.ProxyProfile, 0, len(profiles))
 	for _, p := range profiles {
-		if topology.CompatibilityError(p.Config.TopologyConfig()) == nil {
+		if !shells[p.ID] && topology.CompatibilityError(p.Config.TopologyConfig()) == nil {
 			selectable = append(selectable, p)
 		}
 	}
@@ -2268,6 +2310,23 @@ func PickDefaultProfile(profiles []model.ProxyProfile, preferredID int64) (model
 }
 
 func (s *Store) syncSelectedGroupToProfileLocked() {
+	if smart := &s.data.Settings.SmartMode; smart.Active {
+		eligible, err := smart.EffectiveForGroup(smart.ActiveGroupID).CandidateFilter()
+		var fallback int64
+		for _, p := range s.data.Profiles {
+			if p.GroupID != smart.ActiveGroupID || err != nil || !eligible(p.Name, string(p.Protocol)) {
+				continue
+			}
+			if fallback == 0 || p.ID == s.data.Settings.SelectedProfileId {
+				fallback = p.ID
+			}
+		}
+		if fallback > 0 {
+			s.data.Settings.SelectedProfileId = fallback
+		} else {
+			smart.Active, smart.ActiveGroupID = false, 0
+		}
+	}
 	if s.data.Settings.SelectedProfileId > 0 {
 		for _, p := range s.data.Profiles {
 			if p.ID == s.data.Settings.SelectedProfileId {
@@ -2318,7 +2377,9 @@ func (s *Store) ActivateGroup(groupID int64) (chosen model.ProxyProfile, outboun
 		return model.ProxyProfile{}, false, false, nil
 	}
 	prev := clonePersistedData(s.data)
-	outboundChanged = s.data.Settings.SelectedProfileId != chosen.ID || s.data.Settings.SelectedGroupId != groupID
+	outboundChanged = s.data.Settings.SmartMode.Active || s.data.Settings.SelectedProfileId != chosen.ID || s.data.Settings.SelectedGroupId != groupID
+	s.data.Settings.SmartMode.Active = false
+	s.data.Settings.SmartMode.ActiveGroupID = 0
 	s.data.Settings.SelectedProfileId = chosen.ID
 	s.data.Settings.SelectedGroupId = groupID
 	if s.data.Settings.LastProfileByGroup == nil {
@@ -2413,9 +2474,66 @@ func (s *Store) rulesLocked() []model.RoutingRule {
 	return out
 }
 
+// SwapRuleOrder swaps positions in the current scope, not the contents of
+// possibly stale UI rows. Normalize ties in one transaction.
+func (s *Store) SwapRuleOrder(a, b int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var first *model.RoutingRule
+	for i := range s.data.Rules {
+		if s.data.Rules[i].ID == a {
+			first = &s.data.Rules[i]
+			break
+		}
+	}
+	if first == nil || a == b {
+		return errors.New("invalid rule pair")
+	}
+	var rows []*model.RoutingRule
+	for i := range s.data.Rules {
+		r := &s.data.Rules[i]
+		if r.OriginGroupId == first.OriginGroupId && (r.OriginGroupId > 0 || effectiveRuleProfileID(*r) == effectiveRuleProfileID(*first)) {
+			rows = append(rows, r)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].OrderIndex == rows[j].OrderIndex {
+			return rows[i].ID < rows[j].ID
+		}
+		return rows[i].OrderIndex < rows[j].OrderIndex
+	})
+	ia, ib := -1, -1
+	for i, r := range rows {
+		if r.ID == a {
+			ia = i
+		}
+		if r.ID == b {
+			ib = i
+		}
+	}
+	if ia < 0 || ib < 0 {
+		return errors.New("rule not found in same scope")
+	}
+	prev := clonePersistedData(s.data)
+	rows[ia].OrderIndex, rows[ib].OrderIndex = rows[ib].OrderIndex, rows[ia].OrderIndex
+	rows[ia], rows[ib] = rows[ib], rows[ia]
+	// Preserve existing indices whenever swapping the weights is sufficient.
+	for i := 1; i < len(rows); i++ {
+		left, right := rows[i-1], rows[i]
+		if left.OrderIndex == right.OrderIndex && left.ID > right.ID {
+			for pos, r := range rows {
+				r.OrderIndex = pos
+			}
+			break
+		}
+	}
+	return s.commitLocked(prev)
+}
+
 func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	r.Outbound = topology.CanonicalRuleTarget(r.Outbound)
 	prev := clonePersistedData(s.data)
 	if r.OriginGroupId == 0 && strings.TrimSpace(r.ProfileID) == "" {
 		r.ProfileID = model.DefaultRoutingProfileID
@@ -2433,6 +2551,7 @@ func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 				sameScope := s.data.Rules[i].OriginGroupId == r.OriginGroupId &&
 					(r.OriginGroupId > 0 || effectiveRuleProfileID(s.data.Rules[i]) == effectiveRuleProfileID(r))
 				if sameScope {
+					r.OrderIndex = min(r.OrderIndex, s.data.Rules[i].OrderIndex)
 					s.data.Rules[i].OrderIndex++
 				}
 			}
@@ -2442,6 +2561,7 @@ func (s *Store) SaveRule(r model.RoutingRule) (model.RoutingRule, error) {
 		found := false
 		for i := range s.data.Rules {
 			if s.data.Rules[i].ID == r.ID {
+				r.UserManaged = s.data.Rules[i].UserManaged
 				s.data.Rules[i] = r
 				found = true
 				break
@@ -2815,6 +2935,8 @@ func (s *Store) ExportBackupJSON() (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	backup := s.data
+	backup.Settings.WebdavPassword = ""
+	backup.Settings.SyncEncryptionPassword = ""
 	backup.Settings.AgentControl = model.DefaultAgentControl()
 	backup.Settings.ExternalController = controller.Defaults()
 	// Tailscale settings (especially local authKey, exitNode, and login state) are device-local.
@@ -2830,6 +2952,7 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	d := persistedData{
 		Settings: model.AppSettings{
 			AutoCheckUpdate: true,
+			SmartMode:       topology.DefaultSmartConfig(),
 		},
 	}
 	if err := json.Unmarshal([]byte(raw), &d); err != nil {
@@ -2841,6 +2964,17 @@ func (s *Store) ImportBackupJSON(raw string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	if d.Settings.WebdavPassword == "" {
+		d.Settings.WebdavPassword = prev.Settings.WebdavPassword
+		// Never pair a local credential with a different backup server.
+		if prev.Settings.WebdavPassword != "" {
+			d.Settings.WebdavUrl = prev.Settings.WebdavUrl
+			d.Settings.WebdavUsername = prev.Settings.WebdavUsername
+		}
+	}
+	if d.Settings.SyncEncryptionPassword == "" {
+		d.Settings.SyncEncryptionPassword = prev.Settings.SyncEncryptionPassword
+	}
 	d.Settings.AgentControl = prev.Settings.AgentControl
 	d.Settings.ExternalController = prev.Settings.ExternalController
 	// Always preserve the local device's Tailscale configuration across backup imports.
@@ -3105,7 +3239,7 @@ func (s *Store) SavePolicyGroupWithRules(g model.PolicyGroup, edits []PolicyRule
 				s.data.PolicyGroups[i] = g
 				// Keep references aligned if renamed
 				if oldTag != g.Tag {
-					s.renamePolicyGroupRefsLocked(g.OriginGroupId, oldTag, g.Tag)
+					s.rewritePolicyGroupRefsLocked(g.OriginGroupId, oldTag, "pg:"+g.Tag)
 				}
 				found = true
 				break
@@ -3124,8 +3258,7 @@ func (s *Store) SavePolicyGroupWithRules(g model.PolicyGroup, edits []PolicyRule
 	return g, nil
 }
 
-func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string) {
-	newRef := "pg:" + newTag
+func (s *Store) rewritePolicyGroupRefsLocked(origin int64, oldTag, newRef string) {
 	rewrite := func(ref string) string {
 		if topology.IsPolicyRef(ref, oldTag) {
 			return newRef
@@ -3137,6 +3270,26 @@ func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string)
 	for i := range s.data.PolicyGroups {
 		pg := &s.data.PolicyGroups[i]
 		if pg.OriginGroupId != origin {
+			continue
+		}
+		if newRef == "block" {
+			auto := strings.EqualFold(pg.Type, "urltest") || strings.EqualFold(pg.Type, "fallback")
+			if auto && topology.IsPolicyRef(pg.Selected, oldTag) {
+				pg.Selected = ""
+			} else {
+				pg.Selected = rewrite(pg.Selected)
+			}
+			refs := pg.MemberRefs[:0]
+			for _, ref := range pg.MemberRefs {
+				if auto && topology.IsPolicyRef(ref, oldTag) {
+					continue
+				}
+				ref = rewrite(ref)
+				if ref != "block" || !slices.Contains(refs, ref) {
+					refs = append(refs, ref)
+				}
+			}
+			pg.MemberRefs = refs
 			continue
 		}
 		pg.Selected = rewrite(pg.Selected)
@@ -3178,7 +3331,7 @@ func (s *Store) DeletePolicyGroup(id int64) error {
 		if g.ID != id {
 			next = append(next, g)
 		} else {
-			s.blockDeletedFinalLocked(g.OriginGroupId, "pg:"+g.Tag)
+			s.rewritePolicyGroupRefsLocked(g.OriginGroupId, g.Tag, "block")
 		}
 	}
 	s.data.PolicyGroups = next
@@ -3233,6 +3386,8 @@ func (s *Store) SelectProfileAndPolicySelection(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := clonePersistedData(s.data)
+	s.data.Settings.SmartMode.Active = false
+	s.data.Settings.SmartMode.ActiveGroupID = 0
 	s.data.Settings.SelectedProfileId = profileID
 	s.data.Settings.SelectedGroupId = groupID
 	if s.data.Settings.LastProfileByGroup == nil {
@@ -3669,6 +3824,7 @@ func applyDefaultPolicyGroups(data *persistedData, language string) {
 	}
 	data.PolicyGroups = combined
 	data.Settings.PolicyGroupsEnabled = true
+	data.Settings.SmartMode.Active, data.Settings.SmartMode.ActiveGroupID = false, 0
 	// Bind the built-in AI routing rule (global OriginGroupId == 0 only) directly to the AI policy group.
 	aiTag := ""
 	for _, g := range next {
@@ -3698,10 +3854,10 @@ func (s *Store) profileExistsLocked(id int64) bool {
 }
 
 func (s *Store) firstProfileIDLocked() int64 {
-	if len(s.data.Profiles) == 0 {
-		return -1
+	if p, ok := PickDefaultProfile(s.data.Profiles, 0); ok {
+		return p.ID
 	}
-	return s.data.Profiles[0].ID
+	return -1
 }
 
 func (s *Store) countProfilesInGroupLocked(groupID int64) int {
@@ -3802,4 +3958,31 @@ func DefaultRoutingRules() []model.RoutingRule {
 			Outbound:       "proxy",
 		},
 	}
+}
+
+func validateDetours(profiles []model.ProxyProfile, detours map[int]int) error {
+	for i, target := range detours {
+		if i < 0 || target < 0 || i >= len(profiles) || target >= len(profiles) || target == i {
+			return errors.New("invalid upstream index")
+		}
+	}
+	return nil
+}
+
+// ShadowTLSTransports identifies only referenced stream wrappers. Explicit
+// selections and hand-written chain members remain addressable.
+func ShadowTLSTransports(profiles []model.ProxyProfile) map[int64]bool {
+	refs := make(map[string]bool)
+	for _, p := range profiles {
+		if ref := strings.TrimSpace(p.Config.DetourRef); ref != "" {
+			refs[ref] = true
+		}
+	}
+	ids := make(map[int64]bool)
+	for _, p := range profiles {
+		if p.Config.Protocol == model.ProtocolShadowTLS && refs[fmt.Sprintf("node:%d", p.ID)] {
+			ids[p.ID] = true
+		}
+	}
+	return ids
 }

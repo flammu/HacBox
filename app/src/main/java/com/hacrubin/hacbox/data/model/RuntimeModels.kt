@@ -22,6 +22,8 @@ data class CoreStatsSnapshot(
     val memoryBytes: Long = 0L,
     val goroutines: Int = 0,
     val logCount: Int = 0,
+    val groupsRevision: Long = 0L,
+    val smartLeaf: String = "",
 )
 
 data class TrafficSample(
@@ -49,6 +51,15 @@ data class ActiveConnection(
     val startTimeMs: Long = 0L,
     val upload: Long = 0L,
     val download: Long = 0L,
+    val isDirect: Boolean = false,
+    val inbound: String = "",
+    val chains: List<String> = emptyList(),
+    val labelsResolved: Boolean = false,
+    val outboundType: String = "",
+    val originDestination: String = "",
+    val fakeIp: Boolean = false,
+    val uid: Int = -1,
+    val pid: Int = 0,
 ) {
     val displayHost: String
         get() = domain.ifBlank { destination }
@@ -133,6 +144,7 @@ data class TopologyProfileInputDto(
     val config: ProxyConfig,
     val orderIndex: Int = 0,
     val ownedPolicyOnly: Boolean = false,
+    val latencyMs: Int = -1,
 )
 
 @Serializable
@@ -158,6 +170,7 @@ data class TopologyCompileRequestDto(
     val profiles: List<TopologyProfileInputDto>,
     val policyGroups: List<PolicyGroupDto> = emptyList(),
     val allPolicyGroups: List<PolicyGroupDto> = emptyList(),
+    val smart: SmartModeSettings? = null,
     val policyGroupsEnabled: Boolean = false,
     val ruleOutbounds: List<String> = emptyList(),
     val serverDomainStrategy: String = "",
@@ -241,6 +254,13 @@ data class ParsedFullRuleDto(
     val network: String = "",
     val ruleSets: String = "",
     val outbound: String = "proxy",
+    val domainRegexes: String = "",
+    val sourceIpCidrs: String = "",
+    val protocols: String = "",
+    val invert: Boolean = false,
+    val processPaths: String = "",
+    val processNames: String = "",
+    val processPathRegexes: String = "",
 )
 
 @Serializable

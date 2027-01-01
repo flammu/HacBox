@@ -153,8 +153,54 @@ internal class AgentViews(private val app: HacBoxApp, private val audit: AgentAu
         })
     }
 
+    private suspend fun smartStatus(s: AppSettings): JsonObject {
+        val smart = s.smartMode
+        val active = smart.enabled && smart.active && !s.policyGroupsEnabled && s.outboundMode != OutboundMode.DIRECT
+        val runtime = if (active) CoreBridge.getOutboundGroups().firstOrNull { it.tag == "proxy" && it.type == "smart" } else null
+        val node = runtime?.resolved?.takeIf { it.startsWith("node_") }?.removePrefix("node_")?.toLongOrNull()
+            ?.let { repo.getProfile(it) }?.takeIf { it.groupId == smart.activeGroupId }
+        return buildJsonObject {
+            put("enabled", smart.enabled)
+            put("active", active)
+            put("activeGroupId", smart.activeGroupId)
+            put("running", runtime != null)
+            put("resolvedNodeId", node?.id ?: 0L)
+            put("resolvedNodeName", agentLabel(node?.name.orEmpty()))
+            put("delayMs", if (node != null) runtime?.delayMs ?: 0 else 0)
+        }
+    }
+
+    private suspend fun smartView(s: AppSettings, groupId: Long): JsonObject {
+        if (groupId > 0) requireNotNull(repo.getGroup(groupId))
+        val smart = s.smartMode
+        val candidateGroup = when {
+            groupId > 0 -> groupId
+            smart.active && smart.activeGroupId > 0 -> smart.activeGroupId
+            else -> s.selectedGroupId
+        }
+        val effective = smart.effectiveForGroup(groupId)
+        val candidateConfig = if (candidateGroup == groupId) effective else smart.effectiveForGroup(candidateGroup)
+        val ids = try {
+            if (candidateGroup != groupId) CoreBridge.smartCandidates(effective, emptyList())
+            CoreBridge.smartCandidates(candidateConfig, repo.getProfilesInGroup(candidateGroup)).map { it.id }
+        } catch (_: Exception) {
+            throw AgentFailure(AgentError.CONFIG_REJECTED)
+        }
+        return buildJsonObject {
+            smartStatus(s).forEach { (key, value) -> put(key, value) }
+            put("effective", effective.agentEffective())
+            put("groupOverride", groupId.toString() in smart.groupOverrides)
+            put("candidateGroupId", candidateGroup)
+            put("candidateGroupOverride", candidateGroup.toString() in smart.groupOverrides)
+            put("candidateCount", ids.size)
+            put("candidateIds", Json.encodeToJsonElement(ids))
+        }
+    }
+
     suspend fun read(method: String, p: AgentParams, s: AppSettings): JsonElement? = when (method) {
+        "agent/smart/get" -> smartView(s, p.groupId)
         "agent/status" -> buildJsonObject {
+            put("smart", smartStatus(s))
             put("state", controller.coreState.value.name)
             put("outboundMode", s.outboundMode.name)
             put("permission", p.scope)

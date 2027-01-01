@@ -22,12 +22,19 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 	st := view.Settings()
 	groupID := s.activeRoutingGroupIDFromStore(view, st)
 	switch method {
+	case "agent/smart/select":
+		return selectSmartGroup(view, st, p.GroupID)
+	case "agent/smart/set":
+		return patchAgentSmart(view, st, p)
 	case "agent/settings/update":
 		next, err := agent.PatchSettings(st, p.Settings)
 		if err != nil {
 			return err
 		}
 		st = next
+		if st.PolicyGroupsEnabled {
+			st.SmartMode.Active, st.SmartMode.ActiveGroupID = false, 0
+		}
 	case "agent/mode/set":
 		mode := strings.ToUpper(p.Mode)
 		if mode != "RULE" && mode != "DIRECT" && mode != "GLOBAL" {

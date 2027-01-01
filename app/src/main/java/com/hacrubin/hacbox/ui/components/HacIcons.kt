@@ -37,6 +37,7 @@ enum class HacGlyph {
     Sync,
     Add,
     Search,
+    Locate,
     Bolt,
     Grid,
     Cols2,
@@ -297,6 +298,16 @@ private fun DrawScope.drawGlyph(
             drawLine(tint, Offset(5.2f * u, 12f * u), Offset(18.8f * u, 12f * u), 2.5f * u, StrokeCap.Round)
         }
 
+        HacGlyph.Locate -> {
+            val center = Offset(12f * u, 12f * u)
+            drawCircle(tint, 7f * u, center, style = stroke)
+            drawCircle(tint, 2.5f * u, center)
+            for (axis in listOf(Offset(u, 0f), Offset(0f, u))) {
+                drawLine(tint, center + axis * 8f, center + axis * 10f, 2f * u, StrokeCap.Round)
+                drawLine(tint, center - axis * 8f, center - axis * 10f, 2f * u, StrokeCap.Round)
+            }
+        }
+
         HacGlyph.Search -> {
             drawCircle(softFill, radius = 6.6f * u, center = Offset(10.6f * u, 10.6f * u))
             drawCircle(tint, radius = 6.6f * u, center = Offset(10.6f * u, 10.6f * u), style = stroke)
@@ -371,10 +382,14 @@ private fun DrawScope.drawGlyph(
         }
 
         HacGlyph.Tune -> {
-            drawLine(tint, Offset(4f * u, 8.2f * u), Offset(20f * u, 8.2f * u), 2.1f * u, StrokeCap.Round)
-            drawLine(tint, Offset(4f * u, 15.8f * u), Offset(20f * u, 15.8f * u), 2.1f * u, StrokeCap.Round)
-            drawCircle(tint, radius = 2.7f * u, center = Offset(9.2f * u, 8.2f * u))
-            drawCircle(tint, radius = 2.7f * u, center = Offset(14.8f * u, 15.8f * u))
+            val s = 1.85f * u
+            val knobStroke = Stroke(width = s, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            drawLine(tint, Offset(3.6f * u, 8.0f * u), Offset(6.6f * u, 8.0f * u), s, StrokeCap.Round)
+            drawCircle(tint, radius = 2.4f * u, center = Offset(9.0f * u, 8.0f * u), style = knobStroke)
+            drawLine(tint, Offset(11.4f * u, 8.0f * u), Offset(20.4f * u, 8.0f * u), s, StrokeCap.Round)
+            drawLine(tint, Offset(3.6f * u, 16.0f * u), Offset(12.6f * u, 16.0f * u), s, StrokeCap.Round)
+            drawCircle(tint, radius = 2.4f * u, center = Offset(15.0f * u, 16.0f * u), style = knobStroke)
+            drawLine(tint, Offset(17.4f * u, 16.0f * u), Offset(20.4f * u, 16.0f * u), s, StrokeCap.Round)
         }
 
         HacGlyph.Traffic -> {
@@ -595,21 +610,23 @@ private fun DrawScope.drawGlyph(
         }
 
         HacGlyph.ArrowUp -> {
-            drawLine(tint, Offset(12f * u, 18.2f * u), Offset(12f * u, 6.2f * u), 2.3f * u, StrokeCap.Round)
+            val arrowStroke = Stroke(width = 2.4f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            drawLine(tint, Offset(12f * u, 19.4f * u), Offset(12f * u, 5.4f * u), 2.4f * u, StrokeCap.Round)
             drawPath(Path().apply {
-                moveTo(7.4f * u, 10.6f * u)
-                lineTo(12f * u, 5.8f * u)
-                lineTo(16.6f * u, 10.6f * u)
-            }, tint, style = stroke)
+                moveTo(6.0f * u, 10.6f * u)
+                lineTo(12f * u, 4.6f * u)
+                lineTo(18.0f * u, 10.6f * u)
+            }, tint, style = arrowStroke)
         }
 
         HacGlyph.ArrowDown -> {
-            drawLine(tint, Offset(12f * u, 5.8f * u), Offset(12f * u, 17.8f * u), 2.3f * u, StrokeCap.Round)
+            val arrowStroke = Stroke(width = 2.4f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            drawLine(tint, Offset(12f * u, 4.6f * u), Offset(12f * u, 18.6f * u), 2.4f * u, StrokeCap.Round)
             drawPath(Path().apply {
-                moveTo(7.4f * u, 13.4f * u)
-                lineTo(12f * u, 18.2f * u)
-                lineTo(16.6f * u, 13.4f * u)
-            }, tint, style = stroke)
+                moveTo(6.0f * u, 13.4f * u)
+                lineTo(12f * u, 19.4f * u)
+                lineTo(18.0f * u, 13.4f * u)
+            }, tint, style = arrowStroke)
         }
 
         HacGlyph.DragHandle -> {

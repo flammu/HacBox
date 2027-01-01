@@ -41,6 +41,21 @@ class ParserAndBuilderTest {
         .encodeToString(ByteArray(32) { (it + seed).toByte() })
 
     @Test
+    fun invertedPrivateAndDomainShareOneMatcher() {
+        val cfg = requireNotNull(ShareLinkParser.parseLine("https://node.example:8443")).config
+        val rule = RoutingRuleEntity(
+            name = "inverted", domains = "host.example", ruleSets = "geoip-private",
+            outbound = "direct", invert = true,
+        )
+        val raw = SingBoxConfigBuilder.buildRuntimeConfig(cfg, AppSettings(), listOf(rule))
+        val rules = json.parseToJsonElement(raw).jsonObject["route"]!!.jsonObject["rules"]!!.jsonArray
+        val match = rules.map { it.jsonObject }.single { it["domain"]?.toString()?.contains("host.example") == true }
+        assertEquals("true", match["ip_is_private"]?.jsonPrimitive?.content)
+        assertEquals("true", match["invert"]?.jsonPrimitive?.content)
+        assertTrue("rule_set" !in match)
+    }
+
+    @Test
     fun vlessEncryptionAndEarlyDataSurviveImportAndExport() {
         val link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?" +
             "encryption=mlkem768x25519plus.native.1rtt.test&type=ws&path=%2Fws%3Fed%3D2048%26sig%3Da%252Fb"

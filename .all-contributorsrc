@@ -1,0 +1,116 @@
+{
+  "projectName": "HacBox",
+  "projectOwner": "hacrubin",
+  "repoType": "github",
+  "repoHost": "https://github.com",
+  "files": [
+    "README.md",
+    "README.en.md"
+  ],
+  "imageSize": 100,
+  "commit": false,
+  "commitConvention": "angular",
+  "commitType": "docs",
+  "contributorsPerLine": 5,
+  "contributorsSortAlphabetically": false,
+  "linkToUsage": false,
+  "skipCi": true,
+  "badgeTemplate": "<a href=\"#contributors\"><img alt=\"All Contributors\" src=\"https://img.shields.io/badge/All%20Contributors-<%= contributors.length %>-007AFF?style=flat-square\" /></a>",
+  "contributors": [
+    {
+      "login": "WenSu577",
+      "name": "WenSu577",
+      "avatar_url": "https://avatars.githubusercontent.com/u/57711961?v=4",
+      "profile": "https://github.com/WenSu577",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "shionryuu",
+      "name": "shionryuu",
+      "avatar_url": "https://avatars.githubusercontent.com/u/8946974?v=4",
+      "profile": "https://github.com/shionryuu",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "xmengnet",
+      "name": "xmengnet",
+      "avatar_url": "https://avatars.githubusercontent.com/u/51263043?v=4",
+      "profile": "https://github.com/xmengnet",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "sxljj521-pixel",
+      "name": "故山河万里",
+      "avatar_url": "https://avatars.githubusercontent.com/u/271796666?v=4",
+      "profile": "https://github.com/sxljj521-pixel",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "biankobe24",
+      "name": "biankobe24",
+      "avatar_url": "https://avatars.githubusercontent.com/u/9103468?v=4",
+      "profile": "https://github.com/biankobe24",
+      "contributions": [
+        "bug",
+        "ideas"
+      ]
+    },
+    {
+      "login": "Otis0227",
+      "name": "Otis0227",
+      "avatar_url": "https://avatars.githubusercontent.com/u/106000651?v=4",
+      "profile": "https://github.com/Otis0227",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "ads12333",
+      "name": "gitvip770",
+      "avatar_url": "https://avatars.githubusercontent.com/u/195622540?v=4",
+      "profile": "https://github.com/ads12333",
+      "contributions": [
+        "bug",
+        "ideas"
+      ]
+    },
+    {
+      "login": "zhangxuewen1112",
+      "name": "Ioco",
+      "avatar_url": "https://avatars.githubusercontent.com/u/33448454?v=4",
+      "profile": "https://github.com/zhangxuewen1112",
+      "contributions": [
+        {
+          "type": "bug",
+          "url": "https://github.com/hacrubin/HacBox/issues/9"
+        }
+      ]
+    },
+    {
+      "login": "wanwushequ",
+      "name": "Michael",
+      "avatar_url": "https://avatars.githubusercontent.com/u/233606456?v=4",
+      "profile": "https://github.com/wanwushequ",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "necrosn",
+      "name": "necrosn",
+      "avatar_url": "https://avatars.githubusercontent.com/u/72331367?v=4",
+      "profile": "https://github.com/necrosn",
+      "contributions": [
+        "ideas"
+      ]
+    }
+  ]
+}

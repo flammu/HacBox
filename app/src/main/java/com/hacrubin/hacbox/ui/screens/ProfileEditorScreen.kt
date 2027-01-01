@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -54,10 +56,12 @@ import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.prismPressable
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
@@ -97,6 +101,7 @@ private fun transportDisplayLabel(raw: String): String =
     TRANSPORT_OPTIONS.firstOrNull { it.first.equals(raw, ignoreCase = true) }?.second
         ?: raw.uppercase()
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfileEditorScreen(
     initialId: Long,
@@ -256,12 +261,9 @@ fun ProfileEditorScreen(
     fun resolveRefLabel(ref: String): String {
         val r = ref.trim()
         if (r.isEmpty()) return if (isEnglish) "Direct" else "直连"
-        if (r.startsWith("node:")) {
-            val pid = r.removePrefix("node:").toLongOrNull()
-            val p = pid?.let { profileById[it] }
-            if (p != null) {
-                return com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(p.name, settings.stripGroupEmojis)
-            }
+        r.nodeReferenceId()?.let { id ->
+            val name = profileById[id]?.name ?: return strings.trafficDeletedNode
+            return com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(name, settings.stripGroupEmojis)
         }
         if (r.startsWith("pg:")) {
             val tag = r.removePrefix("pg:")
@@ -417,9 +419,21 @@ fun ProfileEditorScreen(
     )
     }
 
+    val baselineConfig = remember { assembleConfig() }
+    val baselinePortText = remember { initialConfig.serverPort.toString() }
+    val hasUnsavedChanges = name.trim() != initialName.trim() ||
+        serverPort != baselinePortText ||
+        assembleConfig() != baselineConfig
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = detourPickerOpen || previewJson != null,
+    )
+
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
 
     val listState = rememberLazyListState()
     val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
@@ -439,13 +453,13 @@ fun ProfileEditorScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .imePadding()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
-                    bottom = navBarBottom + 36.dp,
+                    bottom = 32.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -1269,7 +1283,7 @@ fun ProfileEditorScreen(
             title = if (initialId == 0L) strings.newNodeTitle else strings.editNodeTitle,
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(
@@ -1333,6 +1347,7 @@ fun ProfileEditorScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {

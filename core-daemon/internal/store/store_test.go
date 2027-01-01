@@ -141,12 +141,16 @@ func TestOpenDefaultsAutoCheckUpdateTrueForLegacyStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !s.Settings().SmartMode.Equal(model.DefaultAppSettings().SmartMode) {
+		t.Fatal("legacy state must receive the same Smart defaults as a fresh installation")
+	}
 	if !s.Settings().AutoCheckUpdate {
 		t.Fatal("legacy state without autoCheckUpdate should default AutoCheckUpdate to true")
 	}
 
 	if _, err := s.UpdateSettings(func(st *model.AppSettings) {
 		st.AutoCheckUpdate = false
+		st.SmartMode.FastFailover = false
 		st.DismissedUpdateVersion = "0.2.8"
 	}); err != nil {
 		t.Fatal(err)
@@ -154,6 +158,9 @@ func TestOpenDefaultsAutoCheckUpdateTrueForLegacyStore(t *testing.T) {
 	reopened, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if reopened.Settings().SmartMode.FastFailover {
+		t.Fatal("explicit fastFailover=false was overwritten on reopen")
 	}
 	if reopened.Settings().AutoCheckUpdate {
 		t.Fatal("explicit autoCheckUpdate=false was overwritten on reopen")
@@ -634,5 +641,75 @@ func TestRejectProbeAfterProfileReuse(t *testing.T) {
 	}
 	if s.SetProbeLatency(p, 55) {
 		t.Fatal("stale result accepted")
+	}
+}
+
+func TestBackupCloudCredentialsStayLocal(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.UpdateSettings(func(st *model.AppSettings) { st.WebdavPassword = "test-dav"; st.SyncEncryptionPassword = "test-sync" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.ExportBackupJSON()
+	if err != nil || strings.Contains(raw, "test-dav") || strings.Contains(raw, "test-sync") {
+		t.Fatal("backup leaked credentials")
+	}
+	if err = s.ImportBackupJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	if s.Settings().WebdavPassword != "test-dav" || s.Settings().SyncEncryptionPassword != "test-sync" {
+		t.Fatal("local credential lost")
+	}
+}
+
+func TestSwapTiedRuleOrderOnlyChangesSelectedScope(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for i := 0; i < 65; i++ {
+		r, err := s.SaveRule(model.RoutingRule{Name: "entry", ProfileID: "fixture", OrderIndex: 7, Outbound: "block"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, r.ID)
+	}
+	if err := s.SwapRuleOrder(ids[12], ids[13]); err != nil {
+		t.Fatal(err)
+	}
+	ids[12], ids[13] = ids[13], ids[12]
+	n := 0
+	for _, r := range s.Rules() {
+		if r.ProfileID == "fixture" {
+			if r.ID != ids[n] || r.Outbound != "block" {
+				t.Fatal(n)
+			}
+			n++
+		}
+	}
+	if n != 65 {
+		t.Fatal(n)
+	}
+}
+
+func TestPolicyRemovalKeepsOnlyUsableAutomaticMembers(t *testing.T) {
+	for _, kind := range []string{"urltest", "fallback", "selector"} {
+		s := &Store{staged: true}
+		s.data.PolicyGroups = []model.PolicyGroup{{ID: 1, Tag: "gone"}, {ID: 2, Tag: "keep", Type: kind, Selected: "pg:gone", MemberRefs: []string{"pg:gone", "node:3", "gone"}}}
+		if err := s.DeletePolicyGroup(1); err != nil {
+			t.Fatal(err)
+		}
+		pg := s.data.PolicyGroups[0]
+		if kind == "selector" {
+			if len(pg.MemberRefs) != 2 || pg.Selected != "block" {
+				t.Fatal(pg)
+			}
+		} else if len(pg.MemberRefs) != 1 || pg.MemberRefs[0] != "node:3" || pg.Selected != "" {
+			t.Fatal(pg)
+		}
 	}
 }

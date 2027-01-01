@@ -93,13 +93,13 @@ fn dispatch_save_scope(
     bundles: Vec<String>,
 ) {
     if win_bridge {
-        st.dispatch(AppCommand::SaveWinBridge {
+        st.dispatch_app_edit(AppCommand::SaveWinBridge {
             enabled: st.settings.win_bridge_enabled,
             entries,
             bundles,
         });
     } else {
-        st.dispatch(AppCommand::SaveAppProxy {
+        st.dispatch_app_edit(AppCommand::SaveAppProxy {
             enabled: st.settings.per_app_enabled,
             bypass_mode: st.settings.per_app_bypass_mode,
             entries,
@@ -453,7 +453,7 @@ fn build_scope_control_card(
         state.settings.per_app_enabled,
         false,
         |st: &mut HacAppState| {
-            st.dispatch(AppCommand::SaveAppProxy {
+            st.dispatch_app_edit(AppCommand::SaveAppProxy {
                 enabled: !st.settings.per_app_enabled,
                 bypass_mode: st.settings.per_app_bypass_mode,
                 entries: st.active_tun_entries().to_vec(),
@@ -505,7 +505,7 @@ fn build_scope_control_card(
                     } else {
                         st.settings.tun_proxy_bundles.clone().unwrap_or_default()
                     };
-                    st.dispatch(AppCommand::SaveAppProxy {
+                    st.dispatch_app_edit(AppCommand::SaveAppProxy {
                         enabled: st.settings.per_app_enabled,
                         bypass_mode: next_bypass,
                         entries,

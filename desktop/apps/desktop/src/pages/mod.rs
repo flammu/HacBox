@@ -10,6 +10,17 @@ use rune::{Cx, El};
 
 use crate::app_state::{HacAppState, NavPage};
 
+/// Both persisted node references and runtime outbound tags identify a profile.
+pub(crate) fn node_reference_id(raw: &str) -> Option<i64> {
+    let tag = raw.trim();
+    tag.strip_prefix("node_")
+        .or_else(|| tag.strip_prefix("node:"))?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|id| *id > 0)
+}
+
 /// Routes the active `NavPage` to its page builder function (handling the Tools
 /// `PrismSplitWorkspace` cleanly while keeping all `core_pages::view_*` contracts intact).
 pub fn view_active_page(

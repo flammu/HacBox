@@ -317,12 +317,39 @@ pub(super) fn view_qr_import_modal(
     );
 }
 
+fn split_values(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split([',', '\n'])
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+fn set_extra_list(extra: &mut std::collections::BTreeMap<String, Value>, key: &str, raw: &str) {
+    let values: Vec<_> = split_values(raw).map(Value::from).collect();
+    if values.is_empty() {
+        extra.remove(key);
+    } else {
+        extra.insert(key.into(), Value::Array(values));
+    }
+}
+
 fn set_extra_str(extra: &mut std::collections::BTreeMap<String, Value>, key: &str, val: &str) {
     let trimmed = val.trim();
     if trimmed.is_empty() {
         extra.remove(key);
     } else {
         extra.insert(key.to_string(), Value::String(trimmed.to_string()));
+    }
+}
+
+fn valid_optional_uint(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || value.parse::<u32>().is_ok()
+}
+
+#[test]
+fn node_numeric_fields_reject_invalid_text() {
+    assert!(valid_optional_uint("") && valid_optional_uint(" 1200 ") && valid_optional_uint("0"));
+    for bad in ["bad", "-1", "3.5", "4294967296"] {
+        assert!(!valid_optional_uint(bad));
     }
 }
 
@@ -560,6 +587,15 @@ pub(super) fn view_node_editor_modal(
             );
         }
 
+        if matches!(active_proto.as_str(), "TUIC" | "JUICITY") {
+            body.push(labeled_password_input(
+                theme,
+                &TextFieldSpec::new("modal-node-uuid-pass", s.node_password_label).mono(),
+                &state.modal_edits.node_password,
+                state.modal_edits.node_auth_revealed,
+                |st: &mut HacAppState| &mut st.modal_edits.node_password,
+            ));
+        }
         match active_proto.as_str() {
             "VLESS" => {
                 let flow_opts = [
@@ -933,12 +969,6 @@ pub(super) fn view_node_editor_modal(
                     PrismSelectOption::new("native", "native"),
                     PrismSelectOption::new("quic", "quic"),
                 ];
-                body.push(labeled_text_input(
-                    theme,
-                    &TextFieldSpec::new("modal-node-tuic-pass", s.node_password_label).mono(),
-                    &state.modal_edits.node_username,
-                    |st: &mut HacAppState| &mut st.modal_edits.node_username,
-                ));
                 body.push(
                     row()
                         .w_full()
@@ -1206,6 +1236,38 @@ pub(super) fn view_node_editor_modal(
                             ),
                     ),
                 );
+                if cur_tr == "ws" {
+                    tr_section = tr_section.child(
+                        row()
+                            .w_full()
+                            .px(14.0)
+                            .pb(12.0)
+                            .gap(10.0)
+                            .child(
+                                el().grow(1.0).min_w(0.0).child(labeled_text_input(
+                                    theme,
+                                    &TextFieldSpec::new("modal-node-ws-early", "Early Data")
+                                        .mono()
+                                        .surface_card(true),
+                                    &state.modal_edits.node_ws_early_data,
+                                    |st: &mut HacAppState| &mut st.modal_edits.node_ws_early_data,
+                                )),
+                            )
+                            .child(
+                                el().grow(1.0).min_w(0.0).child(labeled_text_input(
+                                    theme,
+                                    &TextFieldSpec::new(
+                                        "modal-node-ws-header",
+                                        "Early Data Header",
+                                    )
+                                    .mono()
+                                    .surface_card(true),
+                                    &state.modal_edits.node_ws_early_header,
+                                    |st: &mut HacAppState| &mut st.modal_edits.node_ws_early_header,
+                                )),
+                            ),
+                    );
+                }
             } else if cur_tr == "grpc" {
                 tr_section = tr_section.child(
                     el().w_full().px(14.0).pb(12.0).child(labeled_text_input(
@@ -1683,7 +1745,24 @@ pub(super) fn view_node_editor_modal(
                     }
                 };
                 let auth = st.modal_edits.node_auth.text.trim().to_string();
+                let paired = matches!(proto.as_str(), "TUIC" | "JUICITY");
                 let uses_uuid = matches!(proto.as_str(), "VLESS" | "VMESS" | "TUIC" | "JUICITY");
+                let invalid = if proto == "WIREGUARD"
+                    && !valid_optional_uint(&st.modal_edits.node_wg_mtu.text)
+                {
+                    Some("MTU")
+                } else if draft_snapshot.transport.eq_ignore_ascii_case("ws")
+                    && !valid_optional_uint(&st.modal_edits.node_ws_early_data.text)
+                {
+                    Some("Early Data")
+                } else {
+                    None
+                };
+                if let Some(label) = invalid {
+                    let warning = format!("{label}: {}", st.strings().node_number_required);
+                    st.push_toast(ToastTone::Warning, warning);
+                    return;
+                }
                 let mut extra = draft_snapshot.extra.clone();
                 set_extra_str(&mut extra, "flow", &draft_snapshot.flow);
                 set_extra_str(
@@ -1703,8 +1782,26 @@ pub(super) fn view_node_editor_modal(
                     "pluginOpts",
                     &st.modal_edits.node_ss_plugin_opts.text,
                 );
-                set_extra_str(&mut extra, "wsHost", &st.modal_edits.node_ws_host.text);
-                set_extra_str(&mut extra, "wsPath", &st.modal_edits.node_ws_path.text);
+                set_extra_i64(
+                    &mut extra,
+                    "wsEarlyData",
+                    &st.modal_edits.node_ws_early_data.text,
+                );
+                set_extra_str(
+                    &mut extra,
+                    "wsEarlyDataHeader",
+                    &st.modal_edits.node_ws_early_header.text,
+                );
+                set_extra_str(
+                    &mut extra,
+                    "transportHost",
+                    &st.modal_edits.node_ws_host.text,
+                );
+                set_extra_str(
+                    &mut extra,
+                    "transportPath",
+                    &st.modal_edits.node_ws_path.text,
+                );
                 set_extra_str(
                     &mut extra,
                     "grpcServiceName",
@@ -1738,7 +1835,7 @@ pub(super) fn view_node_editor_modal(
                     "obfsPassword",
                     &st.modal_edits.node_hy2_obfs_pass.text,
                 );
-                set_extra_str(
+                set_extra_list(
                     &mut extra,
                     "serverPorts",
                     &st.modal_edits.node_hy2_ports.text,
@@ -1759,26 +1856,40 @@ pub(super) fn view_node_editor_modal(
                 if proto == "WIREGUARD" {
                     set_extra_str(
                         &mut extra,
-                        "privateKey",
+                        "wgPrivateKey",
                         &st.modal_edits.node_wg_priv_key.text,
                     );
                     set_extra_str(
                         &mut extra,
-                        "peerPublicKey",
+                        "wgPeerPublicKey",
                         &st.modal_edits.node_wg_peer_pub.text,
                     );
-                    set_extra_str(&mut extra, "preSharedKey", &st.modal_edits.node_wg_psk.text);
                     set_extra_str(
                         &mut extra,
-                        "localAddress",
+                        "wgPreSharedKey",
+                        &st.modal_edits.node_wg_psk.text,
+                    );
+                    set_extra_list(
+                        &mut extra,
+                        "wgLocalAddresses",
                         &st.modal_edits.node_wg_addrs.text,
                     );
-                    set_extra_str(
-                        &mut extra,
-                        "reserved",
-                        &st.modal_edits.node_wg_reserved.text,
-                    );
-                    set_extra_i64(&mut extra, "mtu", &st.modal_edits.node_wg_mtu.text);
+                    let reserved = split_values(&st.modal_edits.node_wg_reserved.text)
+                        .map(str::parse::<u8>)
+                        .collect::<Result<Vec<_>, _>>();
+                    match reserved {
+                        Ok(items) if items.is_empty() => {
+                            extra.remove("wgReserved");
+                        }
+                        Ok(items) if items.len() == 3 => {
+                            extra.insert("wgReserved".into(), serde_json::json!(items));
+                        }
+                        _ => {
+                            st.push_toast(ToastTone::Warning, st.strings().node_wg_reserved_hint);
+                            return;
+                        }
+                    }
+                    set_extra_i64(&mut extra, "wgMtu", &st.modal_edits.node_wg_mtu.text);
                 }
                 if draft_snapshot.mux_enabled {
                     extra.insert("muxEnabled".into(), Value::Bool(true));
@@ -1807,11 +1918,12 @@ pub(super) fn view_node_editor_modal(
                     .filter(|p| !p.is_empty())
                     .collect();
                 let mut profile = if draft_snapshot.id > 0 {
-                    st.profiles
-                        .iter()
-                        .find(|p| p.id == draft_snapshot.id)
-                        .cloned()
-                        .unwrap_or_default()
+                    let Some(existing) = st.profiles.iter().find(|p| p.id == draft_snapshot.id)
+                    else {
+                        st.push_toast(ToastTone::Warning, st.strings().traffic_deleted_node);
+                        return;
+                    };
+                    existing.clone()
                 } else {
                     ProxyProfile::default()
                 };
@@ -1828,9 +1940,11 @@ pub(super) fn view_node_editor_modal(
                     server,
                     server_port: port,
                     uuid: (uses_uuid && !auth.is_empty()).then_some(auth.clone()),
-                    password: if uses_uuid {
-                        let p = st.modal_edits.node_username.text.trim();
-                        (!p.is_empty()).then(|| p.to_string())
+                    password: if paired {
+                        let pass = &st.modal_edits.node_password.text;
+                        (!pass.is_empty()).then(|| pass.clone())
+                    } else if uses_uuid {
+                        None
                     } else {
                         (!auth.is_empty()).then_some(auth)
                     },
@@ -2392,22 +2506,24 @@ pub(super) fn view_chain_editor_modal(
                         n.to_string()
                     }
                 };
-                let profile = ProxyProfile {
-                    id: d.id,
-                    group_id: if d.group_id > 0 {
-                        d.group_id
-                    } else {
-                        st.effective_proxy_group_id().max(1)
-                    },
-                    name,
-                    protocol: "CHAIN".to_string(),
-                    config: ProxyConfig {
-                        protocol: "CHAIN".to_string(),
-                        chain_hops: Some(hops),
-                        ..Default::default()
-                    },
-                    ..Default::default()
+                let mut profile = if d.id > 0 {
+                    let Some(existing) = st.profiles.iter().find(|p| p.id == d.id) else {
+                        st.push_toast(ToastTone::Warning, st.strings().traffic_deleted_node);
+                        return;
+                    };
+                    existing.clone()
+                } else {
+                    ProxyProfile::default()
                 };
+                profile.group_id = if d.group_id > 0 {
+                    d.group_id
+                } else {
+                    st.effective_proxy_group_id().max(1)
+                };
+                profile.name = name;
+                profile.protocol = "CHAIN".into();
+                profile.config.protocol = "CHAIN".into();
+                profile.config.chain_hops = Some(hops);
                 st.dispatch(AppCommand::SaveNode(Box::new(profile)));
                 st.close_modal();
             },
@@ -2435,7 +2551,6 @@ pub(super) fn view_import_modal(
     layer: &mut Vec<El>,
 ) {
     let tab = state.modal_edits.import_tab.min(2);
-    let policy_enabled = state.settings.policy_groups_enabled.unwrap_or(false);
     let cur_mode = if draft.import_mode.eq_ignore_ascii_case("full") {
         "full"
     } else {
@@ -2478,37 +2593,34 @@ pub(super) fn view_import_modal(
             body.push(labeled_text_input(
                 theme,
                 &TextFieldSpec::new("modal-import-sub-name", s.group_name_label)
-                    .placeholder("My Subscription"),
+                    .placeholder(s.import_sub_name_placeholder),
                 &state.modal_edits.import_sub_name,
                 |st: &mut HacAppState| &mut st.modal_edits.import_sub_name,
             ));
-            let mut sub_opts: Vec<El> = Vec::new();
-            if policy_enabled {
-                sub_opts.push(prism_setting_row_static(
+            let mut sub_opts: Vec<El> = vec![prism_setting_row_static(
+                theme,
+                &PrismSettingRowSpec::new("modal-import-mode-row", s.profile_import_mode_label)
+                    .show_chevron(false),
+                Some(prism_segmented_control_inset(
                     theme,
-                    &PrismSettingRowSpec::new("modal-import-mode-row", s.subscription_tag)
-                        .show_chevron(false),
-                    Some(prism_segmented_control_inset(
-                        theme,
-                        "modal-import-mode-seg",
-                        &[
-                            SegmentOption::new(s.profile_import_mode_nodes),
-                            SegmentOption::new(s.profile_import_mode_full),
-                        ],
-                        usize::from(cur_mode == "full"),
-                        false,
-                        |st: &mut HacAppState, idx| {
-                            if let ActiveModal::ImportDialog(ref mut d) = st.modal {
-                                d.import_mode = if idx == 1 {
-                                    "full".to_string()
-                                } else {
-                                    "nodes".to_string()
-                                };
-                            }
-                        },
-                    )),
-                ));
-            }
+                    "modal-import-mode-seg",
+                    &[
+                        SegmentOption::new(s.profile_import_mode_nodes),
+                        SegmentOption::new(s.profile_import_mode_full),
+                    ],
+                    usize::from(cur_mode == "full"),
+                    false,
+                    |st: &mut HacAppState, idx| {
+                        if let ActiveModal::ImportDialog(ref mut d) = st.modal {
+                            d.import_mode = if idx == 1 {
+                                "full".to_string()
+                            } else {
+                                "nodes".to_string()
+                            };
+                        }
+                    },
+                )),
+            )];
             let mut auto_sec = col().w_full().child(prism_switch_row(
                 theme,
                 "modal-import-auto-upd",
@@ -2584,16 +2696,48 @@ pub(super) fn view_import_modal(
             body.push(labeled_text_input(
                 theme,
                 &TextFieldSpec::new("modal-import-group-name", s.group_name_label)
-                    .placeholder("Optional group name"),
+                    .placeholder(s.import_group_name_optional_placeholder),
                 &state.modal_edits.import_group_name,
                 |st: &mut HacAppState| &mut st.modal_edits.import_group_name,
             ));
+            if draft.group_id <= 0 {
+                body.push(prism_modal_form_group(
+                    theme,
+                    vec![prism_setting_row_static(
+                        theme,
+                        &PrismSettingRowSpec::new(
+                            "modal-import-paste-mode-row",
+                            s.profile_import_mode_label,
+                        )
+                        .show_chevron(false),
+                        Some(prism_segmented_control_inset(
+                            theme,
+                            "modal-import-paste-mode-seg",
+                            &[
+                                SegmentOption::new(s.profile_import_mode_nodes),
+                                SegmentOption::new(s.profile_import_mode_full),
+                            ],
+                            usize::from(cur_mode == "full"),
+                            false,
+                            |st: &mut HacAppState, idx| {
+                                if let ActiveModal::ImportDialog(ref mut d) = st.modal {
+                                    d.import_mode = if idx == 1 {
+                                        "full".to_string()
+                                    } else {
+                                        "nodes".to_string()
+                                    };
+                                }
+                            },
+                        )),
+                    )],
+                ));
+            }
         }
         _ => {
             body.push(labeled_text_input(
                 theme,
                 &TextFieldSpec::new("modal-import-local-name", s.group_name_label)
-                    .placeholder("My Local Group"),
+                    .placeholder(s.import_local_group_placeholder),
                 &state.modal_edits.import_group_name,
                 |st: &mut HacAppState| &mut st.modal_edits.import_group_name,
             ));
@@ -2622,9 +2766,7 @@ pub(super) fn view_import_modal(
             |st: &mut HacAppState| {
                 let (d_gid, d_mode, d_auto) = match &st.modal {
                     ActiveModal::ImportDialog(d) => {
-                        let m = if d.import_mode.eq_ignore_ascii_case("full")
-                            && st.settings.policy_groups_enabled.unwrap_or(false)
-                        {
+                        let m = if d.import_mode.eq_ignore_ascii_case("full") {
                             "FULL_CONFIG".to_string()
                         } else {
                             "NODES_ONLY".to_string()
@@ -2728,7 +2870,6 @@ pub(super) fn view_group_editor_modal(
 ) {
     let is_sub = draft.group_type.eq_ignore_ascii_case("SUBSCRIPTION")
         || !draft.subscription_url.trim().is_empty();
-    let policy_enabled = state.settings.policy_groups_enabled.unwrap_or(false);
     let cur_iv = state
         .modal_edits
         .group_edit_interval
@@ -2783,32 +2924,30 @@ pub(super) fn view_group_editor_modal(
     )];
 
     if is_sub {
-        if policy_enabled {
-            settings_rows.push(prism_setting_row_static(
+        settings_rows.push(prism_setting_row_static(
+            theme,
+            &PrismSettingRowSpec::new("modal-group-mode-row", s.profile_import_mode_label)
+                .show_chevron(false),
+            Some(prism_segmented_control_inset(
                 theme,
-                &PrismSettingRowSpec::new("modal-group-mode-row", s.subscription_tag)
-                    .show_chevron(false),
-                Some(prism_segmented_control_inset(
-                    theme,
-                    "modal-group-mode-seg",
-                    &[
-                        SegmentOption::new(s.profile_import_mode_nodes),
-                        SegmentOption::new(s.profile_import_mode_full),
-                    ],
-                    usize::from(draft.import_mode.eq_ignore_ascii_case("full")),
-                    false,
-                    |st: &mut HacAppState, idx| {
-                        if let ActiveModal::GroupEditor(ref mut d) = st.modal {
-                            d.import_mode = if idx == 1 {
-                                "full".to_string()
-                            } else {
-                                "nodes".to_string()
-                            };
-                        }
-                    },
-                )),
-            ));
-        }
+                "modal-group-mode-seg",
+                &[
+                    SegmentOption::new(s.profile_import_mode_nodes),
+                    SegmentOption::new(s.profile_import_mode_full),
+                ],
+                usize::from(draft.import_mode.eq_ignore_ascii_case("full")),
+                false,
+                |st: &mut HacAppState, idx| {
+                    if let ActiveModal::GroupEditor(ref mut d) = st.modal {
+                        d.import_mode = if idx == 1 {
+                            "full".to_string()
+                        } else {
+                            "nodes".to_string()
+                        };
+                    }
+                },
+            )),
+        ));
 
         let mut auto_sec = col().w_full().child(prism_switch_row(
             theme,
@@ -3002,4 +3141,508 @@ pub(super) fn view_group_editor_modal(
         footer,
         layer,
     );
+}
+
+pub(super) fn view_smart_settings(
+    state: &HacAppState,
+    draft: &crate::app_state::SmartSettingsDraft,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    layer: &mut Vec<El>,
+) {
+    let target_gid = draft.target_group_id;
+    let target_group_name = state
+        .groups
+        .iter()
+        .find(|g| g.id == target_gid)
+        .map(|g| g.name.as_str())
+        .unwrap_or("");
+    let mut body = vec![
+        text(s.smart_note)
+            .font(theme.ty.caption)
+            .color(theme.tokens.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    if draft.enabled && !target_group_name.is_empty() {
+        body.push(
+            row()
+                .key("smart-scope-row")
+                .w_full()
+                .justify_between()
+                .center_y()
+                .px(12.)
+                .py(8.)
+                .radius(12.)
+                .fill(theme.tokens.block)
+                .child(
+                    text(s.smart_subscription_scope)
+                        .font(theme.ty.caption)
+                        .color(theme.tokens.text_muted),
+                )
+                .child(
+                    text(target_group_name)
+                        .font(theme.ty.body_medium)
+                        .color(theme.tokens.text)
+                        .single_line(),
+                ),
+        );
+    }
+    let mut cfg = draft.group.clone();
+    let draft_enabled = draft.enabled;
+    let mut invalid = None;
+    for (key, label, checked) in [
+        ("smart-enable", s.smart_mode_title, draft_enabled),
+        ("smart-sticky", s.smart_sticky, draft.group.sticky_session),
+        ("smart-fast", s.smart_fast, draft.group.fast_failover),
+        (
+            "smart-exclude",
+            s.smart_exclude,
+            draft.group.exclude_info_nodes,
+        ),
+    ] {
+        if !draft_enabled && key != "smart-enable" {
+            continue;
+        }
+        body.push(prism_switch_row(
+            theme,
+            key,
+            None,
+            label,
+            None,
+            checked,
+            false,
+            move |st: &mut HacAppState| {
+                if let ActiveModal::SmartSettings(d) = &mut st.modal {
+                    match key {
+                        "smart-enable" => d.enabled = !d.enabled,
+                        "smart-sticky" => d.group.sticky_session = !d.group.sticky_session,
+                        "smart-fast" => d.group.fast_failover = !d.group.fast_failover,
+                        _ => d.group.exclude_info_nodes = !d.group.exclude_info_nodes,
+                    }
+                }
+            },
+        ));
+    }
+    if draft_enabled {
+        let choices = [
+            ("balanced", s.smart_balanced),
+            ("low_latency", s.smart_latency),
+            ("stability", s.smart_stability),
+            ("throughput", s.smart_throughput),
+            ("custom", s.smart_custom),
+        ]
+        .map(|(id, label)| PrismSelectOption::new(id, label));
+        body.push(prism_select(
+            theme,
+            "smart-strategy",
+            s.smart_strategy,
+            &choices,
+            &draft.group.strategy,
+            state.is_popover_open("smart-strategy"),
+            false,
+            Placement::BottomStart,
+            |st: &mut HacAppState| st.toggle_popover("smart-strategy"),
+            |st: &mut HacAppState, value: &str| {
+                if let ActiveModal::SmartSettings(d) = &mut st.modal {
+                    d.group.strategy = value.to_owned()
+                }
+            },
+            |st: &mut HacAppState| st.close_popover(),
+            layer,
+        ));
+        let labels = [
+            s.smart_latency_weight,
+            s.smart_stability_weight,
+            s.smart_throughput_weight,
+            s.smart_ttl,
+            s.smart_tolerance,
+            s.smart_interval,
+            s.smart_include_regex,
+            s.smart_exclude_regex,
+            s.smart_priority,
+        ];
+        for (i, label) in labels.into_iter().enumerate() {
+            if (i < 3 && draft.group.strategy != "custom")
+                || (i == 3 && !draft.group.sticky_session)
+            {
+                continue;
+            }
+            let edit = &state.modal_edits.smart[i];
+            let raw = edit.text.trim();
+            match i {
+                6 => cfg.include_regex = raw.to_owned(),
+                7 => cfg.exclude_regex = raw.to_owned(),
+                8 => cfg.priority_rules = raw.to_owned(),
+                _ => {
+                    let minimum = match i {
+                        3 => 1,
+                        5 => 60,
+                        _ => 0,
+                    };
+                    if let Ok(n) = raw.parse::<i32>()
+                        && n >= minimum
+                    {
+                        match i {
+                            0 => cfg.latency_weight = n,
+                            1 => cfg.stability_weight = n,
+                            2 => cfg.throughput_weight = n,
+                            3 => cfg.sticky_ttl_sec = n,
+                            4 => cfg.tolerance_ms = n,
+                            _ => cfg.probe_interval_sec = n,
+                        }
+                    } else {
+                        invalid = Some(format!("{label} ≥ {minimum}"));
+                    }
+                }
+            }
+            let key = format!("smart-field-{i}");
+            let mut spec = TextFieldSpec::new(&key, label);
+            if i == 8 {
+                spec = spec
+                    .placeholder("HK-IPLC:2;HK:1.2;JP:0.8")
+                    .hint(s.smart_priority_hint)
+                    .mono();
+            }
+            body.push(labeled_text_input(
+                theme,
+                &spec,
+                edit,
+                move |st: &mut HacAppState| &mut st.modal_edits.smart[i],
+            ));
+        }
+
+        // Manual node exclusion checklist scoped to the target subscription.
+        let excluded_set: std::collections::BTreeSet<&str> = draft
+            .group
+            .excluded_node_names
+            .iter()
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .collect();
+        let group_nodes: Vec<&hacbox_core_client::ProxyProfile> = state
+            .profiles
+            .iter()
+            .filter(|p| p.group_id == target_gid)
+            .collect();
+        let mut header_row = row()
+            .key("smart-manual-exclude-hdr")
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(
+                text(if excluded_set.is_empty() {
+                    s.smart_manual_exclude.to_string()
+                } else {
+                    format!("{} ({})", s.smart_manual_exclude, excluded_set.len())
+                })
+                .font(theme.ty.caption_medium)
+                .color(theme.tokens.text_muted),
+            );
+        if !excluded_set.is_empty() {
+            header_row = header_row.child(
+                el().key("smart-manual-exclude-clear")
+                    .role("button")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.)
+                    .py(3.)
+                    .radius(8.)
+                    .hover_fill(theme.tokens.hover)
+                    .on_press(|st: &mut HacAppState| {
+                        if let ActiveModal::SmartSettings(d) = &mut st.modal {
+                            d.group.excluded_node_names.clear();
+                        }
+                    })
+                    .child(
+                        text(s.smart_manual_exclude_clear)
+                            .font(theme.ty.caption)
+                            .color(theme.tokens.primary),
+                    ),
+            );
+        }
+        body.push(header_row);
+        if group_nodes.is_empty() {
+            body.push(
+                text(s.smart_manual_exclude_empty)
+                    .font(theme.ty.caption)
+                    .color(theme.tokens.text_muted),
+            );
+        } else {
+            let mut list_col = col()
+                .key("smart-manual-exclude-list")
+                .w_full()
+                .gap(4.)
+                .px(8.)
+                .py(8.)
+                .radius(12.)
+                .fill(theme.tokens.block);
+            for p in group_nodes {
+                let trimmed = p.name.trim().to_string();
+                let is_excluded = excluded_set.contains(trimmed.as_str());
+                let row_key = format!("smart-ex-node-{}", p.id);
+                let toggle_name = trimmed.clone();
+                let badge = el()
+                    .size(18., 18.)
+                    .radius(9.)
+                    .center()
+                    .fill(if is_excluded {
+                        theme.tokens.primary
+                    } else {
+                        theme.tokens.card
+                    })
+                    .border(
+                        1.2,
+                        if is_excluded {
+                            theme.tokens.primary
+                        } else {
+                            theme.tokens.card_border
+                        },
+                    )
+                    .child(if is_excluded {
+                        hac_icon(HacGlyph::Check, 11., theme.tokens.on_primary, false)
+                    } else {
+                        el().size(0., 0.)
+                    });
+                list_col = list_col.child(
+                    row()
+                        .key(row_key)
+                        .role("checkbox")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.)
+                        .px(8.)
+                        .py(6.)
+                        .radius(8.)
+                        .hover_fill(theme.tokens.hover)
+                        .on_press(move |st: &mut HacAppState| {
+                            if let ActiveModal::SmartSettings(d) = &mut st.modal {
+                                if let Some(pos) = d
+                                    .group
+                                    .excluded_node_names
+                                    .iter()
+                                    .position(|x| x.trim() == toggle_name)
+                                {
+                                    d.group.excluded_node_names.remove(pos);
+                                } else {
+                                    d.group.excluded_node_names.push(toggle_name.clone());
+                                }
+                            }
+                        })
+                        .child(
+                            text(&p.name)
+                                .font(theme.ty.body)
+                                .color(if is_excluded {
+                                    theme.tokens.text_muted
+                                } else {
+                                    theme.tokens.text
+                                })
+                                .single_line()
+                                .grow(1.),
+                        )
+                        .child(badge),
+                );
+            }
+            body.push(list_col);
+        }
+    }
+    if draft_enabled
+        && cfg.strategy == "custom"
+        && cfg.latency_weight == 0
+        && cfg.stability_weight == 0
+        && cfg.throughput_weight == 0
+    {
+        invalid = Some(format!(
+            "{} + {} + {} > 0",
+            s.smart_latency_weight, s.smart_stability_weight, s.smart_throughput_weight
+        ));
+    }
+    if let Some(warn) = &invalid {
+        body.push(inline_alert_banner(
+            theme,
+            AlertTone::Danger,
+            None,
+            warn,
+            None,
+        ));
+    }
+    let footer = vec![
+        prism_pill_button(
+            theme,
+            "smart-cancel",
+            s.cancel,
+            None,
+            PrismButtonVariant::Ghost,
+            PrismButtonSize::Md,
+            false,
+            |st: &mut HacAppState| st.close_modal(),
+        ),
+        prism_pill_button(
+            theme,
+            "smart-save",
+            s.save,
+            Some(HacGlyph::Check),
+            PrismButtonVariant::Primary,
+            PrismButtonSize::Md,
+            invalid.is_some(),
+            move |st: &mut HacAppState| {
+                let mut settings = st.settings.clone();
+                let was_active = settings.smart_mode.active;
+                let active_group = settings.smart_mode.active_group_id;
+                settings.smart_mode =
+                    settings
+                        .smart_mode
+                        .with_group_config(target_gid, cfg.clone(), draft_enabled);
+                settings.smart_mode.active = draft_enabled && was_active;
+                settings.smart_mode.active_group_id = if settings.smart_mode.active {
+                    active_group
+                } else {
+                    0
+                };
+                st.dispatch(AppCommand::SaveSettings {
+                    settings: Box::new(settings),
+                    fields: vec!["smartMode".into()],
+                    // The core compares the active subscription's effective settings.
+                    reload_if_running: false,
+                });
+                st.close_modal();
+            },
+        ),
+    ];
+    prism_modal_sheet(
+        theme,
+        "smart-modal",
+        s.smart_mode_title,
+        None,
+        510.,
+        Some(680.),
+        body,
+        footer,
+        layer,
+    );
+}
+
+#[cfg(test)]
+mod v01_v08_tests {
+    use super::*;
+    use crate::app_state::LaunchOptions;
+    use crate::commands::CommandBus;
+    use hacbox_ui::{PaletteId, ResolvedAppearance, ResolvedLocale, strings_for};
+    use rune::{Cx, Env, Runtime};
+    use std::sync::mpsc;
+
+    fn render_active_proxy_modal(st: &HacAppState, _cx: &mut Cx<HacAppState>) -> El {
+        let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        let s = st.strings();
+        let mut layer = Vec::new();
+        match &st.modal {
+            ActiveModal::ImportDialog(d) => view_import_modal(st, d, &theme, s, &mut layer),
+            ActiveModal::GroupEditor(d) => view_group_editor_modal(st, d, &theme, s, &mut layer),
+            _ => {}
+        }
+        rune_kit::root(col().key("pm-test-root").w_full().h_full(), layer)
+    }
+
+    #[test]
+    fn v01_import_and_group_editor_always_expose_import_mode_even_when_policy_groups_disabled() {
+        let (tx, rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.2".into(),
+            String::new(),
+        );
+        st.settings.language = "zh-CN".into();
+        st.settings.policy_groups_enabled = Some(false);
+        st.open_import_dialog(ImportDraft {
+            subscription_url: "https://sub.example/clash.yaml".into(),
+            ..Default::default()
+        });
+
+        let mut rt = Runtime::new(
+            st,
+            render_active_proxy_modal,
+            (840.0, 720.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        // Tab 0 shows Full Config toggle even when policy_groups_enabled == false.
+        let (fx, fy) = rt
+            .find("modal-import-mode-seg-1")
+            .expect("Tab 0 must expose Full Config toggle without policy_groups_enabled");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.05);
+
+        // Submit must NOT clamp import_mode back to NODES_ONLY.
+        let (sx, sy) = rt
+            .find("modal-import-submit")
+            .expect("missing import submit");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.05);
+        match rx.try_recv().expect("expected AddSubscription") {
+            AppCommand::AddSubscription { import_mode, .. } => {
+                assert_eq!(import_mode, "FULL_CONFIG");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Tab 1 (raw paste for new group, group_id == 0) exposes mode toggle and preserves FULL_CONFIG.
+        rt.update(|s, _| {
+            s.open_import_dialog(ImportDraft {
+                text: "proxies:\n  - name: demo".into(),
+                initial_tab: Some(1),
+                ..Default::default()
+            });
+        });
+        rt.frame(0.05);
+        let (px, py) = rt
+            .find("modal-import-paste-mode-seg-1")
+            .expect("Tab 1 (d_gid <= 0) must expose Full Config toggle");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.05);
+        let (sx, sy) = rt
+            .find("modal-import-submit")
+            .expect("missing import submit");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.05);
+        match rx.try_recv().expect("expected ImportRawSubscription") {
+            AppCommand::ImportRawSubscription { import_mode, .. } => {
+                assert_eq!(import_mode, "FULL_CONFIG");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // GroupEditor for SUBSCRIPTION also exposes mode toggle when policy_groups_enabled == false.
+        rt.update(|s, _| {
+            s.open_group_editor(GroupEditorDraft {
+                id: 1,
+                name: "Sub".into(),
+                group_type: "SUBSCRIPTION".into(),
+                subscription_url: "https://sub.example/a".into(),
+                import_mode: "nodes".into(),
+                ..Default::default()
+            });
+        });
+        rt.frame(0.05);
+        assert!(rt.find("modal-group-mode-seg-1").is_some());
+
+        // V-08 localized placeholders across ZH-CN / ZH-TW / EN.
+        for locale in [
+            ResolvedLocale::ZhCn,
+            ResolvedLocale::ZhTw,
+            ResolvedLocale::En,
+        ] {
+            let s = strings_for(locale);
+            assert!(!s.import_sub_name_placeholder.is_empty());
+            assert!(!s.import_group_name_optional_placeholder.is_empty());
+            assert!(!s.import_local_group_placeholder.is_empty());
+        }
+    }
 }

@@ -145,8 +145,9 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
         val usePolicyGroups = !isDirectMode && policyMode && policyGroups.isNotEmpty()
         val targets = routingTargets(rules, defaultFinalOutbound, settings.outboundMode, if (policyMode) settings.overrideJson else "")
         val hasCustomRuleTargets = targets.any { it.isTopologyTarget() }
+        val smart = if (isDirectMode) null else settings.smartMode.forGroup(resolvedActiveGroupId, policyMode)
         val needsTopologyCompiler = !isDirectMode && (
-            usePolicyGroups ||
+            smart != null || usePolicyGroups ||
                 config.protocol == ProxyProtocol.CHAIN ||
                 config.detourRef.isNotBlank() ||
                 hasCustomRuleTargets
@@ -167,6 +168,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
                     policyGroups = policyGroups,
                     allPolicyGroups = allPolicyGroups,
                     policyGroupsEnabled = usePolicyGroups,
+                    smart = smart,
                     ruleOutbounds = targets,
                     serverDomainStrategy = settings.serverDomainStrategy.singBoxValue,
                     defaultUrlTestUrl = settings.urlTestUrl,

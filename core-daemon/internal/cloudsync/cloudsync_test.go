@@ -650,8 +650,8 @@ func TestSubscriptionsOnlyPullFingerprintGuardPreventsCollidingNodeHijack(t *tes
 	if pulled.Rules[1].Outbound != "node:88" {
 		t.Fatalf("expected moved node remapped 42->88, got %s", pulled.Rules[1].Outbound)
 	}
-	if pulled.Rules[2].Outbound != "proxy" {
-		t.Fatalf("expected deleted colliding node 55 fallback to proxy, got %s", pulled.Rules[2].Outbound)
+	if pulled.Rules[2].Outbound != "block" {
+		t.Fatalf("expected deleted colliding node 55 to be blocked, got %s", pulled.Rules[2].Outbound)
 	}
 	if pulled.Rules[3].Outbound != "direct" {
 		t.Fatalf("expected direct untouched, got %s", pulled.Rules[3].Outbound)
@@ -739,8 +739,8 @@ func TestRound3CrossAccountAndRoutingOnlyNodeReconciliation(t *testing.T) {
 		{ID: 20, GroupID: 1, Name: "B-Line", Protocol: model.ProtocolVLESS, Config: model.ProxyConfig{Server: "shared.example.test", ServerPort: 443, UUID: "22222222-2222-2222-2222-222222222222"}},
 	}
 	rec := buildPreservedNodeReconciliation(oldProfs, newProfs)
-	if rec.reconcileRuleOutbound("node:10") != "proxy" {
-		t.Fatalf("expected deleted A-Line to fail closed to proxy, got %s", rec.reconcileRuleOutbound("node:10"))
+	if rec.reconcileRuleOutbound("node:10") != "block" || rec.reconcileRuleOutbound("chain:10") != "block" {
+		t.Fatalf("expected deleted A-Line to be blocked, got %s", rec.reconcileRuleOutbound("node:10"))
 	}
 	if rec.reconcileRuleOutbound("node:20") != "node:20" {
 		t.Fatalf("expected B-Line preserved, got %s", rec.reconcileRuleOutbound("node:20"))
@@ -782,8 +782,8 @@ func TestRound3CrossAccountAndRoutingOnlyNodeReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("routing-only fail-closed pull: %v", err)
 	}
-	if len(pulledFailClosed.Rules) != 1 || pulledFailClosed.Rules[0].Outbound != "proxy" {
-		t.Fatalf("expected unverified node:42 sanitized to proxy, got %+v", pulledFailClosed.Rules)
+	if len(pulledFailClosed.Rules) != 1 || pulledFailClosed.Rules[0].Outbound != "block" {
+		t.Fatalf("expected unverified node:42 sanitized to block, got %+v", pulledFailClosed.Rules)
 	}
 }
 
@@ -1578,6 +1578,15 @@ func TestSyncRoutingOwnershipAcrossSplitTransfers(t *testing.T) {
 		return next
 	}
 	empty := SyncState{Settings: model.DefaultAppSettings()}
+	orphan := state
+	orphan.Rules = []model.RoutingRule{{ID: 1, Enabled: true, Outbound: "node:10", Domains: "host.example"}}
+	orphan.PolicyGroups = []model.PolicyGroup{{ID: 1, Tag: "Global", MemberRefs: []string{"node:10"}}}
+	original := push(orphan, nil, ModuleRouting, ModulePolicyGroups)
+	beforeRules, beforeGroups := string(original.Modules[ModuleRouting].Data), string(original.Modules[ModulePolicyGroups].Data)
+	next := push(state, original, ModuleSubscriptions)
+	if beforeRules != string(next.Modules[ModuleRouting].Data) || beforeGroups != string(next.Modules[ModulePolicyGroups].Data) {
+		t.Fatal("subscription push rewrote independent remote references")
+	}
 	old := push(empty, nil, ModuleRouting)
 	direct := state
 	direct.Groups = slices.Clone(state.Groups)
@@ -1592,6 +1601,22 @@ func TestSyncRoutingOwnershipAcrossSplitTransfers(t *testing.T) {
 		t.Fatal("unrelated routing activated direct")
 	}
 	full := push(state, nil, ModuleSubscriptions, ModuleRouting, ModulePolicyGroups)
+	existing := state
+	existing.Groups = slices.Clone(state.Groups)
+	existing.Groups[0].ID = 42
+	existing.Profiles = slices.Clone(state.Profiles)
+	existing.Profiles[0].GroupID = 42
+	existing.Profiles[0].ID = 100
+	existing.PolicyGroups = []model.PolicyGroup{{ID: 5, Tag: "Old", OriginGroupId: 42}}
+	existing.Rules = []model.RoutingRule{{ID: 5, Domains: "old.example", OriginGroupId: 42, Outbound: "block"}}
+	active := pull(existing, full, ModuleRouting)
+	if len(active.Rules) != 1 || active.Rules[0].OriginGroupId != 42 || active.Rules[0].Domains != "blocked.test" || active.PolicyGroups[0].Tag != "Old" {
+		t.Fatal("selective routing pull did not update active full config")
+	}
+	active = pull(active, full, ModulePolicyGroups)
+	if len(active.PolicyGroups) != 1 || active.PolicyGroups[0].OriginGroupId != 42 || active.PolicyGroups[0].Tag != "Owned" || !slices.Equal(active.PolicyGroups[0].MemberRefs, []string{"node:100"}) {
+		t.Fatal("selective policy pull did not remap active full config")
+	}
 	local := pull(empty, full, ModuleSubscriptions)
 	relayed := pull(empty, push(local, nil, ModuleSubscriptions), ModuleSubscriptions)
 	if !relayed.Groups[0].PendingSyncRouting || !local.Groups[0].PendingSyncRouting {
@@ -2095,6 +2120,15 @@ func comparisonState(gid, id int64) SyncState {
 func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
 	eng := DefaultEngine()
 	local, remote := comparisonState(50, 100), comparisonState(1, 10)
+	local.Settings.SelectedGroupId, local.Settings.SelectedProfileId = 50, 100
+	local.Settings.SmartMode.Enabled, local.Settings.SmartMode.Active, local.Settings.SmartMode.ActiveGroupID = true, true, 50
+	local.Settings.SmartMode.PriorityRules = "local-choice:2"
+	deleted := local.Settings
+	reconcileSelectedSettings(&deleted, preservedNodeReconciliation{}, preservedGroupReconciliation{}, nil, nil)
+	if deleted.SmartMode.Active || deleted.SmartMode.ActiveGroupID != 0 || !deleted.SmartMode.Enabled || deleted.SmartMode.PriorityRules != local.Settings.SmartMode.PriorityRules {
+		t.Fatal("removing a synced subscription should only clear the local Smart selection")
+	}
+	remote.Settings.SmartMode.PriorityRules = "remote-choice:3"
 	remote.Settings.OutboundMode, remote.Settings.ProxyGridColumns, remote.Settings.ProxySortMode = "DIRECT", 4, "LATENCY_ASC"
 	remote.PolicyGroups[0].Selected = "direct"
 	remote.Settings.PerAppEntries = []model.PerAppEntry{{ID: "a", ExecPath: "/bin/tool", IconPath: "/cache/secret.png"}}
@@ -2108,6 +2142,9 @@ func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
 		t.Fatal(err)
 	}
 	serialized, _ := json.Marshal(payload)
+	if strings.Contains(string(serialized), "smartMode") || strings.Contains(string(serialized), "remote-choice") {
+		t.Fatal("exported local Smart settings")
+	}
 	if strings.Contains(string(serialized), "secret.png") || remote.Settings.PerAppEntries[0].IconPath == "" {
 		t.Fatal("icon cache path leaked or input was mutated")
 	}
@@ -2156,6 +2193,11 @@ func TestRestoreKeepsDeviceStateAcrossRenumbering(t *testing.T) {
 			t.Fatal("changed device preferences")
 		}
 		p, g := next.Profiles[0], next.Groups[0]
+		wantSmart := local.Settings.SmartMode
+		wantSmart.ActiveGroupID = g.ID
+		if !next.Settings.SmartMode.Equal(wantSmart) || len(next.Profiles) != 1 {
+			t.Fatal("restore changed local Smart settings or real node count")
+		}
 		if p.LatencyMs != 35 || p.TxBytes != 123 || p.RxBytes != 456 || p.CreatedAt != 889 || g.LastUpdatedMs != 999 || g.TotalBytes != 9999 || g.ExpireMs != 12345 || g.UploadBytes != 123 || g.DownloadBytes != 456 {
 			t.Fatal("lost local measurements")
 		}
@@ -2314,5 +2356,41 @@ func TestClashNaiveSubscriptionDigest(t *testing.T) {
 	state.Profiles[0].Config.Sni = "other.example"
 	if digest() == want {
 		t.Fatal("custom SNI did not change the digest")
+	}
+}
+
+func TestSubscriptionSyncPreservesServerlessDetour(t *testing.T) {
+	state := SyncState{Groups: []model.ProxyGroup{{ID: 3, Name: "test"}}, Profiles: []model.ProxyProfile{
+		{ID: 10, GroupID: 3, Name: "inner", Protocol: model.ProtocolShadowsocks, Config: model.ProxyConfig{Protocol: model.ProtocolShadowsocks, Method: "aes-128-gcm", Password: "test", DetourRef: "node:11"}},
+		{ID: 11, GroupID: 3, Name: "outer", Protocol: model.ProtocolShadowTLS, Config: model.ProxyConfig{Protocol: model.ProtocolShadowTLS, Server: "outer.example", ServerPort: 443, TlsEnabled: true}},
+	}}
+	module := subscriptionsModule{}
+	env, err := module.Export(state, "windows", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateModuleStructureForPlatform(ModuleSubscriptions, env, "android"); err != nil {
+		t.Fatal(err)
+	}
+	var restored SyncState
+	if ok, err := module.Apply(&restored, env, "android"); !ok || err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	c := restored.Profiles[0].Config
+	if c.Server != "" || c.ServerPort != 0 || c.DetourRef != "node:11" || module.LocalHash(restored, "android") != env.Hash {
+		t.Fatal("unstable serverless detour")
+	}
+}
+
+func TestSmartSyncEmptyGroupWithNewFallback(t *testing.T) {
+	settings := model.DefaultAppSettings()
+	settings.SelectedGroupId = 50
+	settings.SelectedProfileId = 100
+	settings.SmartMode.Enabled, settings.SmartMode.Active, settings.SmartMode.ActiveGroupID = true, true, 50
+	groupRec := preservedGroupReconciliation{confirmed: map[int64]int64{50: 1}}
+	reconcileSelectedSettings(&settings, preservedNodeReconciliation{}, groupRec,
+		[]model.ProxyGroup{{ID: 1}, {ID: 2}}, []model.ProxyProfile{{ID: 12, GroupID: 2, Protocol: model.ProtocolSOCKS5}})
+	if settings.SmartMode.Active || settings.SmartMode.ActiveGroupID != 0 || !settings.SmartMode.Enabled || settings.SelectedGroupId != 2 || settings.SelectedProfileId != 12 {
+		t.Fatal("Smart retained an empty group")
 	}
 }

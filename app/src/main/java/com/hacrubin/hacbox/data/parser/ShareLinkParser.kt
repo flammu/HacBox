@@ -19,6 +19,8 @@ import java.util.Base64
 data class ParsedProxy(
     val name: String,
     val config: ProxyConfig,
+    val dialerProxyName: String = "",
+    val dialerProxyIndex: Int? = null,
 )
 
 object ShareLinkParser {
@@ -67,7 +69,7 @@ object ShareLinkParser {
         val name = uri.fragment.ifBlank { "$host:$port" }
 
         val security = query["security"]?.lowercase() ?: "none"
-        val tlsEnabled = security == "tls" || security == "reality"
+        val tlsEnabled = security == "tls" || security == "xtls" || security == "reality"
         val realityEnabled = security == "reality"
         val type = (query["type"] ?: query["net"] ?: query["network"])?.lowercase() ?: "tcp"
         val rawFlow = query["flow"] ?: ""
@@ -703,7 +705,15 @@ object ShareLinkParser {
 
     private fun parseHttp(link: String): ParsedProxy? {
         val uri = parseUri(link) ?: return null
+        if (uri.rawPath !in listOf("", "/")) return null
+        val query = parseQuery(uri.rawQuery)
+        if (uri.rawQuery.isNotEmpty() && (!uri.scheme.equals("https", true) ||
+                query.size != uri.rawQuery.split('&').size ||
+                query.any { (key, value) -> key !in setOf("sni", "insecure", "alpn") || value.isBlank() }
+            )) return null
+        if (uri.port < 1 && uri.rawUserInfo.isBlank()) return null
         val host = uri.host
+        if (host.isBlank() || host.any { it.isWhitespace() || it in "<>\\" } || uri.port > 65535) return null
         val isHttps = uri.scheme.equals("https", true)
         val port = if (uri.port > 0) uri.port else if (isHttps) 443 else 8080
         val userInfo = percentDecode(uri.rawUserInfo)
@@ -720,7 +730,9 @@ object ShareLinkParser {
                 username = user,
                 password = pass,
                 tlsEnabled = isHttps,
-                sni = if (isHttps) host else "",
+                sni = if (isHttps) query["sni"] ?: host else "",
+                allowInsecure = isTruthy(query["insecure"]),
+                alpn = splitCsv(query["alpn"]),
             ),
         )
     }
@@ -1647,6 +1659,7 @@ object ShareLinkParser {
                     ?: "bbr",
                 tlsEnabled = true,
                 sni = q["sni"]?.ifBlank { null } ?: q["servername"].orEmpty(),
+                alpn = splitCsv(q["alpn"]),
                 allowInsecure = resolveAllowInsecure(q["allowInsecure"], q["insecure"], q["allow_insecure"], q["skip-cert-verify"]),
             ),
         )
@@ -1890,9 +1903,7 @@ object ShareLinkParser {
             if (downMbps <= 0) downMbps = 100
             obfsType = if (obfsPassword.isNotBlank()) "xplus" else ""
         }
-        if (c.protocol in setOf(ProxyProtocol.NAIVE, ProxyProtocol.JUICITY, ProxyProtocol.TRUSTTUNNEL, ProxyProtocol.MASQUE)) {
-            if (sni == server) sni = ""
-        }
+        if (tlsEnabled && sni == server && !realityEnabled && c.protocol != ProxyProtocol.SHADOWTLS) sni = ""
 
         val protocolVersion = when (c.protocol) {
             ProxyProtocol.SHADOWTLS -> c.protocolVersion.takeIf { it in 1..3 } ?: 3
@@ -1963,6 +1974,8 @@ object ShareLinkParser {
         val masqueNetwork = if (c.protocol == ProxyProtocol.MASQUE) normalizeMasqueNetwork(c.masqueNetwork) else ""
 
         return c.copy(
+            serverDns = "",
+            serverDnsFallbacks = emptyList(),
             server = server,
             serverPort = serverPort,
             username = username,
@@ -2171,6 +2184,8 @@ object ShareLinkParser {
             }
             ProxyProtocol.HYSTERIA2 -> {
                 val params = linkedMapOf<String, String>()
+                if (config.upMbps > 0) params["upmbps"] = config.upMbps.toString()
+                if (config.downMbps > 0) params["downmbps"] = config.downMbps.toString()
                 if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.sni.isNotBlank()) params["sni"] = config.sni
                 if (config.allowInsecure) params["insecure"] = "1"
@@ -2213,6 +2228,10 @@ object ShareLinkParser {
             }
             ProxyProtocol.ANYTLS -> {
                 val params = linkedMapOf<String, String>()
+                if (config.realityEnabled) {
+                    params["pbk"] = config.realityPublicKey
+                    if (config.realityShortId.isNotBlank()) params["sid"] = config.realityShortId
+                }
                 if (config.sni.isNotBlank()) params["sni"] = config.sni
                 if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.allowInsecure) params["insecure"] = "1"
@@ -2264,6 +2283,7 @@ object ShareLinkParser {
                 if (config.sni.isNotBlank()) params["sni"] = config.sni
                 params["congestion_control"] = config.congestionControl
                 params["udp_relay_mode"] = config.udpRelayMode
+                if (config.zeroRttHandshake) params["reduce_rtt"] = "1"
                 if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.allowInsecure) params["allow_insecure"] = "1"
                 "tuic://${encodeUrl(config.uuid)}:${encodeUrl(config.password)}@$host:${config.serverPort}?${buildQuery(params)}#$frag"
@@ -2316,6 +2336,7 @@ object ShareLinkParser {
             }
             ProxyProtocol.JUICITY -> {
                 val params = linkedMapOf<String, String>()
+                if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.congestionControl.isNotBlank()) params["congestion_control"] = config.congestionControl
                 if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
                 if (config.allowInsecure) params["allow_insecure"] = "1"
@@ -2344,6 +2365,7 @@ object ShareLinkParser {
                     ""
                 }
                 val params = linkedMapOf<String, String>()
+                if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.trustTunnelQuic) {
                     params["quic"] = "1"
                     if (config.congestionControl.isNotBlank()) params["cc"] = config.congestionControl
@@ -2362,6 +2384,7 @@ object ShareLinkParser {
             }
             ProxyProtocol.MASQUE -> {
                 val params = linkedMapOf<String, String>()
+                if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
                 if (config.masquePrivateKey.isNotBlank()) params["private_key"] = config.masquePrivateKey
                 if (config.masquePublicKey.isNotBlank()) params["public_key"] = config.masquePublicKey
                 if (config.masqueLocalAddresses.isNotEmpty()) params["address"] = config.masqueLocalAddresses.joinToString(",")
@@ -2430,7 +2453,14 @@ object ShareLinkParser {
             ProxyProtocol.HTTP -> {
                 val scheme = if (config.tlsEnabled) "https" else "http"
                 val auth = if (config.username.isNotBlank()) "${encodeUrl(config.username)}:${encodeUrl(config.password)}@" else ""
-                "$scheme://$auth$host:${config.serverPort}#$frag"
+                val params = linkedMapOf<String, String>()
+                if (config.tlsEnabled) {
+                    if (config.sni.isNotBlank() && config.sni != config.server) params["sni"] = config.sni
+                    if (config.allowInsecure) params["insecure"] = "1"
+                    if (config.alpn.isNotEmpty()) params["alpn"] = config.alpn.joinToString(",")
+                }
+                val query = if (params.isEmpty()) "" else "?"+buildQuery(params)
+                "$scheme://$auth$host:${config.serverPort}$query#$frag"
             }
             ProxyProtocol.CHAIN -> ""
             ProxyProtocol.CUSTOM -> config.rawSingBoxJson
@@ -2488,11 +2518,7 @@ object ShareLinkParser {
         return sawTrue
     }
 
-    private fun parseMbps(raw: String?, default: Int): Int {
-        val s = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return default
-        val digits = s.takeWhile { it.isDigit() }
-        return digits.toIntOrNull()?.takeIf { it > 0 } ?: default
-    }
+    private fun parseMbps(raw: String?, default: Int) = bandwidthMbps(raw, default)
 
     private fun splitHostPort(hostPort: String): Pair<String, Int>? {
         val clean = hostPort.substringBefore("/")
@@ -2680,4 +2706,16 @@ object ShareLinkParser {
             String(Base64.getDecoder().decode(std), Charsets.UTF_8)
         }.getOrNull()
     }
+}
+
+internal fun bandwidthMbps(raw: Any?, default: Int): Int {
+    val text = raw?.toString()?.trim()?.lowercase() ?: return default
+    val digits = text.takeWhile { it.isDigit() || it == '.' }
+    val value = digits.toDoubleOrNull()?.takeIf { it > 0 } ?: return default
+    val factor = when (text.drop(digits.length).trim().firstOrNull()) {
+        'g' -> 1000.0
+        'k' -> 0.001
+        else -> 1.0
+    }
+    return (value * factor).toInt().coerceAtLeast(1)
 }

@@ -4,10 +4,16 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +22,9 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -23,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -54,6 +64,8 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -91,6 +103,51 @@ private fun policyOriginId(group: ProxyGroupEntity?, policies: List<PolicyGroupD
     return if (policies.any { it.originGroupId == group.id }) group.id else 0L
 }
 
+internal fun filterNodeModeProfiles(
+    profiles: List<ProxyProfileEntity>,
+    searchQuery: String,
+    sortMode: ProxySortMode,
+    hideTimeoutNodes: Boolean,
+    selectedProfileId: Long,
+    testingProfileIds: Set<Long>,
+): Pair<List<ProxyProfileEntity>, Int> {
+    val matchedSearch = if (searchQuery.isBlank()) {
+        profiles
+    } else {
+        val q = searchQuery.trim().lowercase()
+        profiles.filter {
+            it.name.lowercase().contains(q) ||
+                it.server.lowercase().contains(q) ||
+                it.protocolEnum.displayName.lowercase().contains(q)
+        }
+    }
+    var hiddenCount = 0
+    val visible = if (!hideTimeoutNodes) {
+        matchedSearch
+    } else {
+        matchedSearch.filter { profile ->
+            val shouldHide = profile.latencyMs == 0 &&
+                profile.id != selectedProfileId &&
+                profile.id !in testingProfileIds
+            if (shouldHide) hiddenCount++
+            !shouldHide
+        }
+    }
+    val sorted = when (sortMode) {
+        ProxySortMode.DEFAULT -> visible
+        ProxySortMode.LATENCY_ASC -> visible.sortedBy {
+            when {
+                it.latencyMs > 0 -> it.latencyMs
+                it.latencyMs < 0 -> Int.MAX_VALUE - 1
+                else -> Int.MAX_VALUE
+            }
+        }
+        ProxySortMode.NAME_ASC -> visible.sortedBy { it.name.lowercase() }
+    }
+    return sorted to hiddenCount
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProxiesScreen(
     groups: List<ProxyGroupEntity>,
@@ -98,11 +155,18 @@ fun ProxiesScreen(
     selectedGroupId: Long,
     activeSubGroupId: Long = selectedGroupId,
     profiles: List<ProxyProfileEntity>,
+    smartMode: com.hacrubin.hacbox.data.model.SmartModeSettings = com.hacrubin.hacbox.data.model.SmartModeSettings(),
+    onOpenSmartSettings: () -> Unit = {},
+    onSelectSmart: (Long) -> Unit = {},
+    onSmartAction: (Boolean) -> Unit = {},
     selectedProfileId: Long,
     testingProfileIdsFlow: StateFlow<Set<Long>>,
     gridColumns: Int,
     sortMode: ProxySortMode,
+    hideTimeoutNodes: Boolean = false,
+    onToggleHideTimeoutNodes: () -> Unit = {},
     showFloatingTestFab: Boolean,
+    showFloatingLocateFab: Boolean = true,
     isDirectMode: Boolean = false,
     hazeState: HazeState = remember { HazeState() },
     hazeSourceKey: Any? = "tab_proxies",
@@ -115,6 +179,9 @@ fun ProxiesScreen(
     ruleCountByGroupTag: Map<String, Int> = emptyMap(),
     runtimeGroupsFlow: StateFlow<List<com.hacrubin.hacbox.data.model.OutboundGroupSnapshot>>? = null,
     testingGroupTagsFlow: StateFlow<Set<String>>? = null,
+    locateNodeRequestSeq: Int = 0,
+    onConsumeLocate: () -> Unit = {},
+    onLocateCurrent: () -> Unit = {},
     focusedPolicyGroupTag: String? = null,
     onConsumeFocusedPolicyGroup: () -> Unit = {},
     decodeConfig: (ProxyProfileEntity) -> com.hacrubin.hacbox.data.model.ProxyConfig = { com.hacrubin.hacbox.data.model.ProxyConfig() },
@@ -124,6 +191,8 @@ fun ProxiesScreen(
     onApplyPolicyTemplate: () -> Unit = {},
     onOpenPolicyGroupEditor: (com.hacrubin.hacbox.data.model.PolicyGroupDto) -> Unit = {},
     onDeletePolicyGroup: (com.hacrubin.hacbox.data.model.PolicyGroupDto) -> Unit = {},
+    onReorderPolicyGroups: (originGroupId: Long, orderedIds: List<Long>) -> Unit = { _, _ -> },
+    onOpenPolicyGroupReorder: (originGroupId: Long) -> Unit = {},
     onCreateNewChainProfile: (Long) -> Unit = {},
     onDirectModeTapHint: () -> Unit = {},
     onSelectGroup: (Long) -> Unit,
@@ -152,7 +221,7 @@ fun ProxiesScreen(
             it.language.equals("zh", ignoreCase = true) && (it.country.equals("TW", ignoreCase = true) || it.country.equals("HK", ignoreCase = true) || it.script.equals("Hant", ignoreCase = true))
         })
     val testingProfileIds by testingProfileIdsFlow.collectAsStateWithLifecycle()
-    val runtimeGroups = if (policyGroupsEnabled) {
+    val runtimeGroups = if (policyGroupsEnabled || smartMode.active) {
         runtimeGroupsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
     } else {
         emptyList()
@@ -164,6 +233,7 @@ fun ProxiesScreen(
     var overflowExpanded by remember { mutableStateOf(false) }
     var policyHeaderNeedsBlur by remember { mutableStateOf(false) }
     var nodesHeaderNeedsBlur by remember { mutableStateOf(false) }
+    var activeItemVisibleInViewport by remember { mutableStateOf(true) }
     var expandedPolicyTags by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val isViewingActiveGroup = selectedGroupId == activeSubGroupId
@@ -173,6 +243,9 @@ fun ProxiesScreen(
     // display models, including the no-subscription case below.
     val viewedOriginId = remember(isPolicyView, groups, selectedGroupId, policyGroups) {
         if (isPolicyView) policyOriginId(groups.firstOrNull { it.id == selectedGroupId }, policyGroups) else 0L
+    }
+    val visibleScopedPolicyCount = remember(isPolicyView, policyGroups, viewedOriginId) {
+        if (isPolicyView) policyGroups.count { it.originGroupId == viewedOriginId && !it.hidden && it.id > 0L } else 0
     }
     val primaryPolicyTag = if (isPolicyView) {
         runtimeGroups.firstOrNull()?.tag.takeIf { isViewingActiveGroup }
@@ -250,6 +323,12 @@ fun ProxiesScreen(
     val density = LocalDensity.current
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
+    val listBottomPadding = if (searchVisible && imeVisible) {
+        24.dp
+    } else {
+        navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp
+    }
     var headerHeightPx by remember { mutableIntStateOf(0) }
     val showGroupTabBar = if (isPolicyView) groupTabItems.size > 1 else groupTabItems.isNotEmpty()
     val fallbackHeaderTop = statusBarTop + PrismHeaderDefaults.ContentHeight +
@@ -280,6 +359,11 @@ fun ProxiesScreen(
         ) {
             if (groups.isEmpty()) {
                 if (isPolicyView) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (searchVisible) Modifier.imePadding() else Modifier),
+                    ) {
                     PolicyGroupsContent(
                         models = rememberPolicyGroupModels(
                             persistedGroups = policyGroups.filter { it.originGroupId == 0L },
@@ -293,6 +377,7 @@ fun ProxiesScreen(
                         ),
                         profileById = profileById,
                         onConsumeFocus = onConsumeFocusedPolicyGroup,
+                        onClearSearch = { searchQuery = "" },
                         isCoreRunning = isCoreRunning,
                         isDirectMode = isDirectMode,
                         gridColumns = 2,
@@ -301,9 +386,15 @@ fun ProxiesScreen(
                         testingProfileIds = testingProfileIds,
                         expandedGroupTags = expandedPolicyTags,
                         focusedGroupTag = focusedPolicyGroupTag,
+                        activeGroupTag = primaryPolicyTag,
+                        onActiveVisibleChanged = { activeItemVisibleInViewport = it },
                         contentTopPadding = contentTopPadding,
-                        contentBottomPadding = navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp,
+                        contentBottomPadding = listBottomPadding,
                         isEnglish = isEnglish,
+                        hideTimeoutNodes = hideTimeoutNodes,
+                        onToggleHideTimeoutNodes = onToggleHideTimeoutNodes,
+                        onReorderGroups = { ids -> onReorderPolicyGroups(0L, ids) },
+                        onOpenReorderScreen = { onOpenPolicyGroupReorder(0L) },
                         onHeaderBlurNeededChanged = { policyHeaderNeedsBlur = it },
                         onToggleExpanded = { tag ->
                             expandedPolicyTags = if (tag in expandedPolicyTags) {
@@ -332,6 +423,7 @@ fun ProxiesScreen(
                         onDeleteProfile = onDeleteProfile,
                         onDirectModeTapHint = onDirectModeTapHint,
                     )
+                    }
                 } else {
                     Box(
                         modifier = Modifier
@@ -365,20 +457,22 @@ fun ProxiesScreen(
                     beyondViewportPageCount = 1,
                     userScrollEnabled = groups.size > 1,
                     key = { page -> groups.getOrNull(page)?.id ?: page.toLong() },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(if (searchVisible) Modifier.imePadding() else Modifier),
                 ) { page ->
                     val pageGroup = groups.getOrNull(page)
                     val pageGroupId = pageGroup?.id ?: -1L
-                    if (isPolicyView) {
-                        // Only compose the current page at rest. Keep the outgoing
-                        // page through the spring's last few pixels of movement.
-                        val visible by remember(pagerState, page) {
-                            derivedStateOf {
-                                page == pagerState.currentPage || (pagerState.isScrollInProgress &&
-                                    (page == pagerState.settledPage ||
-                                        pagerState.layoutInfo.visiblePagesInfo.any { it.index == page }))
-                            }
+                    // Only compose the current page at rest. Keep the outgoing
+                    // page through the spring's last few pixels of movement.
+                    val visible by remember(pagerState, page) {
+                        derivedStateOf {
+                            page == pagerState.currentPage || (pagerState.isScrollInProgress &&
+                                (page == pagerState.settledPage ||
+                                    pagerState.layoutInfo.visiblePagesInfo.any { it.index == page }))
                         }
+                    }
+                    if (isPolicyView) {
                         if (!visible) return@HorizontalPager
                         val isPageActive = pageGroupId == activeSubGroupId
                         val pageOriginId = remember(pageGroup, policyGroups) {
@@ -400,6 +494,7 @@ fun ProxiesScreen(
                             ),
                             profileById = profileById,
                             onConsumeFocus = onConsumeFocusedPolicyGroup,
+                            onClearSearch = { searchQuery = "" },
                             isCoreRunning = isCoreRunning && isPageActive,
                             isDirectMode = isDirectMode,
                             gridColumns = 2,
@@ -410,9 +505,19 @@ fun ProxiesScreen(
                             focusedGroupTag = focusedPolicyGroupTag?.takeIf {
                                 pageGroupId == selectedGroupId && page == pagerState.currentPage
                             },
+                            activeGroupTag = if (isPageActive) primaryPolicyTag else null,
+                            onActiveVisibleChanged = { visible ->
+                                if (page == pagerState.currentPage) {
+                                    activeItemVisibleInViewport = isPageActive && visible
+                                }
+                            },
                             contentTopPadding = contentTopPadding,
-                            contentBottomPadding = navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp,
+                            contentBottomPadding = listBottomPadding,
                             isEnglish = isEnglish,
+                            hideTimeoutNodes = hideTimeoutNodes,
+                            onToggleHideTimeoutNodes = onToggleHideTimeoutNodes,
+                            onReorderGroups = { ids -> onReorderPolicyGroups(pageOriginId, ids) },
+                            onOpenReorderScreen = { onOpenPolicyGroupReorder(pageOriginId) },
                             onHeaderBlurNeededChanged = { needed ->
                                 if (page == pagerState.currentPage) policyHeaderNeedsBlur = needed
                             },
@@ -453,34 +558,68 @@ fun ProxiesScreen(
                             onDirectModeTapHint = onDirectModeTapHint,
                         )
                     } else {
+                    val gridState = rememberLazyGridState()
+                    if (!visible) return@HorizontalPager
                     val pageRawProfiles = remember(profilesByGroup, pageGroup?.id) {
                         if (pageGroup != null) profilesByGroup[pageGroup.id].orEmpty() else emptyList()
                     }
-                    val displayedProfiles = remember(pageRawProfiles, searchQuery, sortMode) {
-                        val filtered = if (searchQuery.isBlank()) {
-                            pageRawProfiles
-                        } else {
-                            val q = searchQuery.trim().lowercase()
-                            pageRawProfiles.filter {
-                                it.name.lowercase().contains(q) ||
-                                    it.server.lowercase().contains(q) ||
-                                    it.protocolEnum.displayName.lowercase().contains(q)
-                            }
+                    val filterSelectedId = if (hideTimeoutNodes) selectedProfileId else -1L
+                    val filterTestingIds = if (hideTimeoutNodes) testingProfileIds else emptySet()
+                    val (displayedProfiles, hiddenTimeoutCount) = remember(
+                        pageRawProfiles,
+                        searchQuery,
+                        sortMode,
+                        hideTimeoutNodes,
+                        filterSelectedId,
+                        filterTestingIds,
+                    ) {
+                        filterNodeModeProfiles(
+                            profiles = pageRawProfiles,
+                            searchQuery = searchQuery,
+                            sortMode = sortMode,
+                            hideTimeoutNodes = hideTimeoutNodes,
+                            selectedProfileId = filterSelectedId,
+                            testingProfileIds = filterTestingIds,
+                        )
+                    }
+                    val showHiddenBanner = hideTimeoutNodes && hiddenTimeoutCount > 0
+
+                    val smartActive = !isDirectMode && smartMode.forGroup(pageGroup?.id ?: 0L, false) != null
+                    val showCard = smartMode.enabled && matchesSmart(searchQuery) && pageRawProfiles.any {
+                        it.protocolEnum != com.hacrubin.hacbox.data.model.ProxyProtocol.CUSTOM &&
+                            it.protocolEnum != com.hacrubin.hacbox.data.model.ProxyProtocol.SHADOWTLS
+                    }
+                    var locatedId by remember { mutableStateOf<Long?>(null) }
+                    var locatedFlashSeq by remember { mutableIntStateOf(0) }
+                    val gridLeadOffset = (if (showHiddenBanner) 1 else 0) + (if (showCard) 1 else 0)
+                    val locateIndex = if (locateNodeRequestSeq > 0 && page == pagerState.currentPage &&
+                        pageGroup?.id == activeSubGroupId && isActiveTab
+                    ) {
+                        if (smartActive) (if (showCard) (if (showHiddenBanner) 1 else 0) else -1)
+                        else displayedProfiles.indexOfFirst { it.id == selectedProfileId }.let { if (it >= 0) it + gridLeadOffset else it }
+                    } else null
+                    LaunchedEffect(locateNodeRequestSeq, locateIndex, searchQuery) {
+                        val index = locateIndex ?: return@LaunchedEffect
+                        if (index < 0 && searchQuery.isNotBlank()) {
+                            searchQuery = ""
+                            return@LaunchedEffect
                         }
-                        when (sortMode) {
-                            ProxySortMode.DEFAULT -> filtered
-                            ProxySortMode.LATENCY_ASC -> filtered.sortedBy {
-                                when {
-                                    it.latencyMs > 0 -> it.latencyMs
-                                    it.latencyMs < 0 -> Int.MAX_VALUE - 1
-                                    else -> Int.MAX_VALUE
-                                }
+                        try {
+                            if (index >= 0 && !isDirectMode) {
+                                gridState.animateScrollToItem(index)
+                                locatedId = selectedProfileId
+                                locatedFlashSeq++
                             }
-                            ProxySortMode.NAME_ASC -> filtered.sortedBy { it.name.lowercase() }
+                        } finally {
+                            onConsumeLocate()
                         }
                     }
-
-                    val gridState = rememberLazyGridState()
+                    LaunchedEffect(locatedFlashSeq) {
+                        if (locatedId != null) {
+                            kotlinx.coroutines.delay(1200)
+                            locatedId = null
+                        }
+                    }
                     LaunchedEffect(page, pagerState.currentPage, displayedProfiles.isEmpty(), gridState) {
                         if (page == pagerState.currentPage) {
                             if (displayedProfiles.isEmpty()) {
@@ -490,8 +629,42 @@ fun ProxiesScreen(
                             }
                         }
                     }
+                    val activeGridItemKey: Any? = if (pageGroup?.id == activeSubGroupId) {
+                        if (smartActive) {
+                            if (showCard) "smart-${pageGroup.id}" else null
+                        } else {
+                            selectedProfileId.takeIf { it in profileById }
+                        }
+                    } else {
+                        null
+                    }
+                    val dockOccludedPx = if (searchVisible && imeVisible) {
+                        0
+                    } else {
+                        with(density) { (navBarBottom + 78.dp).roundToPx() }
+                    }
+                    LaunchedEffect(page, pagerState.currentPage, activeGridItemKey, pageGroup?.id, activeSubGroupId, gridState, dockOccludedPx) {
+                        if (page == pagerState.currentPage) {
+                            if (pageGroup?.id != activeSubGroupId || activeGridItemKey == null) {
+                                activeItemVisibleInViewport = false
+                            } else {
+                                snapshotFlow {
+                                    val info = gridState.layoutInfo
+                                    val item = info.visibleItemsInfo.firstOrNull { it.key == activeGridItemKey }
+                                        ?: return@snapshotFlow false
+                                    val visibleBottom = (info.viewportEndOffset - dockOccludedPx).coerceAtLeast(1)
+                                    val itemTop = item.offset.y
+                                    val itemHeight = item.size.height.coerceAtLeast(1)
+                                    val itemBottom = itemTop + itemHeight
+                                    val visibleOverlap = (minOf(itemBottom, visibleBottom) - maxOf(itemTop, 0)).coerceAtLeast(0)
+                                    val minVisible = minOf((itemHeight * 0.65f).toInt(), (visibleBottom * 0.4f).toInt()).coerceAtLeast(1)
+                                    visibleOverlap >= minVisible
+                                }.collect { activeItemVisibleInViewport = it }
+                            }
+                        }
+                    }
 
-                    if (displayedProfiles.isEmpty()) {
+                    if (displayedProfiles.isEmpty() && !showCard) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -504,17 +677,44 @@ fun ProxiesScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = strings.noNodesYet,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = strings.noNodesHint,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                )
+                                if (showHiddenBanner && searchQuery.isBlank()) {
+                                    Text(
+                                        text = strings.hiddenTimedOutCount(hiddenTimeoutCount),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.height(14.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .prismPressable(scaleDown = 0.94f) {
+                                                HacHaptics.selectTick(view)
+                                                onToggleHideTimeoutNodes()
+                                            },
+                                    ) {
+                                        Text(
+                                            text = strings.showAllNodes,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = strings.noNodesYet,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = strings.noNodesHint,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -526,7 +726,7 @@ fun ProxiesScreen(
                                 start = 16.dp,
                                 end = 16.dp,
                                 top = contentTopPadding,
-                                bottom = navBarBottom + if (showFloatingTestFab) 148.dp else 104.dp,
+                                bottom = listBottomPadding,
                             ),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -534,13 +734,54 @@ fun ProxiesScreen(
                                 .fillMaxSize()
                                 .prismVerticalOverscroll(),
                         ) {
-                        items(displayedProfiles, key = { it.id }) { profile ->
+                        if (showHiddenBanner) {
+                            item(
+                                key = "hidden-timeout-banner-${pageGroup?.id}",
+                                span = { GridItemSpan(maxLineSpan) },
+                                contentType = "timeout_banner",
+                            ) {
+                                HiddenTimeoutBanner(
+                                    hiddenCount = hiddenTimeoutCount,
+                                    onShowAll = onToggleHideTimeoutNodes,
+                                )
+                            }
+                        }
+                        if (showCard && pageGroup != null) item(
+                            key = "smart-${pageGroup.id}",
+                            contentType = "smart_card",
+                        ) {
+                            SmartNodeCard(
+                                settings = smartMode.effectiveForGroup(pageGroup.id),
+                                active = smartActive,
+                                located = smartActive && locatedId != null,
+                                group = runtimeGroups.firstOrNull { it.type == "smart" && it.tag == "proxy" },
+                                profiles = profileById,
+                                isDirectMode = isDirectMode,
+                                select = { if (isDirectMode) onDirectModeTapHint() else onSelectSmart(pageGroup.id) },
+                                edit = onOpenSmartSettings,
+                                action = onSmartAction,
+                                running = isCoreRunning,
+                            )
+                        }
+                        items(
+                            items = displayedProfiles,
+                            key = { it.id },
+                            contentType = {
+                                if (it.protocolEnum == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN) {
+                                    "chain_card"
+                                } else {
+                                    "node_card"
+                                }
+                            },
+                        ) { profile ->
                     var menuOpen by remember { mutableStateOf(false) }
-                    val isSelected = !isDirectMode && profile.id == selectedProfileId
+                    val isSelected = !smartActive && !isDirectMode && profile.id == selectedProfileId
                     val isTesting = testingProfileIds.contains(profile.id)
 
                     val cardBg by animateColorAsState(
-                        targetValue = if (isSelected) {
+                        targetValue = if (!smartActive && locatedId == profile.id) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f).compositeOver(surfaces.card)
+                        } else if (isSelected) {
                             MaterialTheme.colorScheme.primary.copy(
                                 alpha = if (surfaces.isDark) 0.15f else 0.10f,
                             ).compositeOver(surfaces.card)
@@ -602,7 +843,9 @@ fun ProxiesScreen(
                                     .padding(14.dp),
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 22.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
@@ -651,31 +894,47 @@ fun ProxiesScreen(
                                 val chainCfg = remember(profile.id, profile.configJson, isChainProfile) {
                                     if (isChainProfile) decodeConfig(profile) else null
                                 }
-                                val missingLabel = if (isEnglish) "Missing node" else "已失效节点"
-                                val hasMissingHop = isChainProfile && chainCfg != null && chainCfg.chainHops.any { hop ->
-                                    val t = hop.trim()
-                                    t.startsWith("node:") && t.removePrefix("node:").toLongOrNull()?.let { profileById[it] } == null
-                                }
-                                val chainSubText = if (isChainProfile && chainCfg != null && chainCfg.chainHops.isNotEmpty()) {
-                                    chainCfg.chainHops.joinToString(" → ") { hop ->
-                                        val t = hop.trim()
-                                        when {
-                                            t.startsWith("node:") -> t.removePrefix("node:").toLongOrNull()
-                                                ?.let { profileById[it]?.name }
-                                                ?.let { com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(it, stripGroupEmojis) }
-                                                ?: missingLabel
-                                            t.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
-                                                t.removePrefix("pg:"),
-                                                stripGroupEmojis,
-                                            )
-                                            else -> t
+                                val missingLabel = strings.trafficDeletedNode
+                                val chainLookupProfiles = if (isChainProfile) profileById else null
+                                val (hasMissingHop, chainSubText) = remember(
+                                    chainCfg,
+                                    chainLookupProfiles,
+                                    stripGroupEmojis,
+                                    missingLabel,
+                                    isChainProfile,
+                                ) {
+                                    if (!isChainProfile || chainCfg == null || chainCfg.chainHops.isEmpty()) {
+                                        false to ""
+                                    } else {
+                                        var missing = false
+                                        val text = chainCfg.chainHops.joinToString(" → ") { hop ->
+                                            val t = hop.trim()
+                                            val id = t.nodeReferenceId()
+                                            when {
+                                                id != null -> {
+                                                    val resolved = chainLookupProfiles?.get(id)?.name
+                                                    if (resolved == null) {
+                                                        missing = true
+                                                        missingLabel
+                                                    } else {
+                                                        com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
+                                                            resolved,
+                                                            stripGroupEmojis,
+                                                        )
+                                                    }
+                                                }
+                                                t.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
+                                                    t.removePrefix("pg:"),
+                                                    stripGroupEmojis,
+                                                )
+                                                else -> t
+                                            }
                                         }
+                                        missing to text
                                     }
-                                } else {
-                                    ""
                                 }
-                                if (gridColumns == 1 || isChainProfile) {
-                                    val subText = if (isChainProfile) chainSubText else "${profile.server}:${profile.serverPort}"
+                                if (gridColumns == 1) {
+                                    val subText = if (isChainProfile) chainSubText else profile.displayAddress()
                                     if (subText.isNotBlank()) {
                                         Spacer(Modifier.height(2.dp))
                                         FlagSafeText(
@@ -694,20 +953,34 @@ fun ProxiesScreen(
 
                                 Spacer(Modifier.height(8.dp))
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 18.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text(
-                                        text = if (isChainProfile) "CHAIN" else profile.protocolEnum.shortTag,
+                                    val bottomTag = when {
+                                        isChainProfile && gridColumns > 1 && chainSubText.isNotBlank() ->
+                                            "CHAIN $chainSubText"
+                                        isChainProfile -> "CHAIN"
+                                        else -> profile.protocolEnum.shortTag
+                                    }
+                                    val bottomTagColor = if (isChainProfile && gridColumns > 1 && hasMissingHop) {
+                                        if (surfaces.isDark) Color(0xFFFF7A70) else Color(0xFFC53929)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                                    }
+                                    FlagSafeText(
+                                        text = bottomTag,
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             fontSize = 10.5.sp,
                                             fontWeight = FontWeight.Medium,
                                             letterSpacing = 0.2.sp,
                                         ),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                        color = bottomTagColor,
                                         maxLines = 1,
                                         softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f),
                                     )
                                     Spacer(Modifier.width(6.dp))
@@ -802,6 +1075,16 @@ fun ProxiesScreen(
                         if (!searchVisible) searchQuery = ""
                     },
                 )
+                if (isPolicyView && visibleScopedPolicyCount >= 2) {
+                    PrismTopIconButton(
+                        glyph = HacGlyph.Sort,
+                        contentDescription = strings.reorderPolicyGroups,
+                        onClick = {
+                            HacHaptics.tabTick(view)
+                            onOpenPolicyGroupReorder(viewedOriginId)
+                        },
+                    )
+                }
                 if (!isPolicyView) {
                     PrismTopIconButton(
                         glyph = if (gridColumns <= 1) HacGlyph.List else HacGlyph.Cols2,
@@ -853,189 +1136,191 @@ fun ProxiesScreen(
                                 addAll(fileActions.exportSubActions(strings, grp, includePolicies = isPolicyView))
                             }
                         }.orEmpty()
+                        val newChainLabel = when {
+                            isEnglish -> "New Chain Proxy"
+                            isZhTw -> "新建鏈式代理"
+                            else -> "新建链式代理"
+                        }
+                        val importExportSubItems = buildList {
+                            add(
+                                PrismMenuAction(
+                                    title = strings.scanQrCode,
+                                    glyph = HacGlyph.QrCode,
+                                    onClick = { onScanQrCode(selectedGroupId) },
+                                ),
+                            )
+                            if (!isPolicyView) {
+                                add(
+                                    PrismMenuAction(
+                                        title = strings.importFromClipboard,
+                                        glyph = HacGlyph.Clipboard,
+                                        onClick = { onImportClipboard(selectedGroupId) },
+                                    ),
+                                )
+                            }
+                            add(importFileItem)
+                            addAll(exportSubItems)
+                        }
                         PrismPopoverMenu(
                             expanded = true,
                             onDismissRequest = { overflowExpanded = false },
                             offset = IntOffset(0, 126),
                             actions = if (isPolicyView) {
-                                buildList {
-                                    add(
-                                        PrismMenuAction(
-                                            title = when {
-                                                isEnglish -> "New Policy Group"
-                                                isZhTw -> "新建策略組"
-                                                else -> "新建策略组"
-                                            },
-                                            glyph = HacGlyph.Add,
-                                            onClick = {
-                                                onOpenPolicyGroupEditor(
-                                                    com.hacrubin.hacbox.data.model.PolicyGroupDto(
-                                                        type = "selector",
-                                                        sourceGroupIds = emptyList(),
-                                                        includeAllNodes = false,
-                                                        originGroupId = viewedOriginId,
-                                                    ),
-                                                )
-                                            },
-                                        ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = strings.newNodeTitle,
-                                            glyph = HacGlyph.Edit,
-                                            onClick = { onCreateNewProfile(selectedGroupId) },
-                                        ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = when {
-                                                isEnglish -> "New Chain Proxy"
-                                                isZhTw -> "新建鏈式代理"
-                                                else -> "新建链式代理"
-                                            },
-                                            glyph = HacGlyph.Link,
-                                            onClick = { onCreateNewChainProfile(selectedGroupId) },
-                                        ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = strings.importMenuTitle,
-                                            glyph = HacGlyph.Download,
-                                            subActions = listOf(
-                                                PrismMenuAction(
-                                                    title = strings.scanQrCode,
-                                                    glyph = HacGlyph.QrCode,
-                                                    onClick = { onScanQrCode(selectedGroupId) },
-                                                ),
-                                                importFileItem,
-                                            ),
-                                        ),
-                                    )
-                                    if (exportSubItems.isNotEmpty()) {
-                                        add(
+                                listOf(
+                                    PrismMenuAction(
+                                        title = strings.newMenuTitle,
+                                        glyph = HacGlyph.Add,
+                                        subActions = listOf(
                                             PrismMenuAction(
-                                                title = strings.exportMenuTitle,
-                                                glyph = HacGlyph.Export,
-                                                subActions = exportSubItems,
+                                                title = when {
+                                                    isEnglish -> "New Policy Group"
+                                                    isZhTw -> "新建策略組"
+                                                    else -> "新建策略组"
+                                                },
+                                                onClick = {
+                                                    onOpenPolicyGroupEditor(
+                                                        com.hacrubin.hacbox.data.model.PolicyGroupDto(
+                                                            type = "selector",
+                                                            sourceGroupIds = emptyList(),
+                                                            includeAllNodes = false,
+                                                            originGroupId = viewedOriginId,
+                                                        ),
+                                                    )
+                                                },
                                             ),
-                                        )
-                                    }
-                                    add(
-                                        PrismMenuAction(
-                                            title = when {
-                                                isEnglish -> "Hide Leading Emoji"
-                                                isZhTw -> "淨化組名 Emoji"
-                                                else -> "净化组名 Emoji"
-                                            },
-                                            glyph = HacGlyph.Check,
-                                            selected = stripGroupEmojis,
-                                            onClick = onToggleStripGroupEmojis,
+                                            PrismMenuAction(
+                                                title = strings.newNodeTitle,
+                                                onClick = { onCreateNewProfile(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = newChainLabel,
+                                                onClick = { onCreateNewChainProfile(selectedGroupId) },
+                                            ),
                                         ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = when {
-                                                isEnglish -> "Reset Preset"
-                                                isZhTw -> "恢復預設範本"
-                                                else -> "恢复默认模板"
-                                            },
-                                            glyph = HacGlyph.Sync,
-                                            onClick = onApplyPolicyTemplate,
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.nodeManageMenuTitle,
+                                        glyph = HacGlyph.Tune,
+                                        subActions = listOf(
+                                            PrismMenuAction(
+                                                title = strings.hideTimedOutNodes,
+                                                glyph = HacGlyph.EyeOff,
+                                                selected = hideTimeoutNodes,
+                                                onClick = onToggleHideTimeoutNodes,
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.deduplicateNodes,
+                                                onClick = { onDeduplicateNodes(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.clearTestResults,
+                                                onClick = { onClearLatencies(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.deleteTimedOutNodes,
+                                                destructive = true,
+                                                onClick = { onRemoveFailed(selectedGroupId) },
+                                            ),
                                         ),
-                                    )
-                                }
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.importExportMenuTitle,
+                                        glyph = HacGlyph.Folder,
+                                        subActions = importExportSubItems,
+                                    ),
+                                    PrismMenuAction(
+                                        title = when {
+                                            isEnglish -> "Hide Leading Emoji"
+                                            isZhTw -> "淨化組名 Emoji"
+                                            else -> "净化组名 Emoji"
+                                        },
+                                        glyph = HacGlyph.Filter,
+                                        selected = stripGroupEmojis,
+                                        onClick = onToggleStripGroupEmojis,
+                                    ),
+                                    PrismMenuAction(
+                                        title = when {
+                                            isEnglish -> "Reset Preset"
+                                            isZhTw -> "恢復預設範本"
+                                            else -> "恢复默认模板"
+                                        },
+                                        glyph = HacGlyph.Reset,
+                                        onClick = onApplyPolicyTemplate,
+                                    ),
+                                )
                             } else {
-                                buildList {
-                                    add(
-                                        PrismMenuAction(
-                                            title = strings.sortMenuTitle,
-                                            glyph = HacGlyph.Sort,
-                                            subActions = listOf(
-                                                PrismMenuAction(
-                                                    title = strings.defaultOrder,
-                                                    selected = sortMode == ProxySortMode.DEFAULT,
-                                                    onClick = { onSelectSortMode(ProxySortMode.DEFAULT) },
-                                                ),
-                                                PrismMenuAction(
-                                                    title = strings.sortByLatency,
-                                                    selected = sortMode == ProxySortMode.LATENCY_ASC,
-                                                    onClick = { onSelectSortMode(ProxySortMode.LATENCY_ASC) },
-                                                ),
-                                                PrismMenuAction(
-                                                    title = strings.sortByName,
-                                                    selected = sortMode == ProxySortMode.NAME_ASC,
-                                                    onClick = { onSelectSortMode(ProxySortMode.NAME_ASC) },
-                                                ),
-                                            ),
-                                        ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = strings.nodeManageMenuTitle,
-                                            glyph = HacGlyph.Tune,
-                                            subActions = listOf(
-                                                PrismMenuAction(
-                                                    title = strings.deduplicateNodes,
-                                                    onClick = { onDeduplicateNodes(selectedGroupId) },
-                                                ),
-                                                PrismMenuAction(
-                                                    title = strings.clearTestResults,
-                                                    onClick = { onClearLatencies(selectedGroupId) },
-                                                ),
-                                                PrismMenuAction(
-                                                    title = strings.deleteTimedOutNodes,
-                                                    onClick = { onRemoveFailed(selectedGroupId) },
-                                                ),
-                                            ),
-                                        ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = strings.newNodeTitle,
-                                            glyph = HacGlyph.Add,
-                                            onClick = { onCreateNewProfile(selectedGroupId) },
-                                        ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = when {
-                                                isEnglish -> "New Chain Proxy"
-                                                isZhTw -> "新建鏈式代理"
-                                                else -> "新建链式代理"
-                                            },
-                                            glyph = HacGlyph.Link,
-                                            onClick = { onCreateNewChainProfile(selectedGroupId) },
-                                        ),
-                                    )
-                                    add(
-                                        PrismMenuAction(
-                                            title = strings.importMenuTitle,
-                                            glyph = HacGlyph.Download,
-                                            subActions = listOf(
-                                                PrismMenuAction(
-                                                    title = strings.scanQrCode,
-                                                    glyph = HacGlyph.QrCode,
-                                                    onClick = { onScanQrCode(selectedGroupId) },
-                                                ),
-                                                PrismMenuAction(
-                                                    title = strings.importFromClipboard,
-                                                    glyph = HacGlyph.Clipboard,
-                                                    onClick = { onImportClipboard(selectedGroupId) },
-                                                ),
-                                                importFileItem,
-                                            ),
-                                        ),
-                                    )
-                                    if (exportSubItems.isNotEmpty()) {
-                                        add(
+                                listOf(
+                                    PrismMenuAction(
+                                        title = strings.newMenuTitle,
+                                        glyph = HacGlyph.Add,
+                                        subActions = listOf(
                                             PrismMenuAction(
-                                                title = strings.exportMenuTitle,
-                                                glyph = HacGlyph.Export,
-                                                subActions = exportSubItems,
+                                                title = strings.newNodeTitle,
+                                                onClick = { onCreateNewProfile(selectedGroupId) },
                                             ),
-                                        )
-                                    }
-                                }
+                                            PrismMenuAction(
+                                                title = newChainLabel,
+                                                onClick = { onCreateNewChainProfile(selectedGroupId) },
+                                            ),
+                                        ),
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.sortMenuTitle,
+                                        glyph = HacGlyph.Sort,
+                                        subActions = listOf(
+                                            PrismMenuAction(
+                                                title = strings.defaultOrder,
+                                                selected = sortMode == ProxySortMode.DEFAULT,
+                                                onClick = { onSelectSortMode(ProxySortMode.DEFAULT) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.sortByLatency,
+                                                selected = sortMode == ProxySortMode.LATENCY_ASC,
+                                                onClick = { onSelectSortMode(ProxySortMode.LATENCY_ASC) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.sortByName,
+                                                selected = sortMode == ProxySortMode.NAME_ASC,
+                                                onClick = { onSelectSortMode(ProxySortMode.NAME_ASC) },
+                                            ),
+                                        ),
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.nodeManageMenuTitle,
+                                        glyph = HacGlyph.Tune,
+                                        subActions = listOf(
+                                            PrismMenuAction(
+                                                title = strings.smartModeTitle,
+                                                glyph = HacGlyph.Bolt,
+                                                onClick = onOpenSmartSettings,
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.hideTimedOutNodes,
+                                                glyph = HacGlyph.EyeOff,
+                                                selected = hideTimeoutNodes,
+                                                onClick = onToggleHideTimeoutNodes,
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.deduplicateNodes,
+                                                onClick = { onDeduplicateNodes(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.clearTestResults,
+                                                onClick = { onClearLatencies(selectedGroupId) },
+                                            ),
+                                            PrismMenuAction(
+                                                title = strings.deleteTimedOutNodes,
+                                                destructive = true,
+                                                onClick = { onRemoveFailed(selectedGroupId) },
+                                            ),
+                                        ),
+                                    ),
+                                    PrismMenuAction(
+                                        title = strings.importExportMenuTitle,
+                                        glyph = HacGlyph.Folder,
+                                        subActions = importExportSubItems,
+                                    ),
+                                )
                             },
                         )
                     }
@@ -1063,57 +1348,109 @@ fun ProxiesScreen(
                         pagePositionProvider = {
                             pagerState.currentPage + pagerState.currentPageOffsetFraction
                         },
-                        onSelect = onSelectGroup,
+                        onSelect = { gid ->
+                            if (gid == selectedGroupId && gid == activeSubGroupId && !isDirectMode) {
+                                onLocateCurrent()
+                            } else {
+                                onSelectGroup(gid)
+                            }
+                        },
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     )
                 }
             },
         )
 
-        if (showFloatingTestFab) {
+        val hasLocatableTarget = !isDirectMode && (
+            if (isPolicyView) runtimeGroups.isNotEmpty() || policyGroups.any { !it.hidden }
+            else selectedProfileId in profileById || smartMode.forGroup(activeSubGroupId, false) != null
+        )
+        val showLocateFabNow = showFloatingLocateFab && hasLocatableTarget && !activeItemVisibleInViewport
+        if (showFloatingTestFab || showFloatingLocateFab) {
             val isTestingAny = testingGroupTags.isNotEmpty() || testingProfileIds.isNotEmpty()
             val primary = MaterialTheme.colorScheme.primary
             val onPrimary = MaterialTheme.colorScheme.onPrimary
-            Surface(
-                shape = CircleShape,
-                color = primary,
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 20.dp, bottom = 86.dp)
-                    .size(50.dp)
-                    .shadow(
-                        elevation = if (surfaces.isDark) 8.dp else 12.dp,
-                        shape = CircleShape,
-                        clip = false,
-                        ambientColor = primary.copy(alpha = 0.24f),
-                        spotColor = primary.copy(alpha = 0.36f),
-                    )
-                    .clip(CircleShape)
-                    .prismPressable(scaleDown = 0.90f) {
-                        HacHaptics.actionConfirm(view)
-                        if (isPolicyView && isViewingActiveGroup && isCoreRunning) {
-                            primaryPolicyTag?.let(onTestPolicyGroup)
-                                ?: onTestAllInGroup(selectedGroupId)
-                        } else {
-                            onTestAllInGroup(selectedGroupId)
-                        }
-                    },
+                    .padding(end = 20.dp, bottom = 86.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (isTestingAny) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.2.dp,
-                            color = onPrimary,
-                        )
-                    } else {
-                        HacIcon(
-                            glyph = HacGlyph.Bolt,
-                            size = 22.dp,
-                            tint = onPrimary,
-                            filled = true,
-                        )
+                AnimatedVisibility(
+                    visible = showLocateFabNow,
+                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.85f, animationSpec = tween(180)),
+                    exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.85f, animationSpec = tween(150)),
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = primary,
+                        modifier = Modifier
+                            .size(46.dp)
+                            .shadow(
+                                elevation = if (surfaces.isDark) 8.dp else 11.dp,
+                                shape = CircleShape,
+                                clip = false,
+                                ambientColor = primary.copy(alpha = 0.24f),
+                                spotColor = primary.copy(alpha = 0.36f),
+                            )
+                            .clip(CircleShape)
+                            .prismPressable(scaleDown = 0.90f) {
+                                HacHaptics.selectTick(view)
+                                onLocateCurrent()
+                            }
+                            .semantics { contentDescription = strings.locateCurrentNode },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            HacIcon(
+                                glyph = HacGlyph.Locate,
+                                size = 20.dp,
+                                tint = onPrimary,
+                            )
+                        }
+                    }
+                }
+                if (showFloatingTestFab) {
+                    Surface(
+                        shape = CircleShape,
+                        color = primary,
+                        modifier = Modifier
+                            .size(50.dp)
+                            .shadow(
+                                elevation = if (surfaces.isDark) 8.dp else 12.dp,
+                                shape = CircleShape,
+                                clip = false,
+                                ambientColor = primary.copy(alpha = 0.24f),
+                                spotColor = primary.copy(alpha = 0.36f),
+                            )
+                            .clip(CircleShape)
+                            .prismPressable(scaleDown = 0.90f) {
+                                HacHaptics.actionConfirm(view)
+                                if (isPolicyView && isViewingActiveGroup && isCoreRunning) {
+                                    primaryPolicyTag?.let(onTestPolicyGroup)
+                                        ?: onTestAllInGroup(selectedGroupId)
+                                } else {
+                                    onTestAllInGroup(selectedGroupId)
+                                }
+                            },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isTestingAny) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.2.dp,
+                                    color = onPrimary,
+                                )
+                            } else {
+                                HacIcon(
+                                    glyph = HacGlyph.Bolt,
+                                    size = 22.dp,
+                                    tint = onPrimary,
+                                    filled = true,
+                                )
+                            }
+                        }
                     }
                 }
             }

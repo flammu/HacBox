@@ -18,6 +18,7 @@ const (
 	hacboxResolvConfSentinel = "# Managed by HacBox TUN — automatically restored on disconnect\n"
 	defaultLinuxTunName      = "hacbox0"
 	defaultResolvConfPath    = "/etc/resolv.conf"
+	serviceResolverBackup    = "/var/lib/hacbox-dns/resolv.conf.bak"
 )
 
 type linuxTunDNSOps struct {
@@ -107,9 +108,30 @@ func formatResolvConfBody(servers []netip.Addr) string {
 	return b.String()
 }
 
+// RecoverServiceTunDNS runs before opening the store. After SIGKILL the TUN is
+// already gone, but a restarted daemon may never start another engine.
+func RecoverServiceTunDNS() {
+	if os.Getenv("HACBOX_SYSTEMD_SERVICE") == "1" {
+		recoverManagedResolver(defaultResolvConfPath, serviceResolverBackup)
+	}
+}
+
+func recoverManagedResolver(path, backup string) {
+	if original, err := os.ReadFile(backup); err == nil {
+		restoreManagedResolver(path, backup, original)
+	}
+}
+
 func installTunDNSWithOps(inbounds []option.Inbound, ops linuxTunDNSOps) (func(), error) {
 	ifName, servers := extractTunDNSConfig(inbounds)
+	resolvPath := ops.resolvConfPath
+	backup := resolvPath + ".hacbox.bak"
+	if resolvPath == defaultResolvConfPath && os.Getenv("HACBOX_SYSTEMD_SERVICE") == "1" {
+		// StateDirectory survives service restarts, unlike RuntimeDirectory.
+		backup = serviceResolverBackup
+	}
 	if len(servers) == 0 {
+		recoverManagedResolver(resolvPath, backup)
 		return nil, nil
 	}
 	// When systemd-resolved is active, sing-tun's native setSearchDomainForSystemdResolved
@@ -136,7 +158,6 @@ func installTunDNSWithOps(inbounds []option.Inbound, ops linuxTunDNSOps) (func()
 
 	// Fallback 2: plain writable regular /etc/resolv.conf (never clobber symlinks
 	// owned by another resolver manager, and gracefully skip when non-root).
-	resolvPath := ops.resolvConfPath
 	if resolvPath == "" {
 		return nil, nil
 	}
@@ -148,9 +169,15 @@ func installTunDNSWithOps(inbounds []option.Inbound, ops linuxTunDNSOps) (func()
 	if err != nil {
 		return nil, nil
 	}
-	// Avoid overwriting an existing sentinel backup if recovering from an unclean exit.
 	if bytes.HasPrefix(origBytes, []byte(hacboxResolvConfSentinel)) {
-		return nil, nil
+		origBytes, err = os.ReadFile(backup)
+		if err != nil {
+			return nil, nil
+		}
+	} else {
+		if err = os.WriteFile(backup, origBytes, 0600); err != nil {
+			return nil, nil
+		}
 	}
 	if err := os.WriteFile(resolvPath, []byte(body), lstat.Mode().Perm()); err != nil {
 		// Unprivileged CAP_NET_ADMIN mode cannot write /etc/resolv.conf; do not fail TUN start.
@@ -159,12 +186,20 @@ func installTunDNSWithOps(inbounds []option.Inbound, ops linuxTunDNSOps) (func()
 
 	var once sync.Once
 	return func() {
-		once.Do(func() {
-			cur, err := os.ReadFile(resolvPath)
-			if err != nil || !bytes.HasPrefix(cur, []byte(hacboxResolvConfSentinel)) {
-				return
-			}
-			_ = os.WriteFile(resolvPath, origBytes, lstat.Mode().Perm())
-		})
+		once.Do(func() { restoreManagedResolver(resolvPath, backup, origBytes) })
 	}, nil
+}
+
+func restoreManagedResolver(path, backup string, original []byte) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	cur, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(cur, []byte(hacboxResolvConfSentinel)) {
+		return
+	}
+	if os.WriteFile(path, original, info.Mode().Perm()) == nil {
+		_ = os.Remove(backup)
+	}
 }

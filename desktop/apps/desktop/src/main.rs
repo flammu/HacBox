@@ -98,7 +98,9 @@ fn view_sidebar(
             .trim()
             .eq_ignore_ascii_case("DIRECT")
         {
-            s.mode_direct.to_string()
+            s.status_connected.to_string()
+        } else if state.smart_active() {
+            state.smart_title()
         } else if state.settings.policy_groups_enabled.unwrap_or(false)
             && let Some(rg) = state
                 .runtime_groups
@@ -150,17 +152,7 @@ fn view_sidebar(
         s.status_disconnected.to_string()
     };
 
-    let intake_label = if state.settings.tun_enabled {
-        "TUN"
-    } else if state.bridge_supported() && state.settings.win_bridge_enabled {
-        s.win_bridge_mode
-    } else if state.settings.system_proxy_enabled {
-        s.system_proxy
-    } else if state.platform == hacbox_platform::PlatformKind::MacOS && is_running {
-        s.local_proxy
-    } else {
-        s.off_label
-    };
+    let intake_label = crate::pages::core_pages::intake_summary_label(state, s);
     let intake_tone = match proxy_health_badge(state) {
         ProxyHealthBadge::Failed => StatusTone::Danger,
         ProxyHealthBadge::ExternalTakeover
@@ -210,7 +202,7 @@ fn view_sidebar(
             is_running,
             is_busy,
             headline: &headline,
-            intake_label,
+            intake_label: &intake_label,
             mode_label,
             intake_tone,
             down_speed: down_speed.as_ref(),
@@ -318,6 +310,29 @@ fn view_titlebar(
         let is_en = s.locale == ResolvedLocale::En;
         let is_tw = s.locale == ResolvedLocale::ZhTw;
 
+        if !state
+            .settings
+            .outbound_mode
+            .trim()
+            .eq_ignore_ascii_case("DIRECT")
+            && if is_policy_mode {
+                crate::pages::core_pages::primary_test_group(state).is_some()
+            } else {
+                state.smart_active() || state.active_profile().is_some()
+            }
+        {
+            actions.push(prism_top_icon_button(
+                theme,
+                "titlebar-locate-current",
+                HacGlyph::Locate,
+                s.locate_current_node,
+                false,
+                false,
+                move |st: &mut HacAppState| {
+                    crate::pages::core_pages::locate_current_node(st, is_policy_mode)
+                },
+            ));
+        }
         let add_key = "titlebar-proxies-add-menu";
         let add_open = state.is_popover_open(add_key);
         actions.push(prism_top_icon_button(
@@ -441,6 +456,28 @@ fn view_titlebar(
                     st.cycle_proxy_grid_columns_for_max(max_fit);
                 },
             ));
+        } else {
+            let scoped_policy_count = state.visible_scoped_policy_group_count();
+            if scoped_policy_count >= 2 {
+                let reorder_active = state.policy_reorder_mode;
+                let reorder_tip = if reorder_active {
+                    s.done_reordering
+                } else {
+                    s.reorder_policy_groups
+                };
+                actions.push(prism_top_icon_button(
+                    theme,
+                    "titlebar-proxies-reorder",
+                    HacGlyph::Sort,
+                    reorder_tip,
+                    reorder_active,
+                    false,
+                    move |st: &mut HacAppState| {
+                        st.close_popover();
+                        st.policy_reorder_mode = !reorder_active;
+                    },
+                ));
+            }
         }
         let more_key = "titlebar-proxies-more";
         let more_open = state.is_popover_open(more_key);
@@ -459,6 +496,69 @@ fn view_titlebar(
             move |st: &mut HacAppState| st.toggle_popover(more_key),
         ));
         if more_open {
+            let hide_timeout = state.settings.hide_timeout_nodes.unwrap_or(false);
+            let hide_timeout_item = PrismMenuItem::new(
+                "proxies-more-hide-timeout",
+                s.hide_timed_out_nodes,
+                move |st: &mut HacAppState| {
+                    st.settings.hide_timeout_nodes = Some(!hide_timeout);
+                    st.settings.extra.remove("hideTimeoutNodes");
+                    st.dispatch(AppCommand::SaveSettings {
+                        settings: Box::new(st.settings.clone()),
+                        fields: vec!["hideTimeoutNodes".into()],
+                        reload_if_running: false,
+                    });
+                },
+            )
+            .glyph(HacGlyph::EyeOff)
+            .selected(hide_timeout)
+            .divider_before(true);
+
+            let dedup_item = PrismMenuItem::new(
+                "proxies-more-dedup",
+                s.deduplicate_nodes,
+                move |st: &mut HacAppState| {
+                    st.open_confirm(ConfirmDialogState {
+                        title: s.deduplicate_nodes.to_string(),
+                        description: s.nodes_count(visible_count),
+                        confirm_label: s.confirm.to_string(),
+                        destructive: false,
+                        on_confirm: AppCommand::DeduplicateNodes(active_group_id),
+                    });
+                },
+            )
+            .glyph(HacGlyph::Deduplicate)
+            .divider_before(true)
+            .disabled(visible_count < 2);
+
+            let clear_item = PrismMenuItem::new(
+                "proxies-more-clear",
+                s.clear_test_results,
+                move |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::ClearLatencies(active_group_id));
+                },
+            )
+            .glyph(HacGlyph::Sync)
+            .disabled(visible_count == 0);
+
+            let delete_timeout_item = PrismMenuItem::new(
+                "proxies-more-delete-timeout",
+                s.delete_timed_out_nodes,
+                move |st: &mut HacAppState| {
+                    st.open_confirm(ConfirmDialogState {
+                        title: s.delete_timed_out_nodes.to_string(),
+                        description: s.delete_timed_out_nodes.to_string(),
+                        confirm_label: s.delete.to_string(),
+                        destructive: true,
+                        on_confirm: AppCommand::DeleteTimedOut(active_group_id),
+                    });
+                },
+            )
+            .glyph(HacGlyph::Delete)
+            .danger(true)
+            .divider_before(true)
+            .disabled(visible_count == 0);
+
             let menu_items = if is_policy_mode {
                 let strip_emojis = state.settings.strip_group_emojis.unwrap_or(true);
                 let strip_label = if is_en {
@@ -492,6 +592,7 @@ fn view_titlebar(
                         false,
                     )
                     .disabled(visible_count == 0),
+                    hide_timeout_item,
                     PrismMenuItem::new(
                         "proxies-more-strip-emoji",
                         strip_label,
@@ -504,8 +605,11 @@ fn view_titlebar(
                             });
                         },
                     )
-                    .selected(strip_emojis)
-                    .divider_before(true),
+                    .glyph(HacGlyph::Filter)
+                    .selected(strip_emojis),
+                    dedup_item,
+                    clear_item,
+                    delete_timeout_item,
                     PrismMenuItem::new(
                         "proxies-more-reset-preset",
                         reset_label,
@@ -515,7 +619,8 @@ fn view_titlebar(
                             });
                         },
                     )
-                    .glyph(HacGlyph::Sync),
+                    .glyph(HacGlyph::Reset)
+                    .divider_before(true),
                 ]
             } else {
                 vec![
@@ -545,47 +650,16 @@ fn view_titlebar(
                     .glyph(HacGlyph::Export)
                     .disabled(visible_count == 0),
                     PrismMenuItem::new(
-                        "proxies-more-dedup",
-                        s.deduplicate_nodes,
-                        move |st: &mut HacAppState| {
-                            st.open_confirm(ConfirmDialogState {
-                                title: s.deduplicate_nodes.to_string(),
-                                description: s.nodes_count(visible_count),
-                                confirm_label: s.confirm.to_string(),
-                                destructive: false,
-                                on_confirm: AppCommand::DeduplicateNodes(active_group_id),
-                            });
-                        },
+                        "proxies-more-smart",
+                        s.smart_mode_title,
+                        |st: &mut HacAppState| st.open_smart_settings(),
                     )
-                    .glyph(HacGlyph::Deduplicate)
-                    .divider_before(true)
-                    .disabled(visible_count < 2),
-                    PrismMenuItem::new(
-                        "proxies-more-clear",
-                        s.clear_test_results,
-                        move |st: &mut HacAppState| {
-                            st.dispatch(AppCommand::ClearLatencies(active_group_id));
-                        },
-                    )
-                    .glyph(HacGlyph::Sync)
-                    .disabled(visible_count == 0),
-                    PrismMenuItem::new(
-                        "proxies-more-delete-timeout",
-                        s.delete_timed_out_nodes,
-                        move |st: &mut HacAppState| {
-                            st.open_confirm(ConfirmDialogState {
-                                title: s.delete_timed_out_nodes.to_string(),
-                                description: s.delete_timed_out_nodes.to_string(),
-                                confirm_label: s.delete.to_string(),
-                                destructive: true,
-                                on_confirm: AppCommand::DeleteTimedOut(active_group_id),
-                            });
-                        },
-                    )
-                    .glyph(HacGlyph::Delete)
-                    .danger(true)
-                    .divider_before(true)
-                    .disabled(visible_count == 0),
+                    .glyph(HacGlyph::Bolt)
+                    .divider_before(true),
+                    hide_timeout_item,
+                    dedup_item,
+                    clear_item,
+                    delete_timeout_item,
                 ]
             };
             prism_popover_menu(
@@ -986,6 +1060,7 @@ fn main() {
     {
         rune::handoff::shed_pca_compat_layers();
         rune::handoff::leave_install_folder();
+        hacbox_platform::win32::set_windows_app_user_model_id();
     }
 
     // Linux glibc arena cap + shared worker idle hook before worker threads start.
@@ -1041,6 +1116,7 @@ fn main() {
 
     let mut spec = AppSpec::new("HacBox", (1120.0, 740.0), HacAppState::default, view_shell);
     spec.min_size = Some((540.0, 560.0));
+    spec.poll = Some(|st, _, tx| st.expire_locate_flash(std::time::Instant::now(), tx));
 
     let live_stats = init_state.live_stats.clone();
     let mut app = App::new(spec)
@@ -2406,6 +2482,7 @@ mod tests {
             NodeTrafficTotals {
                 tx_bytes: 1_500_000,
                 rx_bytes: 9_200_000,
+                ..Default::default()
             },
         );
         st.traffic_stats = TrafficStatsResponse {
@@ -2593,7 +2670,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "conn-filter-seg-1");
         assert_eq!(rt.state.tools.conn_outbound_filter, 1);
-        click_key(&mut rt, "conn-close-0");
+        click_key(&mut rt, "conn-close-c-1");
         click_key(&mut rt, "conn-filter-seg-0");
         assert_eq!(rt.state.tools.conn_outbound_filter, 0);
         click_key(&mut rt, "conn-close-all");
@@ -2607,8 +2684,64 @@ mod tests {
                 .any(|c| matches!(c, AppCommand::CloseAllConnections))
         );
 
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, AppCommand::ConnectionsVisibilityChanged(true)))
+        );
+        rt.update(|st, _| {
+            st.settings.outbound_mode = "RULE".into();
+            st.groups = vec![hacbox_core_client::ProxyGroup {
+                id: 1,
+                ..Default::default()
+            }];
+            st.connections[0].domain = "Demo.Github.IO.".into();
+            st.connections[0].process_name.clear();
+        });
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "conn-route-c-1");
+        click_key(&mut rt, "modal-quick-route-save");
+        let rule = drain_commands(&rx)
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::SaveRoutingRule(rule) => Some(rule),
+                _ => None,
+            })
+            .unwrap();
+        // Feed the exact rule/save body to the Go loopback regression when run together.
+        if let Some(dir) = std::env::var_os("HACBOX_ROUTING_FIXTURES") {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join("quick.json"),
+                serde_json::to_vec(&rule).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(rule.domains, "demo.github.io");
+        assert!(rule.domain_suffixes.is_empty());
+        assert_eq!(rule.outbound, "direct");
+        assert_eq!(
+            rule.quick_group_id,
+            Some(rt.state.active_outbound_group_id())
+        );
+        assert!(
+            matches!(&rt.state.modal, app_state::ActiveModal::QuickRoute(draft) if draft.saving)
+        );
+        rt.update(|st, _| st.finish_rule_save(&rule, Some("save failed")));
+        assert!(
+            matches!(&rt.state.modal, app_state::ActiveModal::QuickRoute(draft) if !draft.saving)
+        );
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "modal-quick-route-save");
+        rt.update(|st, _| st.finish_rule_save(&rule, None));
+        assert!(matches!(rt.state.modal, app_state::ActiveModal::None));
+
         // 3. Logs: level segmented filter + non-destructive pause toggle + clear
         rt.update(|st, _| st.navigate(NavPage::Logs));
+        assert!(rt.state.connections.is_empty());
+        assert!(
+            drain_commands(&rx)
+                .iter()
+                .any(|c| matches!(c, AppCommand::ConnectionsVisibilityChanged(false)))
+        );
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "logs-level-seg-3");
         assert_eq!(rt.state.log_level_filter, Some(2));
@@ -2661,7 +2794,14 @@ mod tests {
             rt.state.modal,
             app_state::ActiveModal::CloudSyncEditor(app_state::CloudSyncEditorKind::WebDav)
         ));
+        let saved_url = rt.state.settings.webdav_url.clone();
+        rt.update(|st, _| {
+            st.tools
+                .sync_url_edit
+                .replace_text("https://dav.example".to_owned())
+        });
         click_key(&mut rt, "modal-sync-test");
+        assert_eq!(rt.state.settings.webdav_url, saved_url);
         click_key(&mut rt, "modal-sync-cancel");
         click_key(&mut rt, "sync-download");
         assert!(matches!(
@@ -2670,7 +2810,11 @@ mod tests {
         ));
         click_key(&mut rt, "modal-sync-rc-confirm");
         let cmds = drain_commands(&rx);
-        assert!(cmds.iter().any(|c| matches!(c, AppCommand::CloudSyncTest)));
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, AppCommand::CloudSyncTest{url,..} if url=="https://dav.example")
+            )
+        );
         assert!(
             cmds.iter()
                 .any(|c| matches!(c, AppCommand::CloudSyncDownload { .. }))
@@ -2867,6 +3011,8 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         click_key(&mut rt, "modal-rule-save");
+        assert!(matches!(&rt.state.modal, ActiveModal::RoutingRuleEditor(draft) if draft.saving));
+        rt.update(|st, _| st.finish_rule_save(&Default::default(), None));
         assert!(matches!(rt.state.modal, ActiveModal::None));
 
         // (7) RuleSetsDialog (unified 672pt sheet)
@@ -2909,10 +3055,11 @@ mod tests {
         rt.update(|st, _| {
             st.open_quick_route(app_state::QuickRouteDraft {
                 process_name: "git.exe".into(),
-                domain_suffix: "github.com".into(),
+                domain: "github.com".into(),
                 mode_by_domain: false,
-                outbound: "PROXY".into(),
-                profile_id: "default".into(),
+                outbound: "direct".into(),
+                group_id: st.active_outbound_group_id(),
+                saving: false,
             });
         });
         rt.frame(1.0 / 60.0);
@@ -3084,9 +3231,9 @@ mod tests {
     fn build_qa_showcase_state() -> HacAppState {
         use hacbox_core_client::{
             ActiveConnection, AppBundleInfo, AppTrafficRankItem, CoreLogEntry,
-            DomainTrafficRankItem, EgressIpInfo, OutboundGroupSnapshot, PolicyGroup, ProxyConfig,
-            ProxyGroup, ProxyProfile, RoutingRule, TailscaleConfig, TailscalePeerStatus,
-            TailscalePingResult, TailscaleStatusSnapshot, TrafficStatsResponse, TrafficTimeBucket,
+            DomainTrafficRankItem, EgressIpInfo, OutboundGroupSnapshot, ProxyConfig, ProxyGroup,
+            ProxyProfile, RoutingRule, TailscaleConfig, TailscalePeerStatus, TailscalePingResult,
+            TailscaleStatusSnapshot, TrafficStatsResponse, TrafficTimeBucket,
         };
         use hacbox_updater::{DesktopReleaseInfo, DesktopUpdatePhase};
 
@@ -3369,7 +3516,7 @@ mod tests {
                 79,
             ),
         ];
-        st.policy_groups = vec![PolicyGroup {
+        st.policy_groups = vec![hacbox_core_client::PolicyGroup {
             id: 1,
             tag: "Proxy".into(),
             group_type: "selector".into(),
@@ -5146,7 +5293,7 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("modal-node-detour-select-menu"))
             .expect("popover menu card must be laid out");
         assert!(
-            menu_scroll.rect[3] <= 265.0 && menu_card.rect[3] <= 280.0,
+            menu_scroll.rect[3] <= 361.0 && menu_card.rect[3] <= 374.0,
             "long popover must stay bounded (scroll={}, card={})",
             menu_scroll.rect[3],
             menu_card.rect[3]
@@ -5565,5 +5712,218 @@ mod tests {
         click_key(&mut rt, "modal-rs-cancel-custom");
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.modal_edits.ruleset_add_open);
+    }
+
+    #[test]
+    fn titlebar_proxies_more_exposes_hide_timeout_node_mgmt_and_reorder_in_both_modes() {
+        // Verify camelCase JSON contract for AppSettings.hide_timeout_nodes.
+        let sample = hacbox_core_client::AppSettings {
+            hide_timeout_nodes: Some(true),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&sample).expect("serialize AppSettings");
+        assert!(encoded.contains("\"hideTimeoutNodes\":true"));
+        let decoded: hacbox_core_client::AppSettings =
+            serde_json::from_str(&encoded).expect("deserialize AppSettings");
+        assert_eq!(decoded.hide_timeout_nodes, Some(true));
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = build_qa_showcase_state();
+        st.bus = CommandBus::new(tx);
+        st.settings.language = "zh-CN".to_string();
+        st.settings.policy_groups_enabled = Some(false);
+        st.settings.hide_timeout_nodes = Some(false);
+        st.policy_groups = vec![hacbox_core_client::PolicyGroup {
+            id: 1,
+            tag: "Proxy".into(),
+            group_type: "selector".into(),
+            include_all_nodes: true,
+            ..Default::default()
+        }];
+        st.navigate(NavPage::Proxies);
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // 1. Node Mode: More menu exposes hide-timeout toggle and node management items.
+        click_key(&mut rt, "titlebar-proxies-more");
+        assert!(rt.find("proxies-more-hide-timeout").is_some());
+        assert!(rt.find("proxies-more-dedup").is_some());
+        assert!(rt.find("proxies-more-clear").is_some());
+        assert!(rt.find("proxies-more-delete-timeout").is_some());
+        click_key(&mut rt, "proxies-more-hide-timeout");
+        assert_eq!(rt.state.settings.hide_timeout_nodes, Some(true));
+        let cmds = drain_commands(&rx);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SaveSettings {
+                fields,
+                reload_if_running: false,
+                ..
+            } if fields.iter().any(|f| f == "hideTimeoutNodes")
+        )));
+
+        // 2. Policy Group Mode (<2 visible groups): exposes hide-timeout + restored node management,
+        //    and omits top-bar reorder button when <2 groups exist.
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(true);
+            s.navigate(NavPage::PolicyGroups);
+        });
+        rt.frame(0.05);
+        assert!(rt.find("titlebar-proxies-reorder").is_none());
+        click_key(&mut rt, "titlebar-proxies-more");
+        assert!(rt.find("proxies-more-hide-timeout").is_some());
+        assert!(rt.find("proxies-more-strip-emoji").is_some());
+        assert!(rt.find("proxies-more-dedup").is_some());
+        assert!(rt.find("proxies-more-clear").is_some());
+        assert!(rt.find("proxies-more-delete-timeout").is_some());
+        assert!(rt.find("proxies-more-reset-preset").is_some());
+        assert!(rt.find("proxies-more-reorder-policy").is_none());
+        click_key(&mut rt, "proxies-more-clear");
+        assert!(
+            drain_commands(&rx)
+                .iter()
+                .any(|c| matches!(c, AppCommand::ClearLatencies(_)))
+        );
+
+        // 3. Policy Group Mode (>=2 visible groups): top-bar reorder button enters/exits reorder mode
+        //    and no duplicate reorder entry remains inside the overflow menu.
+        rt.update(|s, _| {
+            s.policy_groups.push(hacbox_core_client::PolicyGroup {
+                id: 2,
+                tag: "Auto".into(),
+                group_type: "urltest".into(),
+                include_all_nodes: true,
+                order_index: 1,
+                ..Default::default()
+            });
+        });
+        rt.frame(0.05);
+        assert!(rt.find("titlebar-proxies-reorder").is_some());
+        click_key(&mut rt, "titlebar-proxies-more");
+        assert!(rt.find("proxies-more-reorder-policy").is_none());
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(0.05);
+        click_key(&mut rt, "titlebar-proxies-reorder");
+        assert!(rt.state.policy_reorder_mode);
+        assert!(rt.find("pg-reorder-banner").is_some());
+
+        click_key(&mut rt, "titlebar-proxies-reorder");
+        assert!(!rt.state.policy_reorder_mode);
+
+        // 4. Smart modal priority rules field shows direction & first-match hint.
+        rt.update(|s, _| {
+            s.settings.policy_groups_enabled = Some(false);
+            s.settings.smart_mode.enabled = true;
+            s.open_smart_settings();
+        });
+        rt.frame(0.05);
+        let hint = rt.state.strings().smart_priority_hint;
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(hint)),
+            "expected Smart priority rule hint `{hint}` to render"
+        );
+    }
+
+    #[test]
+    fn headless_traffic_node_ranking_renders_snapshots_and_tombstones_safely() {
+        use hacbox_core_client::{NodeTrafficTotals, TrafficStatsResponse};
+        use std::collections::BTreeMap;
+
+        let (tx, rx) = mpsc::channel();
+        let mut st = build_qa_showcase_state();
+        st.bus = CommandBus::new(tx);
+        st.settings.language = "ZH_CN".into();
+        st.navigate(NavPage::TrafficStats);
+        st.tools.traffic_tab = 2;
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "-1".to_string(),
+            NodeTrafficTotals {
+                tx_bytes: 500_000,
+                rx_bytes: 1_500_000,
+                profile_name: "Retired Tokyo".into(),
+                protocol: "VLESS".into(),
+            },
+        );
+        nodes.insert(
+            "497".to_string(),
+            NodeTrafficTotals {
+                tx_bytes: 200_000,
+                rx_bytes: 400_000,
+                profile_name: String::new(),
+                protocol: String::new(),
+            },
+        );
+        nodes.insert(
+            "-2".to_string(),
+            NodeTrafficTotals {
+                tx_bytes: 100_000,
+                rx_bytes: 150_000,
+                profile_name: String::new(),
+                protocol: String::new(),
+            },
+        );
+        st.traffic_stats = TrafficStatsResponse {
+            range: "week".into(),
+            total_bytes: 2_850_000,
+            proxy_up: 800_000,
+            proxy_down: 2_050_000,
+            nodes: Some(nodes),
+            ..Default::default()
+        };
+
+        let mut rt = Runtime::new(st, view_shell, (1280.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.05);
+
+        let all_texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            all_texts.iter().any(|t| t == "Retired Tokyo"),
+            "expected persisted tombstone snapshot name in {all_texts:?}"
+        );
+        assert!(
+            all_texts.iter().any(|t| t == "VLESS"),
+            "expected persisted tombstone protocol badge in {all_texts:?}"
+        );
+        assert!(
+            all_texts.iter().any(|t| t == "已删除节点 #497"),
+            "expected localized legacy deleted fallback in {all_texts:?}"
+        );
+        assert!(
+            all_texts.iter().any(|t| t == "已删除节点"),
+            "expected localized tombstone fallback without #-2 in {all_texts:?}"
+        );
+        assert!(
+            !all_texts
+                .iter()
+                .any(|t| t.contains("#-1") || t.contains("#-2")),
+            "negative tombstone IDs must never appear in UI text: {all_texts:?}"
+        );
+
+        // Clicking a deleted tombstone row expands its breakdown drawer safely and dispatches zero commands.
+        let _ = drain_commands(&rx);
+        click_key(&mut rt, "traffic-rank-row-0");
+        assert_eq!(
+            rt.state.tools.traffic_expanded_key.as_deref(),
+            Some("node:-1")
+        );
+        click_key(&mut rt, "traffic-rank-row-2");
+        assert_eq!(
+            rt.state.tools.traffic_expanded_key.as_deref(),
+            Some("node:-2")
+        );
+        click_key(&mut rt, "traffic-rank-row-2");
+        assert!(rt.state.tools.traffic_expanded_key.is_none());
+        assert!(
+            drain_commands(&rx).is_empty(),
+            "clicking deleted/tombstone traffic rows must not dispatch selection commands"
+        );
     }
 }

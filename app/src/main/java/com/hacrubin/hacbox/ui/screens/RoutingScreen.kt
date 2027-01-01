@@ -34,7 +34,6 @@ import androidx.compose.runtime.key
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,7 +53,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingProfileEntity
+import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -77,11 +78,55 @@ import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismRowClickable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
+import com.hacrubin.hacbox.ui.i18n.HacBoxStrings
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.flow.StateFlow
+
+// Stored references use node:<id>, compiled outbound tags use node_<id>.
+internal fun String.nodeReferenceId(): Long? {
+    val tag = trim()
+    if (!tag.startsWith("node:") && !tag.startsWith("node_")) return null
+    return tag.substring(5).toLongOrNull()?.takeIf { it > 0 }
+}
+
+internal fun routeOutboundLabel(
+    raw: String,
+    profiles: Map<Long, ProxyProfileEntity>,
+    stripEmojis: Boolean,
+    strings: HacBoxStrings,
+): String {
+    val tag = raw.trim()
+    val label = when (tag.lowercase()) {
+        "direct" -> strings.outboundDirectLabel
+        "block" -> strings.outboundBlockLabel
+        "proxy" -> strings.outboundProxyLabel
+        "tailscale" -> strings.tailscaleOutboundLabel
+        else -> {
+            val id = tag.nodeReferenceId()
+            if (id == null) tag.removePrefix("pg:") else profiles[id]?.name ?: strings.trafficDeletedNode
+        }
+    }
+    return stripLeadingGroupEmoji(label, stripEmojis)
+}
+
+private fun ruleSummary(rule: RoutingRuleEntity, isEnglish: Boolean): String = buildList {
+    if (rule.invert) add(if (isEnglish) "NOT" else "反选")
+    if (rule.sourceIpCidrs.isNotBlank()) add("source: ${rule.sourceIpCidrs}")
+    if (rule.domainRegexes.isNotBlank()) add("regex: ${rule.domainRegexes}")
+    if (rule.processNames.isNotBlank() || rule.processPaths.isNotBlank() || rule.processPathRegexes.isNotBlank()) add(if (isEnglish) "Desktop only" else "仅桌面端")
+    if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
+    if (rule.domainSuffixes.isNotBlank()) add("suffix: ${rule.domainSuffixes}")
+    if (rule.domains.isNotBlank()) add("domain: ${rule.domains}")
+    if (rule.domainKeywords.isNotBlank()) add("keyword: ${rule.domainKeywords}")
+    if (rule.ipCidrs.isNotBlank()) add("cidr: ${rule.ipCidrs}")
+    if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
+    if (rule.protocols.isNotBlank()) add("protocol: ${rule.protocols}")
+    if (rule.network.isNotBlank()) add("net: ${rule.network}")
+    if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
+}.joinToString(", ")
 
 @Composable
 fun RoutingScreen(
@@ -90,7 +135,7 @@ fun RoutingScreen(
     activeRoutingProfileId: String = RoutingProfileEntity.DEFAULT_ID,
     boundRoutingProfileId: String = "",
     activeOriginGroupId: Long = 0L,
-    profiles: List<com.hacrubin.hacbox.data.db.ProxyProfileEntity> = emptyList(),
+    profiles: List<ProxyProfileEntity> = emptyList(),
     stripGroupEmojis: Boolean = true,
     policyGroupsEnabled: Boolean = false,
     isEnglish: Boolean = false,
@@ -134,9 +179,7 @@ fun RoutingScreen(
             ?: effectiveProfiles.firstOrNull { it.id == RoutingProfileEntity.DEFAULT_ID }
             ?: effectiveProfiles.first()
     }
-    val isFullSubOwned = remember(allRules, activeOriginGroupId) {
-        activeOriginGroupId > 0L && allRules.any { it.originGroupId == activeOriginGroupId }
-    }
+    val isFullSubOwned = activeOriginGroupId > 0L
     val rules = remember(allRules, activeOriginGroupId, isFullSubOwned, currentProfile.id) {
         if (isFullSubOwned) {
             allRules.filter { it.originGroupId == activeOriginGroupId }
@@ -152,7 +195,9 @@ fun RoutingScreen(
             .groupingBy { it.profileId.ifBlank { RoutingProfileEntity.DEFAULT_ID } }
             .eachCount()
     }
-    val hasNodeOutbound = remember(rules) { rules.any { it.outbound.startsWith("node:") } }
+    val hasNodeOutbound = remember(rules) {
+        rules.any { it.outbound.nodeReferenceId() != null }
+    }
     val profileById = remember(profiles, hasNodeOutbound) {
         if (hasNodeOutbound) profiles.associateBy { it.id } else emptyMap()
     }
@@ -170,7 +215,7 @@ fun RoutingScreen(
     var draggedRuleId by remember { mutableStateOf<Long?>(null) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var orderDirty by remember { mutableStateOf(false) }
-    val rowHeights = remember { mutableStateMapOf<Long, Float>() }
+    val rowHeights = remember { HashMap<Long, Float>() }
 
     LaunchedEffect(rules, reorderMode) {
         val sameScope = dragBase.firstOrNull()?.let { original ->
@@ -315,35 +360,8 @@ fun RoutingScreen(
                         "block" -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
                         else -> primary
                     }
-                    val actionText = when {
-                        rule.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
-                        rule.outbound.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
-                        rule.outbound.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
-                        rule.outbound.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
-                        rule.outbound.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
-                            rule.outbound.removePrefix("pg:"),
-                            stripGroupEmojis,
-                        )
-                        rule.outbound.startsWith("node:") -> {
-                            val pid = rule.outbound.removePrefix("node:").toLongOrNull()
-                            pid?.let { profileById[it]?.name }
-                                ?.let { com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(it, stripGroupEmojis) }
-                                ?: "已失效节点"
-                        }
-                        else -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(rule.outbound, stripGroupEmojis)
-                    }
-                    val summary = remember(rule) {
-                        buildList {
-                            if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
-                            if (rule.domainSuffixes.isNotBlank()) add("suffix: ${rule.domainSuffixes}")
-                            if (rule.domains.isNotBlank()) add("domain: ${rule.domains}")
-                            if (rule.domainKeywords.isNotBlank()) add("keyword: ${rule.domainKeywords}")
-                            if (rule.ipCidrs.isNotBlank()) add("cidr: ${rule.ipCidrs}")
-                            if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
-                            if (rule.network.isNotBlank()) add("net: ${rule.network}")
-                            if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
-                        }.joinToString(", ")
-                    }
+                    val actionText = routeOutboundLabel(rule.outbound, profileById, stripGroupEmojis, strings)
+                    val summary = remember(rule, isEnglish) { ruleSummary(rule, isEnglish) }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -427,23 +445,7 @@ fun RoutingScreen(
                             "block" -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
                             else -> primary
                         }
-                        val actionText = when {
-                            rule.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
-                            rule.outbound.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
-                            rule.outbound.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
-                            rule.outbound.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
-                            rule.outbound.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
-                                rule.outbound.removePrefix("pg:"),
-                                stripGroupEmojis,
-                            )
-                            rule.outbound.startsWith("node:") -> {
-                                val pid = rule.outbound.removePrefix("node:").toLongOrNull()
-                                pid?.let { profileById[it]?.name }
-                                    ?.let { com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(it, stripGroupEmojis) }
-                                    ?: "已失效节点"
-                            }
-                            else -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(rule.outbound, stripGroupEmojis)
-                        }
+                        val actionText = routeOutboundLabel(rule.outbound, profileById, stripGroupEmojis, strings)
 
                         Row(
                             modifier = Modifier
@@ -497,16 +499,7 @@ fun RoutingScreen(
                                         softWrap = false,
                                     )
                                 }
-                                val summary = buildList {
-                                    if (rule.ruleSets.isNotBlank()) add("ruleset: ${rule.ruleSets}")
-                                    if (rule.domainSuffixes.isNotBlank()) add("suffix: ${rule.domainSuffixes}")
-                                    if (rule.domains.isNotBlank()) add("domain: ${rule.domains}")
-                                    if (rule.domainKeywords.isNotBlank()) add("keyword: ${rule.domainKeywords}")
-                                    if (rule.ipCidrs.isNotBlank()) add("cidr: ${rule.ipCidrs}")
-                                    if (rule.ports.isNotBlank()) add("port: ${rule.ports}")
-                                    if (rule.network.isNotBlank()) add("net: ${rule.network}")
-                                    if (rule.packages.isNotBlank()) add("pkg: ${rule.packages}")
-                                }.joinToString(", ")
+                                val summary = ruleSummary(rule, isEnglish)
                                 if (summary.isNotBlank()) {
                                     Spacer(Modifier.height(4.dp))
                                     Text(
@@ -704,33 +697,8 @@ fun RoutingScreen(
             "block" -> if (surfaces.isDark) Color(0xFFFF6961) else Color(0xFFD93025)
             else -> primary
         }
-        val targetActionText = when {
-            target.outbound.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
-            target.outbound.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
-            target.outbound.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
-            target.outbound.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
-            target.outbound.startsWith("pg:") -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(
-                target.outbound.removePrefix("pg:"),
-                stripGroupEmojis,
-            )
-            target.outbound.startsWith("node:") -> {
-                val pid = target.outbound.removePrefix("node:").toLongOrNull()
-                pid?.let { profileById[it]?.name }
-                    ?.let { com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(it, stripGroupEmojis) }
-                    ?: if (isEnglish) "Missing node" else "已失效节点"
-            }
-            else -> com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(target.outbound, stripGroupEmojis)
-        }
-        val targetSummary = buildList {
-            if (target.ruleSets.isNotBlank()) add("ruleset: ${target.ruleSets}")
-            if (target.domainSuffixes.isNotBlank()) add("suffix: ${target.domainSuffixes}")
-            if (target.domains.isNotBlank()) add("domain: ${target.domains}")
-            if (target.domainKeywords.isNotBlank()) add("keyword: ${target.domainKeywords}")
-            if (target.ipCidrs.isNotBlank()) add("cidr: ${target.ipCidrs}")
-            if (target.ports.isNotBlank()) add("port: ${target.ports}")
-            if (target.network.isNotBlank()) add("net: ${target.network}")
-            if (target.packages.isNotBlank()) add("pkg: ${target.packages}")
-        }.joinToString(", ")
+        val targetActionText = routeOutboundLabel(target.outbound, profileById, stripGroupEmojis, strings)
+        val targetSummary = ruleSummary(target, isEnglish)
 
         PrismConfirmDialog(
             title = strings.deleteRuleConfirmTitle,

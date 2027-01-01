@@ -946,10 +946,41 @@ pub(super) fn view_overrides_modal(
 fn append_policy_options(opts: &mut Vec<(String, String)>, state: &HacAppState) {
     if state.settings.policy_groups_enabled.unwrap_or(false) {
         let mut seen = HashSet::new();
+        let origin = state
+            .routing_origin()
+            .or_else(|| state.policy_origin_for_group(state.active_outbound_group_id()))
+            .unwrap_or(0);
         for pg in &state.policy_groups {
-            if seen.insert(&pg.tag) {
+            if pg.origin_group_id.unwrap_or(0) == origin && seen.insert(&pg.tag) {
                 opts.push((format!("pg:{}", pg.tag), pg.tag.clone()));
             }
+        }
+    }
+}
+
+fn append_scoped_chain_options(
+    opts: &mut Vec<(String, String)>,
+    state: &HacAppState,
+    draft_origin: Option<i64>,
+    active_outbound: &str,
+) {
+    let scope_group_id = draft_origin
+        .filter(|&id| id > 0)
+        .unwrap_or_else(|| state.active_outbound_group_id());
+    let selected_node_id = crate::pages::node_reference_id(active_outbound);
+
+    for p in &state.profiles {
+        if !p.protocol.eq_ignore_ascii_case("CHAIN") {
+            continue;
+        }
+        let in_scope = p.group_id == scope_group_id;
+        let in_manual = state
+            .groups
+            .iter()
+            .any(|g| g.id == p.group_id && g.group_type.eq_ignore_ascii_case("MANUAL"));
+        let is_selected = selected_node_id == Some(p.id);
+        if in_scope || in_manual || is_selected {
+            opts.push((format!("node:{}", p.id), format!("[CHAIN] {}", p.name)));
         }
     }
 }
@@ -957,6 +988,8 @@ fn append_policy_options(opts: &mut Vec<(String, String)>, state: &HacAppState) 
 fn matches_route_option(active: &str, option: &str) -> bool {
     if let Some(tag) = option.strip_prefix("pg:") {
         PolicyGroupDraft::references_policy(active, tag)
+    } else if let Some(id) = crate::pages::node_reference_id(option) {
+        crate::pages::node_reference_id(active) == Some(id)
     } else {
         active.eq_ignore_ascii_case(option)
     }
@@ -972,13 +1005,12 @@ fn format_rule_outbound_label(state: &HacAppState, s: &'static UiStrings, raw: &
         s.outbound_proxy.to_string()
     } else if let Some(pg) = trimmed.strip_prefix("pg:") {
         pg.trim().to_string()
-    } else if let Some(pid_str) = trimmed
-        .strip_prefix("node:")
-        .or_else(|| trimmed.strip_prefix("node_"))
-        && let Ok(pid) = pid_str.trim().parse::<i64>()
-        && let Some(p) = state.profiles.iter().find(|p| p.id == pid)
-    {
-        p.name.clone()
+    } else if let Some(pid) = crate::pages::node_reference_id(trimmed) {
+        state
+            .profiles
+            .iter()
+            .find(|p| p.id == pid)
+            .map_or_else(|| s.traffic_deleted_node.to_string(), |p| p.name.clone())
     } else {
         trimmed.to_string()
     }
@@ -1333,6 +1365,181 @@ pub(super) fn view_policy_group_modal(
         return;
     }
 
+    // Sub-view 3: Reorder Explicit Members (`draft.member_refs`)
+    if draft.sub_view == 3 {
+        let total = draft.member_refs.len();
+        let mut member_rows: Vec<El> = Vec::with_capacity(total);
+        for (idx, raw_ref) in draft.member_refs.iter().enumerate() {
+            let trimmed = raw_ref.trim();
+            let (display_name, badge_label, badge_accent) =
+                if trimmed.eq_ignore_ascii_case("direct") {
+                    (
+                        s.outbound_direct.to_string(),
+                        s.pg_member_direct.to_string(),
+                        Some(t.green),
+                    )
+                } else if trimmed.eq_ignore_ascii_case("block")
+                    || trimmed.eq_ignore_ascii_case("reject")
+                {
+                    (
+                        s.outbound_block.to_string(),
+                        s.pg_member_block.to_string(),
+                        Some(t.red),
+                    )
+                } else if let Some(pg_tag) = trimmed.strip_prefix("pg:") {
+                    (
+                        pg_tag.trim().to_string(),
+                        s.pg_member_group.to_string(),
+                        Some(t.primary),
+                    )
+                } else if let Some(pid) = crate::pages::node_reference_id(trimmed) {
+                    match state.profiles.iter().find(|p| p.id == pid) {
+                        Some(p) => (p.name.clone(), protocol_short_tag(&p.protocol), None),
+                        None => (s.traffic_deleted_node.to_string(), String::new(), None),
+                    }
+                } else {
+                    (trimmed.to_string(), String::new(), None)
+                };
+
+            let mut left = row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(10.0)
+                .child(
+                    el().size(22.0, 22.0)
+                        .radius(11.0)
+                        .fill(t.block)
+                        .center()
+                        .child(
+                            text(format!("{}", idx + 1))
+                                .font(theme.ty.mono_sm)
+                                .color(t.text_muted),
+                        ),
+                )
+                .child(
+                    flag_text_inline(theme, &display_name, theme.ty.row_title, t.text, 18.0, 12.0)
+                        .grow(1.0),
+                );
+            if !badge_label.is_empty() {
+                left = left.child(tiny_tag_pill(theme, badge_label, badge_accent));
+            }
+
+            let controls = row()
+                .center_y()
+                .gap(4.0)
+                .child(prism_top_icon_button(
+                    theme,
+                    format!("modal-pg-member-up-{idx}"),
+                    HacGlyph::ArrowUp,
+                    s.move_up,
+                    false,
+                    idx == 0,
+                    move |st: &mut HacAppState| {
+                        if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal
+                            && idx > 0
+                            && idx < d.member_refs.len()
+                        {
+                            d.member_refs.swap(idx, idx - 1);
+                            d.source_touched = true;
+                        }
+                    },
+                ))
+                .child(prism_top_icon_button(
+                    theme,
+                    format!("modal-pg-member-down-{idx}"),
+                    HacGlyph::ArrowDown,
+                    s.move_down,
+                    false,
+                    idx + 1 >= total,
+                    move |st: &mut HacAppState| {
+                        if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal
+                            && idx + 1 < d.member_refs.len()
+                        {
+                            d.member_refs.swap(idx, idx + 1);
+                            d.source_touched = true;
+                        }
+                    },
+                ))
+                .child(prism_top_icon_button(
+                    theme,
+                    format!("modal-pg-member-del-{idx}"),
+                    HacGlyph::Close,
+                    s.delete,
+                    false,
+                    false,
+                    move |st: &mut HacAppState| {
+                        if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal
+                            && idx < d.member_refs.len()
+                        {
+                            d.member_refs.remove(idx);
+                            d.source_touched = true;
+                        }
+                    },
+                ));
+
+            member_rows.push(
+                row()
+                    .key(format!("modal-pg-member-row-{idx}"))
+                    .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .center_y()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(left)
+                    .child(controls),
+            );
+        }
+
+        let body = vec![
+            subview_back_header(
+                theme,
+                "modal-pg-order-back",
+                back_label,
+                s.pg_member_order,
+                |st: &mut HacAppState| {
+                    if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        d.sub_view = 0;
+                    }
+                },
+            )
+            .key("modal-pg-order-header"),
+            if member_rows.is_empty() {
+                empty_state(theme, s.no_nodes_yet, "", None).key("modal-pg-order-empty")
+            } else {
+                prism_modal_form_group(theme, member_rows).key("modal-pg-order-list")
+            },
+        ];
+
+        prism_modal_sheet(
+            theme,
+            "modal-policy-group",
+            title,
+            None,
+            560.0,
+            Some(620.0),
+            body,
+            vec![prism_pill_button(
+                theme,
+                "modal-pg-order-done",
+                s.done,
+                Some(HacGlyph::Check),
+                PrismButtonVariant::Primary,
+                PrismButtonSize::Md,
+                false,
+                |st: &mut HacAppState| {
+                    if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        d.sub_view = 0;
+                    }
+                },
+            )],
+            layer,
+        );
+        return;
+    }
+
     // Main Form (sub_view == 0)
     let type_idx = match draft.group_type.trim().to_ascii_lowercase().as_str() {
         "urltest" => 1,
@@ -1376,10 +1583,12 @@ pub(super) fn view_policy_group_modal(
     let fmt_src = |base: &str, count: usize, show_zero: bool| -> String {
         if !show_zero && count == 0 {
             base.to_string()
-        } else if is_en {
-            format!("{base} · {count}")
         } else {
-            format!("{base} · {count} 个")
+            match s.locale {
+                ResolvedLocale::En => format!("{base} {count}"),
+                ResolvedLocale::ZhTw => format!("{base} {count} 個"),
+                ResolvedLocale::ZhCn => format!("{base} {count} 个"),
+            }
         }
     };
     let source_options = vec![
@@ -1408,7 +1617,7 @@ pub(super) fn view_policy_group_modal(
     let mut body: Vec<El> = vec![
         labeled_text_input(
             theme,
-            &TextFieldSpec::new("modal-pg-tag", pg_tag_lbl).placeholder("Proxy"),
+            &TextFieldSpec::new("modal-pg-tag", pg_tag_lbl).placeholder(s.pg_tag_placeholder),
             &state.modal_edits.pg_tag,
             |st: &mut HacAppState| &mut st.modal_edits.pg_tag,
         ),
@@ -1583,6 +1792,22 @@ pub(super) fn view_policy_group_modal(
             }
         },
     ));
+    if draft.member_refs.len() >= 2 {
+        let member_order_val = s.member_count(draft.member_refs.len());
+        nav_rows.push(prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new("modal-pg-open-member-order", s.pg_member_order)
+                .glyph(HacGlyph::Sort)
+                .value_text(&member_order_val)
+                .show_chevron(true),
+            None,
+            |st: &mut HacAppState| {
+                if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                    d.sub_view = 3;
+                }
+            },
+        ));
+    }
     body.push(prism_modal_form_group(theme, nav_rows));
 
     // Include Outbounds toggle chips (direct, block, other Policy Groups)
@@ -2233,14 +2458,14 @@ pub(super) fn view_routing_rule_modal(
 
     // Main Form
     let active_outbound = if draft.outbound.trim().is_empty() {
-        "PROXY"
+        "proxy"
     } else {
         draft.outbound.as_str()
     };
     let mut outbound_opts: Vec<(String, String)> = vec![
-        ("PROXY".to_string(), s.outbound_proxy.to_string()),
-        ("DIRECT".to_string(), s.outbound_direct.to_string()),
-        ("BLOCK".to_string(), s.outbound_block.to_string()),
+        ("proxy".to_string(), s.outbound_proxy.to_string()),
+        ("direct".to_string(), s.outbound_direct.to_string()),
+        ("block".to_string(), s.outbound_block.to_string()),
     ];
     if state
         .settings
@@ -2248,14 +2473,15 @@ pub(super) fn view_routing_rule_modal(
         .as_ref()
         .is_some_and(|ts| ts.enabled)
     {
-        outbound_opts.push(("TAILSCALE".to_string(), "Tailscale".to_string()));
+        outbound_opts.push(("tailscale".to_string(), "Tailscale".to_string()));
     }
     append_policy_options(&mut outbound_opts, state);
-    for p in &state.profiles {
-        if p.protocol.eq_ignore_ascii_case("CHAIN") {
-            outbound_opts.push((format!("chain:{}", p.id), format!("[CHAIN] {}", p.name)));
-        }
-    }
+    append_scoped_chain_options(
+        &mut outbound_opts,
+        state,
+        draft.origin_group_id,
+        active_outbound,
+    );
 
     let outbound_chips = chip_row(
         outbound_opts
@@ -2288,7 +2514,8 @@ pub(super) fn view_routing_rule_modal(
     let mut body: Vec<El> = vec![
         labeled_text_input(
             theme,
-            &TextFieldSpec::new("modal-rule-name", s.rule_name_label).placeholder("Proxy GitHub"),
+            &TextFieldSpec::new("modal-rule-name", s.rule_name_label)
+                .placeholder(s.rule_name_example),
             &state.modal_edits.rule_name,
             |st: &mut HacAppState| &mut st.modal_edits.rule_name,
         ),
@@ -2349,7 +2576,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-domains", s.rule_domains_label)
-                .placeholder("example.com, api.example.com")
+                .placeholder(&s.rule_example("example.com, api.example.com"))
                 .mono(),
             &state.modal_edits.rule_domains,
             |st: &mut HacAppState| &mut st.modal_edits.rule_domains,
@@ -2357,7 +2584,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-suffixes", s.rule_suffixes_label)
-                .placeholder(".github.com, .openai.com")
+                .placeholder(&s.rule_example(".example.com, .example.org"))
                 .mono(),
             &state.modal_edits.rule_suffixes,
             |st: &mut HacAppState| &mut st.modal_edits.rule_suffixes,
@@ -2365,7 +2592,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-keywords", s.rule_keywords_label)
-                .placeholder("google, youtube")
+                .placeholder(&s.rule_example("video, music"))
                 .mono(),
             &state.modal_edits.rule_keywords,
             |st: &mut HacAppState| &mut st.modal_edits.rule_keywords,
@@ -2381,7 +2608,7 @@ pub(super) fn view_routing_rule_modal(
                     .child(labeled_text_input(
                         theme,
                         &TextFieldSpec::new("modal-rule-cidrs", s.rule_cidrs_label)
-                            .placeholder("10.0.0.0/8, 192.168.0.0/16")
+                            .placeholder(&s.rule_example("10.0.0.0/8, 192.168.0.0/16"))
                             .mono(),
                         &state.modal_edits.rule_cidrs,
                         |st: &mut HacAppState| &mut st.modal_edits.rule_cidrs,
@@ -2395,7 +2622,7 @@ pub(super) fn view_routing_rule_modal(
                     .child(labeled_text_input(
                         theme,
                         &TextFieldSpec::new("modal-rule-ports", s.rule_ports_label)
-                            .placeholder("443, 8080")
+                            .placeholder(&s.rule_example("443, 8080"))
                             .mono(),
                         &state.modal_edits.rule_ports,
                         |st: &mut HacAppState| &mut st.modal_edits.rule_ports,
@@ -2404,7 +2631,7 @@ pub(super) fn view_routing_rule_modal(
         labeled_text_input(
             theme,
             &TextFieldSpec::new("modal-rule-sets", s.rule_sets_label)
-                .placeholder("geosite-cn, geoip-cn")
+                .placeholder(&s.rule_example("geosite-cn, geoip-cn"))
                 .mono(),
             &state.modal_edits.rule_sets,
             |st: &mut HacAppState| &mut st.modal_edits.rule_sets,
@@ -2444,7 +2671,7 @@ pub(super) fn view_routing_rule_modal(
             .center_y()
             .justify_between()
             .child(
-                text(s.rule_process_name_label)
+                text(s.rule_process_section)
                     .font(theme.ty.caption_medium)
                     .color(t.text_muted),
             )
@@ -2470,30 +2697,23 @@ pub(super) fn view_routing_rule_modal(
     body.push(labeled_text_input(
         theme,
         &TextFieldSpec::new("modal-rule-proc-names", s.rule_process_name_label)
-            .placeholder("git.exe, code.exe")
+            .placeholder(&s.rule_example("git.exe, code.exe"))
             .mono(),
         &state.modal_edits.rule_proc_names,
         |st: &mut HacAppState| &mut st.modal_edits.rule_proc_names,
     ));
     body.push(labeled_text_input(
         theme,
-        &TextFieldSpec::new(
-            "modal-rule-proc-paths",
-            if is_en {
-                "Process Paths"
-            } else {
-                "进程路径"
-            },
-        )
-        .placeholder("C:\\Program Files\\Git\\bin\\git.exe")
-        .mono(),
+        &TextFieldSpec::new("modal-rule-proc-paths", s.rule_process_paths)
+            .placeholder(&s.rule_example("C:\\Program Files\\Git\\bin\\git.exe"))
+            .mono(),
         &state.modal_edits.rule_proc_paths,
         |st: &mut HacAppState| &mut st.modal_edits.rule_proc_paths,
     ));
     body.push(labeled_text_input(
         theme,
         &TextFieldSpec::new("modal-rule-proc-regexes", s.rule_process_regex_label)
-            .placeholder(".*\\\\cursor\\\\.*\\.exe$")
+            .placeholder(&s.rule_example(".*\\\\cursor\\\\.*\\.exe$"))
             .mono(),
         &state.modal_edits.rule_proc_regexes,
         |st: &mut HacAppState| &mut st.modal_edits.rule_proc_regexes,
@@ -2517,7 +2737,7 @@ pub(super) fn view_routing_rule_modal(
             Some(HacGlyph::Check),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            false,
+            draft.saving,
             |st: &mut HacAppState| {
                 let ActiveModal::RoutingRuleEditor(d) = st.modal.clone() else {
                     return;
@@ -2547,7 +2767,7 @@ pub(super) fn view_routing_rule_modal(
                         st.settings.active_routing_profile_id.clone()
                     };
                     RoutingRule {
-                        order_index: st.rules.len() as i64,
+                        origin_group_id: d.origin_group_id,
                         profile_id: pid,
                         ..Default::default()
                     }
@@ -2556,7 +2776,7 @@ pub(super) fn view_routing_rule_modal(
                 rule.name = final_name;
                 rule.enabled = d.enabled;
                 rule.outbound = if d.outbound.trim().is_empty() {
-                    "PROXY".to_string()
+                    "proxy".to_string()
                 } else {
                     d.outbound
                 };
@@ -2572,8 +2792,10 @@ pub(super) fn view_routing_rule_modal(
                 rule.process_path_regexes =
                     st.modal_edits.rule_proc_regexes.text.trim().to_string();
 
+                if let ActiveModal::RoutingRuleEditor(draft) = &mut st.modal {
+                    draft.saving = true;
+                }
                 st.dispatch(AppCommand::SaveRoutingRule(Box::new(rule)));
-                st.close_modal();
             },
         ),
     ];
@@ -2641,7 +2863,7 @@ pub(super) fn view_routing_profiles_manager_modal(
             labeled_text_input(
                 theme,
                 &TextFieldSpec::new("modal-rp-edit-name", s.group_name_label)
-                    .placeholder(if is_en { "Work Rules" } else { "办公分流" }),
+                    .placeholder(s.routing_profile_name_placeholder),
                 &state.modal_edits.rp_edit_name,
                 |st: &mut HacAppState| &mut st.modal_edits.rp_edit_name,
             ),
@@ -3139,7 +3361,7 @@ pub(super) fn view_rule_sets_modal(
                                     "显示名称"
                                 },
                             )
-                            .placeholder("My Custom Sites")
+                            .placeholder(s.ruleset_name_placeholder)
                             .surface_card(true),
                             &state.modal_edits.ruleset_name,
                             |st: &mut HacAppState| &mut st.modal_edits.ruleset_name,
@@ -3782,8 +4004,7 @@ pub(super) fn view_per_app_manual_rule_modal(
                 if d.scope.eq_ignore_ascii_case("win_bridge") {
                     let mut entries = st.settings.win_bridge_entries.clone();
                     entries.push(entry);
-                    st.settings.win_bridge_entries = entries.clone();
-                    st.dispatch(AppCommand::SaveWinBridge {
+                    st.dispatch_app_edit(AppCommand::SaveWinBridge {
                         enabled: st.settings.win_bridge_enabled,
                         entries,
                         bundles: st.settings.win_bridge_bundles.clone(),
@@ -3793,13 +4014,7 @@ pub(super) fn view_per_app_manual_rule_modal(
                     entries.push(entry);
                     let bundles = st.active_tun_bundles().to_vec();
                     let bypass = st.settings.per_app_bypass_mode;
-                    st.settings.per_app_entries = entries.clone();
-                    if bypass {
-                        st.settings.per_app_bypass_entries = Some(entries.clone());
-                    } else {
-                        st.settings.per_app_proxy_entries = Some(entries.clone());
-                    }
-                    st.dispatch(AppCommand::SaveAppProxy {
+                    st.dispatch_app_edit(AppCommand::SaveAppProxy {
                         enabled: st.settings.per_app_enabled,
                         bypass_mode: bypass,
                         entries,
@@ -3837,7 +4052,7 @@ pub(super) fn view_quick_route_modal(
 ) {
     let t = &theme.tokens;
     let has_proc = !draft.process_name.trim().is_empty();
-    let has_dom = !draft.domain_suffix.trim().is_empty();
+    let has_dom = !draft.domain.trim().is_empty();
     let by_domain = if has_proc && has_dom {
         draft.mode_by_domain
     } else {
@@ -3845,7 +4060,7 @@ pub(super) fn view_quick_route_modal(
     };
 
     let matched_val = if by_domain {
-        draft.domain_suffix.as_str()
+        draft.domain.as_str()
     } else {
         draft.process_name.as_str()
     };
@@ -3890,9 +4105,9 @@ pub(super) fn view_quick_route_modal(
         draft.outbound.as_str()
     };
     let mut out_opts: Vec<(String, String)> = vec![
-        ("PROXY".to_string(), s.outbound_proxy.to_string()),
-        ("DIRECT".to_string(), s.outbound_direct.to_string()),
-        ("BLOCK".to_string(), s.outbound_block.to_string()),
+        ("proxy".to_string(), s.outbound_proxy.to_string()),
+        ("direct".to_string(), s.outbound_direct.to_string()),
+        ("block".to_string(), s.outbound_block.to_string()),
     ];
     append_policy_options(&mut out_opts, state);
     body.push(
@@ -3945,47 +4160,40 @@ pub(super) fn view_quick_route_modal(
             Some(HacGlyph::Check),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            matched_val.trim().is_empty(),
+            draft.saving || matched_val.trim().is_empty(),
             |st: &mut HacAppState| {
                 let ActiveModal::QuickRoute(d) = st.modal.clone() else {
                     return;
                 };
-                let by_dom =
-                    if !d.process_name.trim().is_empty() && !d.domain_suffix.trim().is_empty() {
-                        d.mode_by_domain
-                    } else {
-                        !d.domain_suffix.trim().is_empty()
-                    };
+                let by_dom = if !d.process_name.trim().is_empty() && !d.domain.trim().is_empty() {
+                    d.mode_by_domain
+                } else {
+                    !d.domain.trim().is_empty()
+                };
                 let outbound = if d.outbound.trim().is_empty() {
-                    "PROXY".to_string()
+                    "proxy".to_string()
                 } else {
                     d.outbound
                 };
-                let pid = if !d.profile_id.trim().is_empty() {
-                    Some(d.profile_id)
-                } else {
-                    st.settings.active_routing_profile_id.clone()
-                };
                 let mut rule = RoutingRule {
                     enabled: true,
-                    order_index: st.rules.len() as i64,
                     outbound: outbound.clone(),
-                    profile_id: pid,
+                    quick_group_id: Some(d.group_id),
                     ..Default::default()
                 };
                 if by_dom {
-                    let dom = d.domain_suffix.trim().to_string();
+                    let dom = d.domain.trim().to_string();
                     rule.name = format!("{dom} → {outbound}");
-                    rule.domain_suffixes = dom;
+                    rule.domains = dom;
                 } else {
                     let proc_name = d.process_name.trim().to_string();
                     rule.name = format!("{proc_name} → {outbound}");
                     rule.process_names = proc_name;
                 }
-                let toast_msg = rule.name.clone();
+                if let ActiveModal::QuickRoute(draft) = &mut st.modal {
+                    draft.saving = true;
+                }
                 st.dispatch(AppCommand::SaveRoutingRule(Box::new(rule)));
-                st.push_toast(ToastTone::Success, toast_msg);
-                st.close_modal();
             },
         ),
     ];
@@ -4011,4 +4219,105 @@ fn policy_route_options_keep_builtin_and_tag_identity_separate() {
     assert!(!matches_route_option("pg:Proxy", "pg:PROXY"));
     assert!(!matches_route_option("node:42", "pg:node:42"));
     assert!(matches_route_option("Pool", "pg:Pool"));
+    assert!(matches_route_option("node_42", "node:42"));
+    assert!(!matches_route_option("node_42", "node:43"));
+    assert!(!matches_route_option("pg:node_42", "node:42"));
+}
+
+#[test]
+fn v04_chain_options_scope_to_active_group_and_manual_while_preserving_selected() {
+    use hacbox_core_client::{ProxyGroup, ProxyProfile};
+    use hacbox_ui::{ResolvedLocale, strings_for};
+
+    let mut st = HacAppState::default();
+    st.groups = vec![
+        ProxyGroup {
+            id: 1,
+            name: "Sub A".into(),
+            group_type: "SUBSCRIPTION".into(),
+            ..Default::default()
+        },
+        ProxyGroup {
+            id: 2,
+            name: "Sub B".into(),
+            group_type: "SUBSCRIPTION".into(),
+            ..Default::default()
+        },
+        ProxyGroup {
+            id: 3,
+            name: "Local".into(),
+            group_type: "MANUAL".into(),
+            ..Default::default()
+        },
+    ];
+    st.settings.selected_group_id = 1;
+    st.profiles = vec![
+        ProxyProfile {
+            id: 10,
+            group_id: 1,
+            name: "Chain-A".into(),
+            protocol: "CHAIN".into(),
+            ..Default::default()
+        },
+        ProxyProfile {
+            id: 20,
+            group_id: 2,
+            name: "Chain-B".into(),
+            protocol: "CHAIN".into(),
+            ..Default::default()
+        },
+        ProxyProfile {
+            id: 30,
+            group_id: 3,
+            name: "Chain-Manual".into(),
+            protocol: "CHAIN".into(),
+            ..Default::default()
+        },
+        ProxyProfile {
+            id: 40,
+            group_id: 1,
+            name: "Normal-Node".into(),
+            protocol: "VLESS".into(),
+            ..Default::default()
+        },
+    ];
+
+    // Active scope is Sub A (1): includes Chain-A + Chain-Manual, excludes Chain-B.
+    let mut opts = Vec::new();
+    append_scoped_chain_options(&mut opts, &st, None, "proxy");
+    assert_eq!(
+        opts,
+        vec![
+            ("node:10".to_string(), "[CHAIN] Chain-A".to_string()),
+            ("node:30".to_string(), "[CHAIN] Chain-Manual".to_string()),
+        ]
+    );
+
+    // If an existing rule already selected Chain-B (`node:20`), preserve it in options.
+    let mut opts_preserved = Vec::new();
+    append_scoped_chain_options(&mut opts_preserved, &st, None, "node:20");
+    assert_eq!(
+        opts_preserved,
+        vec![
+            ("node:10".to_string(), "[CHAIN] Chain-A".to_string()),
+            ("node:20".to_string(), "[CHAIN] Chain-B".to_string()),
+            ("node:30".to_string(), "[CHAIN] Chain-Manual".to_string()),
+        ]
+    );
+
+    // V-08 placeholders exist across ZH-CN / ZH-TW / EN (and ZH-TW uses Traditional Chinese).
+    let cn = strings_for(ResolvedLocale::ZhCn);
+    let tw = strings_for(ResolvedLocale::ZhTw);
+    let en = strings_for(ResolvedLocale::En);
+    assert_eq!(cn.routing_profile_name_placeholder, "办公分流");
+    assert_eq!(tw.routing_profile_name_placeholder, "辦公分流");
+    assert_eq!(en.routing_profile_name_placeholder, "Work Rules");
+    assert_eq!(format_rule_outbound_label(&st, en, "node_20"), "Chain-B");
+    assert_eq!(
+        format_rule_outbound_label(&st, en, "node_99"),
+        en.traffic_deleted_node
+    );
+    assert_eq!(format_rule_outbound_label(&st, en, "pg:node_20"), "node_20");
+    assert_eq!(tw.pg_tag_placeholder, "代理選擇");
+    assert_eq!(tw.ruleset_name_placeholder, "我的自訂網站");
 }

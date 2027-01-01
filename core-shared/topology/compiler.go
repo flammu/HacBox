@@ -185,6 +185,7 @@ type ProfileInput struct {
 	Protocol        string      `json:"protocol"`
 	Config          ProxyConfig `json:"config"`
 	OrderIndex      int         `json:"orderIndex"`
+	LatencyMs       int         `json:"latencyMs,omitempty"`
 	OwnedPolicyOnly bool        `json:"ownedPolicyOnly,omitempty"`
 }
 
@@ -212,16 +213,17 @@ type PolicyGroupInput struct {
 // CompileRequest carries all inputs needed to compile outbounds, WireGuard endpoints,
 // per-node DNS resolvers, policy groups, chain expansions, and routing rule outbound mappings.
 type CompileRequest struct {
-	ActiveProfileID      int64              `json:"activeProfileId"`
-	ActiveGroupID        int64              `json:"activeGroupId"`
-	Profiles             []ProfileInput     `json:"profiles"`
-	PolicyGroups         []PolicyGroupInput `json:"policyGroups,omitempty"`
-	AllPolicyGroups      []PolicyGroupInput `json:"allPolicyGroups,omitempty"`
-	PolicyGroupsEnabled  bool               `json:"policyGroupsEnabled"`
-	RuleOutbounds        []string           `json:"ruleOutbounds,omitempty"`
-	ServerDomainStrategy string             `json:"serverDomainStrategy,omitempty"`
-	DefaultUrlTestUrl    string             `json:"defaultUrlTestUrl,omitempty"`
-	OutboundMode         string             `json:"outboundMode"` // RULE | GLOBAL | DIRECT
+	Smart                *SmartCompileConfig `json:"smart,omitempty"`
+	ActiveProfileID      int64               `json:"activeProfileId"`
+	ActiveGroupID        int64               `json:"activeGroupId"`
+	Profiles             []ProfileInput      `json:"profiles"`
+	PolicyGroups         []PolicyGroupInput  `json:"policyGroups,omitempty"`
+	AllPolicyGroups      []PolicyGroupInput  `json:"allPolicyGroups,omitempty"`
+	PolicyGroupsEnabled  bool                `json:"policyGroupsEnabled"`
+	RuleOutbounds        []string            `json:"ruleOutbounds,omitempty"`
+	ServerDomainStrategy string              `json:"serverDomainStrategy,omitempty"`
+	DefaultUrlTestUrl    string              `json:"defaultUrlTestUrl,omitempty"`
+	OutboundMode         string              `json:"outboundMode"` // RULE | GLOBAL | DIRECT
 }
 
 // CompileResult is the unified output consumed identically by libcore (Android) and core-daemon (Desktop).
@@ -422,15 +424,16 @@ func (st *compilerState) matchDynamicMembers(pg PolicyGroupInput) ([]int, error)
 }
 
 type compilerState struct {
-	matches         map[string]dynamicMatch
-	leafTags        map[int64]string
-	req             CompileRequest
-	profilesByID    map[int64]ProfileInput
-	orderedProfiles []ProfileInput
-	groupsByTag     map[string]PolicyGroupInput
-	groupsByOrigin  map[int64]map[string]PolicyGroupInput
-	ownedPolicyOnly map[int64]bool
-	orderedGroups   []PolicyGroupInput
+	shadowTransports map[int64]bool
+	matches          map[string]dynamicMatch
+	leafTags         map[int64]string
+	req              CompileRequest
+	profilesByID     map[int64]ProfileInput
+	orderedProfiles  []ProfileInput
+	groupsByTag      map[string]PolicyGroupInput
+	groupsByOrigin   map[int64]map[string]PolicyGroupInput
+	ownedPolicyOnly  map[int64]bool
+	orderedGroups    []PolicyGroupInput
 
 	outbounds            []map[string]any
 	endpoints            []map[string]any
@@ -474,22 +477,40 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 	st := newCompilerState(req)
 	multi := req.PolicyGroupsEnabled && len(st.orderedGroups) > 0
 	if !multi {
-		active, ok := st.profilesByID[req.ActiveProfileID]
-		if !ok {
-			return nil, fmt.Errorf("active profile %d not found", req.ActiveProfileID)
-		}
-		// Compile active profile directly under canonical tag "proxy" for 100% single-node parity.
-		if err := st.compileProfileAsTag(active, "proxy", "", nil); err != nil {
-			return nil, err
+		smart := !req.PolicyGroupsEnabled && req.Smart != nil && req.Smart.Enabled
+		var active ProfileInput
+		if smart {
+			if req.ActiveGroupID <= 0 || req.Smart.ActiveGroupID > 0 && req.Smart.ActiveGroupID != req.ActiveGroupID {
+				return nil, fmt.Errorf("smart: invalid active group")
+			}
+			if err := st.compileSmart(*req.Smart); err != nil {
+				return nil, err
+			}
+		} else {
+			var ok bool
+			active, ok = st.profilesByID[req.ActiveProfileID]
+			if !ok {
+				return nil, fmt.Errorf("active profile %d not found", req.ActiveProfileID)
+			}
+			if err := st.compileProfileAsTag(active, "proxy", "", nil); err != nil {
+				return nil, err
+			}
 		}
 		// Also emit any explicit node:<id> targets referenced by enabled routing rules!
 		for _, rawOb := range req.RuleOutbounds {
-			rawOb = strings.TrimSpace(rawOb)
-			if rawOb == "" || strings.EqualFold(rawOb, "direct") || strings.EqualFold(rawOb, "block") || strings.EqualFold(rawOb, "proxy") || strings.EqualFold(rawOb, "tailscale") {
+			target := CanonicalRuleTarget(rawOb)
+			switch target {
+			case "", "direct", "block", "proxy", "tailscale":
+				res.RuleOutboundMap[rawOb] = target
 				continue
 			}
-			if pid, isNodeRef := parseNodeRef(rawOb); isNodeRef {
-				if pid == active.ID {
+			if _, isGroup := parsePolicyGroupRef(target); isGroup {
+				// Policy groups are inactive. The single active node is the proxy.
+				res.RuleOutboundMap[rawOb] = "proxy"
+				continue
+			}
+			if pid, isNodeRef := parseNodeRef(target); isNodeRef {
+				if !smart && pid == active.ID {
 					res.RuleOutboundMap[rawOb] = "proxy"
 				} else if p, exists := st.profilesByID[pid]; exists && !isCustomProtocol(p) {
 					tag, err := st.compileProfileCanonical(p, nil)
@@ -498,11 +519,12 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 					}
 					res.RuleOutboundMap[rawOb] = tag
 				} else {
-					res.RuleOutboundMap[rawOb] = "proxy"
-					st.warnings = append(st.warnings, fmt.Sprintf("rule target %q missing, fell back to proxy", rawOb))
+					res.RuleOutboundMap[rawOb] = "block"
+					st.warnings = append(st.warnings, fmt.Sprintf("rule target %q missing, blocked", rawOb))
 				}
 			} else {
-				res.RuleOutboundMap[rawOb] = "proxy"
+				res.RuleOutboundMap[rawOb] = "block"
+				st.warnings = append(st.warnings, fmt.Sprintf("rule target %q unavailable, blocked", rawOb))
 			}
 		}
 
@@ -547,7 +569,7 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 
 	// Resolve every enabled routing rule's outbound field safely.
 	for _, rawOb := range req.RuleOutbounds {
-		trimmed := strings.TrimSpace(rawOb)
+		trimmed := CanonicalRuleTarget(rawOb)
 		if trimmed == "" {
 			continue
 		}
@@ -566,8 +588,30 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 				if _, ok := compiledGroups[gTag]; ok {
 					res.RuleOutboundMap[rawOb] = gTag
 				} else {
-					res.RuleOutboundMap[rawOb] = primaryTag
-					st.warnings = append(st.warnings, fmt.Sprintf("rule group %q missing, fell back to %q", gTag, primaryTag))
+					// A selector may currently choose direct. Use the concrete
+					// active proxy instead when a referenced group disappears.
+					usable := func(p ProfileInput) bool {
+						return p.ID > 0 && (req.ActiveGroupID <= 0 || p.GroupID == req.ActiveGroupID) &&
+							!isCustomProtocol(p) && effectiveProtocol(p) != "SHADOWTLS"
+					}
+					active := st.profilesByID[req.ActiveProfileID]
+					if !usable(active) {
+						candidates := st.orderedProfiles
+						if req.ActiveGroupID <= 0 {
+							candidates = req.Profiles
+						}
+						i := slices.IndexFunc(candidates, usable)
+						if i < 0 {
+							return nil, fmt.Errorf("rule group %q unavailable and no active proxy", gTag)
+						}
+						active = candidates[i]
+					}
+					tag, err := st.compileProfileCanonical(active, nil)
+					if err != nil {
+						return nil, err
+					}
+					res.RuleOutboundMap[rawOb] = tag
+					st.warnings = append(st.warnings, fmt.Sprintf("rule group %q unavailable, using %s", gTag, tag))
 				}
 			} else if pid, isNode := parseNodeRef(trimmed); isNode {
 				if p, exists := st.profilesByID[pid]; exists && !isCustomProtocol(p) {
@@ -577,26 +621,20 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 					}
 					res.RuleOutboundMap[rawOb] = tag
 				} else {
-					res.RuleOutboundMap[rawOb] = primaryTag
-					st.warnings = append(st.warnings, fmt.Sprintf("rule node %q missing, fell back to %q", trimmed, primaryTag))
+					res.RuleOutboundMap[rawOb] = "block"
+					st.warnings = append(st.warnings, fmt.Sprintf("rule node %q unavailable, blocked", trimmed))
 				}
 			} else if _, ok := compiledGroups[trimmed]; ok {
 				res.RuleOutboundMap[rawOb] = trimmed
 			} else {
-				res.RuleOutboundMap[rawOb] = primaryTag
-				st.warnings = append(st.warnings, fmt.Sprintf("rule target %q unresolved, fell back to %q", trimmed, primaryTag))
+				res.RuleOutboundMap[rawOb] = "block"
+				st.warnings = append(st.warnings, fmt.Sprintf("rule target %q unavailable, blocked", trimmed))
 			}
 		}
 	}
 
 	// If a policy group uses "block", emit block outbound cleanly.
-	if st.needsBlock && !st.emittedTags["block"] {
-		st.outbounds = append(st.outbounds, map[string]any{
-			"type": "block",
-			"tag":  "block",
-		})
-		st.emittedTags["block"] = true
-	}
+	st.emitBlockIfNeeded()
 
 	res.Outbounds = st.outbounds
 	res.Endpoints = st.endpoints
@@ -834,7 +872,14 @@ func newCompilerState(req CompileRequest) *compilerState {
 		addOriginGroup(g)
 	}
 
+	shells := make(map[int64]bool)
+	for _, p := range orderedProfiles {
+		if id, ok := parseNodeRef(p.Config.DetourRef); ok && effectiveProtocol(byID[id]) == "SHADOWTLS" {
+			shells[id] = true
+		}
+	}
 	st := &compilerState{
+		shadowTransports:     shells,
 		req:                  req,
 		profilesByID:         byID,
 		orderedProfiles:      orderedProfiles,
@@ -1405,6 +1450,12 @@ func (st *compilerState) compilePolicyGroup(
 		}
 		for _, i := range indices {
 			p := &st.orderedProfiles[i]
+			// A stream wrapper is not a standalone exit. Explicit members and selections still win.
+			if st.shadowTransports[p.ID] {
+				if selected, ok := parseNodeRefOrTag(pg.Selected); !ok || selected != p.ID {
+					continue
+				}
+			}
 			// Avoid compiling an invalid cycle if a node inside this dynamic filter detours back into pg.
 			if err := addProfile(*p); err != nil {
 				if strings.Contains(err.Error(), "cycle detected") {
@@ -1445,14 +1496,15 @@ func (st *compilerState) compilePolicyGroup(
 			addMember("block")
 			st.warnings = append(st.warnings, fmt.Sprintf("group %q had no matching nodes, defaulted to block", pg.Tag))
 		} else {
-			if active, ok := st.profilesByID[st.req.ActiveProfileID]; ok && !isCustomProtocol(active) {
+			if active, ok := st.profilesByID[st.req.ActiveProfileID]; ok && !isCustomProtocol(active) && effectiveProtocol(active) != "SHADOWTLS" && (st.req.ActiveGroupID <= 0 || active.GroupID == st.req.ActiveGroupID) {
 				if tag, err := st.compileProfileCanonical(active, nextStack); err == nil {
 					addMember(tag)
 				}
 			}
 			if len(memberTags) == 0 {
-				addMember("direct")
-				st.warnings = append(st.warnings, fmt.Sprintf("group %q had no matching nodes, defaulted to direct", pg.Tag))
+				st.needsBlock = true
+				addMember("block")
+				st.warnings = append(st.warnings, fmt.Sprintf("group %q had no matching nodes, defaulted to block", pg.Tag))
 			}
 		}
 	}
@@ -1527,9 +1579,12 @@ func (st *compilerState) compilePolicyGroup(
 		compiled[pg.Tag] = obj
 
 	default: // selector
-		defaultTag := st.resolveRefToTag(pg.Selected, memberTags)
-		if _, wasNodeRef := parseNodeRefOrTag(pg.Selected); defaultTag == "" && wasNodeRef {
-			defaultTag = st.pickFallbackProxyMember(memberTags)
+		selected := selectorIntent(pg)
+		defaultTag := st.resolveRefToTag(selected, memberTags)
+		if defaultTag == "" && selected != "" {
+			if !strings.EqualFold(selected, "block") && !strings.EqualFold(selected, "reject") {
+				defaultTag = st.pickFallbackProxyMember(memberTags)
+			}
 			if defaultTag == "" {
 				// An empty default selects the first member, which may be direct.
 				// Keep the saved node reference so a later refresh can restore it.
@@ -1558,6 +1613,18 @@ func (st *compilerState) compilePolicyGroup(
 	st.compiledGroupMembers[key] = append([]string(nil), memberTags...)
 	*order = append(*order, pg.Tag)
 	return nil
+}
+
+func selectorIntent(pg PolicyGroupInput) string {
+	if selected := strings.TrimSpace(pg.Selected); selected != "" {
+		return selected
+	}
+	// A refreshed selector may have no saved choice. The "proxy" placeholder
+	// still denotes an unresolved first member, never an implicit DIRECT.
+	if len(pg.MemberRefs) > 0 && pg.MemberRefs[0] == "proxy" {
+		return "proxy"
+	}
+	return ""
 }
 
 // pickFallbackProxyMember selects a valid proxy node member when a selector's explicitly
@@ -1652,6 +1719,9 @@ func (st *compilerState) compileProfileAsTag(
 		for i, hopRef := range hops {
 			isLast := i == len(hops)-1
 			if isLast {
+				if id, ok := parseNodeRefOrTag(hopRef); ok && effectiveProtocol(st.profilesByID[id]) == "SHADOWTLS" {
+					return fmt.Errorf("chain %q cannot end with a ShadowTLS transport", p.Name)
+				}
 				if err := st.compileHopRef(hopRef, outTag, prevTag, nextStack); err != nil {
 					return fmt.Errorf("chain %q hop %d: %w", p.Name, i+1, err)
 				}
@@ -1713,6 +1783,11 @@ func (st *compilerState) compileProfileAsTag(
 		} else {
 			ep = BuildOpenVPNEndpoint(p.Config, outTag, detourTag)
 		}
+		if cfg := st.req.Smart; cfg != nil && cfg.Enabled && !st.req.PolicyGroupsEnabled {
+			if err := validateSmartEndpoint(p.Config, ep); err != nil {
+				return err
+			}
+		}
 		if dnsTag != "" && detourTag == "" {
 			if st.req.ServerDomainStrategy != "" {
 				ep["domain_resolver"] = map[string]any{
@@ -1734,6 +1809,17 @@ func (st *compilerState) compileProfileAsTag(
 			}
 		}
 		ob := BuildProxyOutbound(p.Config, proto, outTag, dnsTag, st.req.ServerDomainStrategy, detourTag)
+		if cfg := st.req.Smart; cfg != nil && cfg.Enabled && !st.req.PolicyGroupsEnabled {
+			// Check the emitted endpoint: SSH and MASQUE supply defaults,
+			// Hysteria can discover its peer or use a list of hopping ports,
+			// and Mieru can use a port_range instead of server_port.
+			port, _ := ob["server_port"].(int)
+			invalidAddress := strings.TrimSpace(p.Config.Server) == "" || ob["server_ports"] == nil && ob["port_range"] == nil && (port < 1 || port > 65535)
+			realm, hasRealm := ob["realm"].(map[string]any)
+			if ob["type"] == "direct" || hasRealm && (realm["server_url"] == "" || realm["server_url"] == nil) || detourTag == "" && !hasRealm && invalidAddress {
+				return fmt.Errorf("smart: invalid proxy node %d", p.ID)
+			}
+		}
 		st.outbounds = append(st.outbounds, ob)
 	}
 	st.emittedTags[outTag] = true
@@ -1762,8 +1848,24 @@ func (st *compilerState) compileHopRef(hopRef, outTag, prevDetourTag string, sta
 	return fmt.Errorf("invalid hop reference %q", hopRef)
 }
 
+func (st *compilerState) emitBlockIfNeeded() {
+	if st.needsBlock && !st.emittedTags["block"] {
+		st.outbounds = append(st.outbounds, map[string]any{
+			"type": "block",
+			"tag":  "block",
+		})
+		st.emittedTags["block"] = true
+	}
+}
+
 func (st *compilerState) resolveOrCompileDetourRef(ref string, ownerGroupID int64, stack []string) (string, error) {
 	ref = strings.TrimSpace(ref)
+	// An explicitly deleted upstream must not become a direct hop.
+	if strings.EqualFold(ref, "block") {
+		st.needsBlock = true
+		st.emitBlockIfNeeded()
+		return "block", nil
+	}
 	if strings.EqualFold(ref, "direct") {
 		return "direct", nil
 	}
@@ -1861,7 +1963,8 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 	}
 
 	// 3. Honor pg.Selected ONLY if it still belongs to pg's current effective member set.
-	if sel := strings.TrimSpace(pg.Selected); sel != "" {
+	sel := selectorIntent(pg)
+	if sel != "" {
 		switch {
 		case strings.EqualFold(sel, "direct"):
 			if validExplicit["direct"] {
@@ -1893,15 +1996,13 @@ func (st *compilerState) compileGroupFallbackNode(pg PolicyGroupInput, stack []s
 		}
 	}
 
-	// A direct detour omits the entry hop entirely. Only a concrete node can
-	// replace a saved node when this group has no live selector.
-	_, selectedNode := parseNodeRefOrTag(pg.Selected)
+	// An unresolved selection must not silently remove the entry hop.
 	for _, ref := range explicitCandidates {
 		tag, err := st.resolveOrCompileDetourRef(ref, pg.OriginGroupID, nextStack)
 		if err != nil {
 			continue
 		}
-		if _, isNode := ParseProfileIDFromTag(tag); selectedNode && !isNode {
+		if _, isNode := ParseProfileIDFromTag(tag); sel != "" && !isNode {
 			continue
 		}
 		return tag, nil
@@ -2066,17 +2167,20 @@ func BuildOpenVPNEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
 	if addrs := compactStrings(c.OvpnLocalAddresses); len(addrs) > 0 {
 		ep["address"] = addrs
 	}
-	if c.Username != "" {
-		ep["username"] = c.Username
-	}
-	if c.Password != "" {
-		ep["password"] = c.Password
-	}
-	if cipher := strings.TrimSpace(c.OvpnCipher); cipher != "" {
-		ep["cipher"] = cipher
-	}
-	if dcs := compactStrings(c.OvpnDataCiphers); len(dcs) > 0 {
-		ep["data_ciphers"] = dcs
+	if mode == "static_key" {
+		if cipher := strings.TrimSpace(c.OvpnCipher); cipher != "" {
+			ep["cipher"] = cipher
+		}
+	} else {
+		if c.Username != "" {
+			ep["username"] = c.Username
+		}
+		if c.Password != "" {
+			ep["password"] = c.Password
+		}
+		if dcs := compactStrings(c.OvpnDataCiphers); len(dcs) > 0 {
+			ep["data_ciphers"] = dcs
+		}
 	}
 	if auth := strings.TrimSpace(c.OvpnAuth); auth != "" {
 		ep["auth"] = auth
@@ -2117,7 +2221,7 @@ func BuildOpenVPNEndpoint(c ProxyConfig, tag, detourTag string) map[string]any {
 				"type": wrapType,
 				"key":  []string{wrapKey},
 			}
-			if kd := strings.ToLower(strings.TrimSpace(c.OvpnKeyDirection)); kd == "server" || kd == "client" {
+			if kd := strings.ToLower(strings.TrimSpace(c.OvpnKeyDirection)); wrapType == "tls_auth" && (kd == "server" || kd == "client") {
 				cw["direction"] = kd
 			}
 			tlsObj["control_wrap"] = cw
@@ -2172,7 +2276,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if c.PacketEncoding != "" {
 			ob["packet_encoding"] = c.PacketEncoding
 		}
-		putTlsIfEnabled(ob, c, false)
+		putTlsIfEnabled(ob, c, false, strings.EqualFold(strings.TrimSpace(c.Transport), "quic"))
 		putTransportIfNeeded(ob, c)
 		if ob["flow"] == nil {
 			putMultiplexIfEnabled(ob, c)
@@ -2188,7 +2292,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		}
 		ob["security"] = sec
 		ob["alter_id"] = c.AlterID
-		putTlsIfEnabled(ob, c, false)
+		putTlsIfEnabled(ob, c, false, strings.EqualFold(strings.TrimSpace(c.Transport), "quic"))
 		putTransportIfNeeded(ob, c)
 		putMultiplexIfEnabled(ob, c)
 	case "SHADOWSOCKS":
@@ -2214,7 +2318,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		ob["server"] = c.Server
 		ob["server_port"] = c.ServerPort
 		ob["password"] = c.Password
-		putTlsIfEnabled(ob, c, true)
+		putTlsIfEnabled(ob, c, true, strings.EqualFold(strings.TrimSpace(c.Transport), "quic"))
 		putTransportIfNeeded(ob, c)
 		putMultiplexIfEnabled(ob, c)
 	case "HYSTERIA2":
@@ -2281,13 +2385,10 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if ports := normalizeHysteriaPorts(c.ServerPorts); len(ports) > 0 {
 			ob["server_ports"] = ports
 		}
-		if hop, upper, err := hopIntervals(c.HopInterval); err != nil {
+		if hop, _, err := hopIntervals(c.HopInterval); err != nil {
 			ob["hop_interval"] = c.HopInterval
 		} else if hop != "" {
 			ob["hop_interval"] = hop
-			if upper != "" {
-				ob["hop_interval_max"] = upper
-			}
 		}
 		up := c.UpMbps
 		if up <= 0 {
@@ -2312,7 +2413,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if obfsPw != "" {
 			ob["obfs"] = obfsPw
 		}
-		putTlsIfEnabled(ob, c, true)
+		putTlsIfEnabled(ob, c, true, true)
 	case "ANYTLS":
 		ob["type"] = "anytls"
 		ob["server"] = c.Server
@@ -2418,7 +2519,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if c.ZeroRttHandshake {
 			ob["zero_rtt_handshake"] = true
 		}
-		putTlsIfEnabled(ob, c, true)
+		putTlsIfEnabled(ob, c, true, true)
 	case "NAIVE":
 		ob["type"] = "naive"
 		ob["server"] = c.Server
@@ -2442,7 +2543,7 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 			}
 			ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
 		}
-		putTlsIfEnabled(ob, c, true)
+		putTlsIfEnabled(ob, c, true, true)
 	case "SHADOWSOCKSR":
 		ob["type"] = "shadowsocksr"
 		ob["server"] = c.Server
@@ -2606,6 +2707,10 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		putTlsIfEnabled(ob, c, false)
 	default:
 		ob["type"] = "direct"
+	}
+	if ob["detour"] != nil && c.Server == "" && c.ServerPort == 0 {
+		delete(ob, "server")
+		delete(ob, "server_port")
 	}
 	return ob
 }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +21,8 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -89,6 +92,7 @@ import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismRowClickable
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
@@ -187,6 +191,7 @@ private fun AgentChoice(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AgentMcpScreen(
     app: HacBoxApp,
@@ -324,6 +329,7 @@ internal fun AgentMcpScreen(
 
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
     Box(Modifier.fillMaxSize().background(surfaces.page)) {
@@ -335,8 +341,8 @@ internal fun AgentMcpScreen(
         ) {
             LazyColumn(
                 state = list,
-                modifier = Modifier.fillMaxSize().prismVerticalOverscroll(),
-                contentPadding = PaddingValues(16.dp, top + PrismHeaderDefaults.ContentHeight + 10.dp, 16.dp, bottom + 36.dp),
+                modifier = Modifier.fillMaxSize().prismImeAndNavPadding().prismVerticalOverscroll(),
+                contentPadding = PaddingValues(16.dp, top + PrismHeaderDefaults.ContentHeight + 10.dp, 16.dp, 32.dp),
                 verticalArrangement = if (auditOnly) Arrangement.spacedBy(0.dp) else Arrangement.spacedBy(14.dp),
             ) {
                 if (auditOnly) {

@@ -12,6 +12,9 @@ private const val REDACTED = "[redacted]"
 private val unsafe = Regex(
     """(?i)://|[\\?\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|token|password|passwd|private[-_ ]?key|authkey|auth|psk|uuid|secret|apikey|api_key|pass|pwd|cookie|session|sig|signature|key)\s*[:=]|&[a-z0-9_.-]+=|[a-z0-9_+/=-]{16,}=|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}""",
 )
+private val unsafeRegex = Regex(
+    """(?i)://|\?[a-z0-9_.-]+=|(?:^|[\s"'(|;])(?:\(\?[imsu-]+\))?\^?(?:/|[a-z]:[\\/])|\\\\|[\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|token|password|passwd|private[-_ ]?key|authkey|auth|psk|uuid|secret|apikey|api_key|pass|pwd|cookie|session|sig|signature|key)\s*[:=]|&[a-z0-9_.-]+=|[a-z0-9_+/=-]{16,}=|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}""",
+)
 private val emailOrUserInfo = Regex("""(?i)[^\s@:/]+@[^\s@:/]+\.[a-z]{2,}|[^\s@:/]+:[^\s@:/]+@[^\s@:/]+""")
 private val dohPath = Regex("""^/[a-zA-Z0-9._/-]*$""")
 private val longToken = Regex("""[a-zA-Z0-9_+/-]{32,}""")
@@ -32,6 +35,19 @@ private fun safeLabel(text: String, rule: Boolean): String {
 }
 
 internal fun agentLabel(text: String): String = safeLabel(text, rule = false)
+
+// Preserves valid RE2 syntax (\ and ?) while still redacting URLs, query strings,
+// local paths, credentials, and opaque tokens.
+internal fun agentRegexLabel(text: String): String {
+    if (text.length > 512 || text.encodeToByteArray().size > 512 || text.startsWith('/') ||
+        unsafeRegex.containsMatchIn(text) || emailOrUserInfo.containsMatchIn(text)
+    ) return REDACTED
+    for (match in longToken.findAll(text)) {
+        val parts = match.value.split('-', '_')
+        if (parts.size == 1 || parts.any { it.length >= 32 || !namePart.matches(it) }) return REDACTED
+    }
+    return text
+}
 
 internal fun domainLabel(text: String): String {
     val host = text.removeSuffix(".").let {

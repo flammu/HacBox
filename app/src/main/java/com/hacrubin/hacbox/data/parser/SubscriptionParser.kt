@@ -196,7 +196,7 @@ object SubscriptionParser {
         if (trimmed.isEmpty()) return emptyList()
 
         val result = parseContentInternal(trimmed, fallbackName, nodesOnly)
-        return deduplicateNames(result)
+        return deduplicateNames(resolveNodeDetours(result))
     }
 
     private fun parseContentInternal(trimmed: String, fallbackName: String, nodesOnly: Boolean): List<ParsedProxy> {
@@ -242,6 +242,36 @@ object SubscriptionParser {
         }
 
         return emptyList()
+    }
+
+    // Resolve original, document-local names before making display names unique.
+    // Each node has one outgoing edge. Walk it once, then reindex survivors.
+    private fun resolveNodeDetours(nodes: List<ParsedProxy>): List<ParsedProxy> {
+        if (nodes.none { it.dialerProxyName.isNotBlank() }) return nodes
+        val names = nodes.indices.groupBy { nodes[it].name.trim() }
+        val next = nodes.map { node ->
+            val name = node.dialerProxyName.trim()
+            when (name.uppercase()) {
+                "", "DIRECT", "PASS" -> null
+                else -> names[name]?.singleOrNull() ?: -1
+            }
+        }
+        val valid = arrayOfNulls<Boolean>(nodes.size)
+        for (start in nodes.indices) {
+            if (valid[start] != null) continue
+            val path = mutableListOf<Int>()
+            var index: Int? = start
+            while (index != null && index >= 0 && valid[index] == null) {
+                valid[index] = false // A revisit within this walk is a cycle.
+                path.add(index)
+                index = next[index]
+            }
+            val ok = index == null || (index >= 0 && valid[index] == true)
+            path.forEach { valid[it] = ok }
+        }
+        val kept = nodes.indices.filter { valid[it] == true }
+        val positions = kept.withIndex().associate { it.value to it.index }
+        return kept.map { i -> nodes[i].copy(dialerProxyIndex = next[i]?.let(positions::getValue)) }
     }
 
     private fun deduplicateNames(proxies: List<ParsedProxy>): List<ParsedProxy> {
@@ -494,23 +524,25 @@ object SubscriptionParser {
             when (epType) {
                 "openconnect" -> {
                     val parsed = runCatching { parseOpenConnectEndpoint(ep) }.getOrNull()
-                    if (parsed != null) out.add(parsed) else rejectedKnown++
+                    if (parsed != null) out.add(parsed.copy(dialerProxyName = ep.stringValue("detour").trim())) else rejectedKnown++
                 }
                 "wireguard", "amneziawg" -> {
                     val parsed = runCatching { parseSingBoxWireGuardEndpoint(ep) }.getOrNull()
-                    if (parsed != null) out.add(parsed) else rejectedKnown++
+                    if (parsed != null) out.add(parsed.copy(dialerProxyName = ep.stringValue("detour").trim())) else rejectedKnown++
                 }
                 "openvpn-client" -> {
                     val parsed = runCatching { parseSingBoxOpenVpnEndpoint(ep) }.getOrNull()
-                    if (parsed != null) out.add(parsed) else rejectedKnown++
+                    if (parsed != null) out.add(parsed.copy(dialerProxyName = ep.stringValue("detour").trim())) else rejectedKnown++
                 }
                 else -> if (epType.isNotEmpty()) hasUnknownCustom = true
             }
         }
         val outbounds = root["outbounds"] as? JsonArray
+        val directTags = mutableSetOf<String>()
         outbounds?.forEach { elem ->
             val ob = elem as? JsonObject ?: return@forEach
             val obType = (ob["type"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase().orEmpty()
+            if (obType == "direct") ob.stringValue("tag").trim().takeIf { it.isNotEmpty() }?.let(directTags::add)
             if (obType in routingOutboundTypes) return@forEach
             val sb = runCatching { parseSingBoxOutbound(ob) }.getOrNull()
             if (sb != null) {
@@ -529,7 +561,16 @@ object SubscriptionParser {
             }
         }
         return JsonExtractResult(
-            proxies = out,
+            proxies = out.mapNotNull { proxy ->
+                when {
+                    proxy.dialerProxyName !in directTags -> proxy
+                    proxy.config.server.isBlank() -> {
+                        rejectedKnown++
+                        null
+                    }
+                    else -> proxy.copy(dialerProxyName = "")
+                }
+            },
             rejectedKnown = rejectedKnown,
             hasUnknownCustom = hasUnknownCustom,
         )
@@ -546,20 +587,21 @@ object SubscriptionParser {
         val stream = ob["streamSettings"] as? JsonObject
 
         val sec = stream?.get("security")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-        val tlsObj = stream?.get("tlsSettings") as? JsonObject
+        val tlsObj = (if (sec == "xtls") stream?.get("xtlsSettings") as? JsonObject else null)
+                ?: stream?.get("tlsSettings") as? JsonObject
         val realObj = stream?.get("realitySettings") as? JsonObject
-        val tlsEnabled = sec == "tls" || sec == "reality"
+        val tlsEnabled = sec == "tls" || sec == "xtls" || sec == "reality"
         val realityEnabled = sec == "reality"
         val sni = when (sec) {
             "reality" -> realObj?.get("serverName")?.jsonPrimitive?.contentOrNull.orEmpty()
-            "tls" -> tlsObj?.get("serverName")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "tls", "xtls" -> tlsObj?.get("serverName")?.jsonPrimitive?.contentOrNull.orEmpty()
             else -> ""
         }
         val insecure = tlsObj?.get("allowInsecure")?.jsonPrimitive?.booleanOrNull == true
         val alpn = (tlsObj?.get("alpn") as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
         val fp = when (sec) {
             "reality" -> realObj?.get("fingerprint")?.jsonPrimitive?.contentOrNull.orEmpty()
-            "tls" -> tlsObj?.get("fingerprint")?.jsonPrimitive?.contentOrNull.orEmpty()
+            "tls", "xtls" -> tlsObj?.get("fingerprint")?.jsonPrimitive?.contentOrNull.orEmpty()
             else -> ""
         }
         val realityPbk = realObj?.get("publicKey")?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -828,10 +870,7 @@ object SubscriptionParser {
         val port = peer["port"]?.jsonPrimitive?.intOrNull ?: return null
         val privKey = ep["private_key"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
         val pubKey = peer["public_key"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
-        val addrs = (ep["address"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
-            ?.filter { it.isNotBlank() }
-            ?.ifEmpty { listOf("10.0.0.2/32") }
-            ?: listOf("10.0.0.2/32")
+        val addrs = strList(ep["address"] ?: ep["local_address"]).ifEmpty { listOf("10.0.0.2/32") }
         val reserved = (peer["reserved"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull } ?: emptyList()
         val (wgAmnezia, awgOk) = parseSingBoxAmnezia(ep["amnezia"])
         if (!awgOk) return null
@@ -853,12 +892,13 @@ object SubscriptionParser {
         )
     }
 
+    private fun strList(el: JsonElement?): List<String> = when (el) {
+        is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.filter { it.isNotBlank() }
+        is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+        else -> emptyList()
+    }
+
     private fun parseSingBoxOpenVpnEndpoint(ep: JsonObject): ParsedProxy? {
-        fun strList(el: JsonElement?): List<String> = when (el) {
-            is JsonArray -> el.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.filter { it.isNotBlank() }
-            is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
-            else -> emptyList()
-        }
         var server = (ep["server"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         var port = (ep["server_port"] as? JsonPrimitive)?.intOrNull ?: 1194
         if (server.isEmpty()) {
@@ -908,8 +948,12 @@ object SubscriptionParser {
 
         val realm = (ob["realm"] as? JsonObject)?.takeIf { type == "hysteria2" }
         val normRealm = realm?.let { SingBoxConfigBuilder.normalizeRealmUrl(it.stringValue("server_url")) ?: return null }
-        val server = normRealm?.host
-            ?: ob.stringValue("server").trim().takeIf { it.isNotBlank() } ?: return null
+        val detour = ob.stringValue("detour").trim()
+        val omitted = "server" !in ob && "server_port" !in ob &&
+            detour.uppercase() !in setOf("", "DIRECT", "PASS") &&
+            type in setOf("shadowsocks", "vmess", "vless", "trojan", "socks", "http", "anytls", "shadowtls")
+        val server = normRealm?.host ?: ob.stringValue("server").trim()
+        if (server.isEmpty() && !omitted) return null
         val portRange = (ob["port_range"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         val hoppingPorts = if (type == "hysteria2" && realm == null) {
             ob.strings("server_ports").filter { it.isNotBlank() }
@@ -922,8 +966,9 @@ object SubscriptionParser {
             ?: hoppingPorts.firstNotNullOfOrNull { parseFirstPortFromPortsSpec(it.replace(':', '-')) }
             ?: (if (type == "mieru" && portRange.isNotEmpty()) portRange.substringBefore("-").trim().toIntOrNull() else null)
             ?: (if (type == "masque") 2408 else null)
-            ?: return null
-        val tag = ob["tag"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() } ?: "$server:$port"
+            ?: (if (omitted) 0 else return null)
+        if (!omitted && port !in 1..65535) return null
+        val tag = ob.stringValue("tag").trim().ifBlank { if (omitted) type.uppercase() else "$server:$port" }
 
         val tlsObj = ob["tls"] as? JsonObject
         val tlsEnabled = tlsObj?.get("enabled")?.jsonPrimitive?.booleanOrNull == true
@@ -1235,10 +1280,7 @@ object SubscriptionParser {
                 zeroRttHandshake = ob["zero_rtt_handshake"]?.jsonPrimitive?.booleanOrNull == true,
             )
             "wireguard" -> {
-                val addrs = (ob["local_address"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    ?.filter { it.isNotBlank() }
-                    ?.ifEmpty { listOf("10.0.0.2/32") }
-                    ?: listOf("10.0.0.2/32")
+                val addrs = strList(ob["local_address"] ?: ob["address"]).ifEmpty { listOf("10.0.0.2/32") }
                 val reserved = (ob["reserved"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull } ?: emptyList()
                 ProxyConfig(
                     protocol = ProxyProtocol.WIREGUARD,
@@ -1388,7 +1430,7 @@ object SubscriptionParser {
             else -> value
         }
         val tcpOnly = (network as? JsonPrimitive)?.contentOrNull.equals("tcp", ignoreCase = true)
-        return ParsedProxy(name = tag, config = config.copy(tcpOnly = tcpOnly))
+        return ParsedProxy(name = tag, config = config.copy(tcpOnly = tcpOnly), dialerProxyName = detour)
     }
 
     private fun parseWireGuardConf(conf: String, fallbackName: String): List<ParsedProxy> {
@@ -1724,13 +1766,16 @@ object SubscriptionParser {
         }
         // Preserve leading zeroes in credentials and Reality short IDs before YAML
         // turns an unquoted number into a decimal or octal integer.
+        val stringFields = setOf("name", "username", "password", "obfs-password", "short-id", "server",
+            "sni", "servername", "uuid", "auth", "auth-str", "token", "psk", "dialer-proxy",
+            "private-key", "public-key", "pre-shared-key", "host", "client-fingerprint")
         return Yaml(object : SafeConstructor(opts) {
             override fun constructObject(node: Node): Any? {
                 if (node is MappingNode) {
                     for (item in node.value) {
                         val key = (item.keyNode as? ScalarNode)?.value ?: continue
                         val value = item.valueNode as? ScalarNode ?: continue
-                        if (value.tag != Tag.NULL && (key == "short-id" || key == "password" || key == "obfs-password")) {
+                        if (value.tag != Tag.NULL && key in stringFields) {
                             value.tag = Tag.STR
                         }
                     }
@@ -1848,7 +1893,7 @@ object SubscriptionParser {
             val line = rawLine.trimEnd('\r')
             if (!inSection) {
                 val trimmedStart = line.trimStart()
-                if (trimmedStart.startsWith(keyPrefix) && !trimmedStart.startsWith("#")) {
+                if (line.startsWith(keyPrefix)) {
                     inSection = true
                     baseIndent = line.length - trimmedStart.length
                     out.append(trimmedStart).append('\n')
@@ -2008,6 +2053,7 @@ object SubscriptionParser {
         if (proxyMaps.isNullOrEmpty()) return emptyList()
         return proxyMaps.mapNotNull { map ->
             runCatching { parseClashProxyMap(map, globalFingerprint, clashDns) }.getOrNull()
+                ?.copy(dialerProxyName = map["dialer-proxy"]?.toString()?.trim().orEmpty())
         }
     }
 
@@ -2034,11 +2080,7 @@ object SubscriptionParser {
         return firstToken.substringBefore('-').trim().toIntOrNull()?.takeIf { it in 1..65535 }
     }
 
-    private fun parseMbps(raw: Any?, default: Int): Int {
-        val s = raw?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return default
-        val digits = s.takeWhile { it.isDigit() }
-        return digits.toIntOrNull()?.takeIf { it > 0 } ?: default
-    }
+    private fun parseMbps(raw: Any?, default: Int) = bandwidthMbps(raw, default)
 
     private fun clashUotVersion(m: Map<*, *>): Int = when {
         !asBool(m["udp-over-tcp"]) -> 0
@@ -2462,6 +2504,7 @@ object SubscriptionParser {
             realityOpts != null -> "chrome"
             else -> ""
         }
+        val dialer = m["dialer"] as? Map<*, *>
         val alpn = asStringList(m["alpn"])
 
         val config = when (type) {
@@ -2768,6 +2811,12 @@ object SubscriptionParser {
             )
             "mieru" -> ProxyConfig(
                 protocol = ProxyProtocol.MIERU,
+                mieruDialerProtocol = dialer?.get("protocol")?.toString()?.trim()?.lowercase().orEmpty(),
+                mieruDialerHost = dialer?.get("host")?.toString()?.trim().orEmpty(),
+                mieruDialerPort = asInt(dialer?.get("port")) ?: 0,
+                mieruDialerUdpAssociate = asBool(dialer?.get("socks5-udp-associate")),
+                mieruDialerUsername = dialer?.get("username")?.toString().orEmpty(),
+                mieruDialerPassword = dialer?.get("password")?.toString().orEmpty(),
                 server = server,
                 serverPort = port,
                 mieruPortRange = m["port-range"]?.toString()?.trim().orEmpty(),

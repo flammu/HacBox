@@ -5,6 +5,9 @@ import "strings"
 // A port, process or network condition constrains the target list. Emitting an
 // independent line for each would turn AND into OR and broaden DIRECT rules.
 func exportRule(rule ParsedRule, refs clashRefs) ([]string, error) {
+	if rule.Invert || rule.Protocols != "" || rule.SourceIpCidrs != "" || rule.ProcessPaths != "" || rule.ProcessPathRegexes != "" || strings.ContainsAny(rule.DomainRegexes, ",;") {
+		return nil, ErrUnsupportedRoutingCondition
+	}
 	target := firstNonEmpty(refs.target(rule.Outbound), "REJECT")
 	var match, ports, processes, networks []string
 	var conditionErr error
@@ -32,7 +35,8 @@ func exportRule(rule ParsedRule, refs clashRefs) ([]string, error) {
 				k, value = strings.ToUpper(prefix), tag
 			case "NETWORK":
 				if !strings.EqualFold(value, "tcp") && !strings.EqualFold(value, "udp") {
-					continue
+					conditionErr = ErrUnsupportedRoutingCondition
+					return
 				}
 				value = strings.ToUpper(value)
 			}
@@ -46,7 +50,7 @@ func exportRule(rule ParsedRule, refs clashRefs) ([]string, error) {
 	add(&match, "IP-CIDR", rule.IpCidrs)
 	add(&match, "RULE-SET", rule.RuleSets)
 	add(&ports, "DST-PORT", rule.Ports)
-	add(&processes, "PROCESS-NAME", rule.Packages)
+	add(&processes, "PROCESS-NAME", firstNonEmpty(rule.ProcessNames, rule.Packages))
 	add(&networks, "NETWORK", rule.Network)
 	if conditionErr != nil {
 		return nil, conditionErr

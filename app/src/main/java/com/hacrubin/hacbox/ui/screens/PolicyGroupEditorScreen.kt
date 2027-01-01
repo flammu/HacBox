@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,13 +26,18 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -75,10 +81,12 @@ import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismMotion
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
@@ -131,6 +139,7 @@ internal fun policyRegexesForSave(
  * PrismGroupedCard + PrismDropdownRow (zero segmented tab clutter), labeled PrismTextField,
  * direct Routing Rule binding row, collapsed Advanced options, and white-circle primary Check button.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PolicyGroupEditorScreen(
     initial: PolicyGroupDto,
@@ -149,15 +158,19 @@ fun PolicyGroupEditorScreen(
     val isEnglish = isEnglishLanguage(settings.language)
     val stripEmojis = settings.stripGroupEmojis
 
+    val initialType = remember(initial) { initial.type.ifBlank { "selector" } }
+    val initialSourceMode = remember(initial) { policySourceMode(initial) }
+    val initialSourceIds = remember(initial) { initial.sourceGroupIds.filter { it > 0L || it == -1L }.distinct() }
+    val initialMemberRefs = remember(initial) { canonicalPolicyMembers(initial.memberRefs) }
     var tag by remember(initial) { mutableStateOf(initial.tag) }
-    var type by remember(initial) { mutableStateOf(initial.type.ifBlank { "selector" }) }
-    var sourceMode by remember(initial) { mutableStateOf(policySourceMode(initial)) }
+    var type by remember(initial) { mutableStateOf(initialType) }
+    var sourceMode by remember(initial) { mutableStateOf(initialSourceMode) }
     var sourceModeTouched by remember(initial) { mutableStateOf(initial.id != 0L) }
     val selectedSourceIds = remember(initial) {
-        mutableStateListOf<Long>().apply { addAll(initial.sourceGroupIds.filter { it > 0L || it == -1L }.distinct()) }
+        mutableStateListOf<Long>().apply { addAll(initialSourceIds) }
     }
     val selectedMemberRefs = remember(initial) {
-        mutableStateListOf<String>().apply { addAll(canonicalPolicyMembers(initial.memberRefs)) }
+        mutableStateListOf<String>().apply { addAll(initialMemberRefs) }
     }
     val scopedPolicyGroups = remember(allPolicyGroups, initial.originGroupId) {
         allPolicyGroups.filter { it.originGroupId == initial.originGroupId }
@@ -169,35 +182,58 @@ fun PolicyGroupEditorScreen(
     }
     // A Room emission during editing must not turn an unseen binding into an explicit removal.
     val editorRules = remember(initial) { scopedRules }
+    val initialRuleIds = remember(initial) {
+        editorRules.filter { it.outbound.boundToPolicy(initial.tag.trim(), isPrimaryGroup) }.mapTo(linkedSetOf()) { it.id }
+    }
     val selectedRuleIds = remember(initial) {
-        mutableStateListOf<Long>().apply {
-            addAll(editorRules.filter { it.outbound.boundToPolicy(initial.tag.trim(), isPrimaryGroup) }.map { it.id })
+        mutableStateListOf<Long>().apply { addAll(initialRuleIds) }
+    }
+    val initialExcludeRegex = remember(initial) {
+        if (initial.id == 0L && initial.excludeRegex.isBlank()) {
+            POLICY_DEFAULT_INFO_EXCLUDE_REGEX
+        } else {
+            initial.excludeRegex
         }
     }
+    val initialIntervalSec = remember(initial) { (if (initial.intervalSec > 0) initial.intervalSec else 600).toString() }
+    val initialToleranceMs = remember(initial) { (if (initial.toleranceMs > 0) initial.toleranceMs else 50).toString() }
+    val initialIdleTimeoutSec = remember(initial) { (if (initial.idleTimeoutSec > 0) initial.idleTimeoutSec else 1800).toString() }
     var includeRegex by remember(initial) { mutableStateOf(initial.includeRegex) }
-    var excludeRegex by remember(initial) {
-        mutableStateOf(
-            if (initial.id == 0L && initial.excludeRegex.isBlank()) {
-                POLICY_DEFAULT_INFO_EXCLUDE_REGEX
-            } else {
-                initial.excludeRegex
-            },
-        )
-    }
+    var excludeRegex by remember(initial) { mutableStateOf(initialExcludeRegex) }
     var url by remember(initial) { mutableStateOf(initial.url) }
-    var intervalSec by remember(initial) { mutableStateOf((if (initial.intervalSec > 0) initial.intervalSec else 600).toString()) }
-    var toleranceMs by remember(initial) { mutableStateOf((if (initial.toleranceMs > 0) initial.toleranceMs else 50).toString()) }
-    var idleTimeoutSec by remember(initial) { mutableStateOf((if (initial.idleTimeoutSec > 0) initial.idleTimeoutSec else 1800).toString()) }
+    var intervalSec by remember(initial) { mutableStateOf(initialIntervalSec) }
+    var toleranceMs by remember(initial) { mutableStateOf(initialToleranceMs) }
+    var idleTimeoutSec by remember(initial) { mutableStateOf(initialIdleTimeoutSec) }
     var interruptExist by remember(initial) { mutableStateOf(initial.interruptExistConnections) }
 
     var typeMenuOpen by remember { mutableStateOf(false) }
     var sourceMenuOpen by remember { mutableStateOf(false) }
     var subsPickerOpen by remember { mutableStateOf(false) }
     var outboundsPickerOpen by remember { mutableStateOf(false) }
+    var memberOrderOpen by remember { mutableStateOf(false) }
     var rulesPickerOpen by remember { mutableStateOf(false) }
     var nodePickerOpen by remember { mutableStateOf(false) }
     var nodeFilter by remember { mutableStateOf("") }
     var advancedOpen by remember { mutableStateOf(false) }
+
+    val hasUnsavedChanges = tag.trim() != initial.tag.trim() ||
+        type != initialType ||
+        sourceMode != initialSourceMode ||
+        selectedSourceIds.toList() != initialSourceIds ||
+        selectedMemberRefs.toList() != initialMemberRefs ||
+        selectedRuleIds.toSet() != initialRuleIds ||
+        includeRegex != initial.includeRegex ||
+        excludeRegex != initialExcludeRegex ||
+        url.trim() != initial.url.trim() ||
+        intervalSec.trim() != initialIntervalSec ||
+        toleranceMs.trim() != initialToleranceMs ||
+        idleTimeoutSec.trim() != initialIdleTimeoutSec ||
+        interruptExist != initial.interruptExistConnections
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = subsPickerOpen || outboundsPickerOpen || memberOrderOpen || rulesPickerOpen || nodePickerOpen,
+    )
 
     val otherGroups = remember(scopedPolicyGroups, initial.id, initial.tag) {
         scopedPolicyGroups.filter { it.id != initial.id && it.tag != initial.tag }
@@ -211,7 +247,7 @@ fun PolicyGroupEditorScreen(
     val selectableProfiles = remember(allProfiles) {
         allProfiles.filter { it.protocolEnum != ProxyProtocol.CUSTOM }
     }
-    val pinnedNodeCount = selectedMemberRefs.count { it.startsWith("node:") }
+    val pinnedNodeCount = selectedMemberRefs.count { it.nodeReferenceId() != null }
     val selectedExtraLabels = extraOutboundOptions
         .filter { (ref, _) -> ref in selectedMemberRefs }
         .map { it.second }
@@ -268,8 +304,8 @@ fun PolicyGroupEditorScreen(
         val count = sourceNodeCount(m)
         return when {
             m == "manual" && count == 0 -> base
-            isEnglish -> "$base · $count"
-            else -> "$base · $count 个"
+            isEnglish -> "$base $count"
+            else -> "$base $count 个"
         }
     }
 
@@ -306,6 +342,7 @@ fun PolicyGroupEditorScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
 
     val listState = rememberLazyListState()
     val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
@@ -325,12 +362,13 @@ fun PolicyGroupEditorScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
-                    bottom = navBarBottom + 40.dp,
+                    bottom = 32.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -459,6 +497,14 @@ fun PolicyGroupEditorScreen(
                                 },
                                 onClick = { outboundsPickerOpen = true },
                             )
+                            if (selectedMemberRefs.size >= 2) {
+                                PrismHairlineDivider()
+                                PrismSettingRow(
+                                    title = strings.memberOrderTitle,
+                                    valueText = "${selectedMemberRefs.size}",
+                                    onClick = { memberOrderOpen = true },
+                                )
+                            }
                             if (editorRules.isNotEmpty()) {
                                 PrismHairlineDivider()
                                 PrismSettingRow(
@@ -634,7 +680,7 @@ fun PolicyGroupEditorScreen(
             },
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(
@@ -765,7 +811,7 @@ fun PolicyGroupEditorScreen(
                         val subtitle = listOfNotNull(
                             matchSummary.takeIf { it.isNotEmpty() },
                             targetLabel,
-                        ).joinToString(" · ").takeIf { it.isNotEmpty() }
+                        ).joinToString("  ").takeIf { it.isNotEmpty() }
                         PickerCheckRow(
                             title = strings.presetRuleDisplayName(r.name),
                             subtitle = subtitle,
@@ -828,6 +874,141 @@ fun PolicyGroupEditorScreen(
             }
         }
     }
+
+    if (memberOrderOpen) {
+        val profileById = remember(allProfiles) { allProfiles.associateBy { it.id } }
+        fun resolveMemberLabel(ref: String): Pair<String, String> {
+            val id = ref.nodeReferenceId()
+            return when {
+                ref.equals("direct", true) -> (if (isEnglish) "Direct" else "直连") to "DIRECT"
+                ref.equals("block", true) || ref.equals("reject", true) -> (if (isEnglish) "Reject" else "拦截") to "REJECT"
+                ref.startsWith("pg:") -> stripLeadingGroupEmoji(ref.removePrefix("pg:"), stripEmojis) to "GROUP"
+                id != null -> profileById[id]?.let { p ->
+                    stripLeadingGroupEmoji(p.name, stripEmojis) to p.protocolEnum.shortTag
+                } ?: (strings.trafficDeletedNode to "NODE")
+                else -> ref to ""
+            }
+        }
+        PrismDialog(
+            title = strings.memberOrderTitle,
+            onDismiss = { memberOrderOpen = false },
+            onConfirm = { memberOrderOpen = false },
+            actionMode = PrismDialogActionMode.HEADER_CHECK,
+            scrollable = false,
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 390.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                itemsIndexed(selectedMemberRefs, key = { _, ref -> ref }) { idx, ref ->
+                    val (label, tagBadge) = resolveMemberLabel(ref)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = surfaces.block,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                FlagSafeText(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (tagBadge.isNotEmpty()) {
+                                    Text(
+                                        text = tagBadge,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .prismPressable(enabled = idx > 0, scaleDown = 0.84f) {
+                                            if (idx > 0) {
+                                                HacHaptics.tabTick(view)
+                                                val item = selectedMemberRefs.removeAt(idx)
+                                                selectedMemberRefs.add(idx - 1, item)
+                                                sourceModeTouched = true
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    HacIcon(
+                                        glyph = HacGlyph.ArrowUp,
+                                        size = 16.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                            alpha = if (idx > 0) 0.85f else 0.28f,
+                                        ),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .prismPressable(enabled = idx < selectedMemberRefs.lastIndex, scaleDown = 0.84f) {
+                                            if (idx < selectedMemberRefs.lastIndex) {
+                                                HacHaptics.tabTick(view)
+                                                val item = selectedMemberRefs.removeAt(idx)
+                                                selectedMemberRefs.add(idx + 1, item)
+                                                sourceModeTouched = true
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    HacIcon(
+                                        glyph = HacGlyph.ArrowDown,
+                                        size = 16.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                            alpha = if (idx < selectedMemberRefs.lastIndex) 0.85f else 0.28f,
+                                        ),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .prismPressable(scaleDown = 0.84f) {
+                                            HacHaptics.tabTick(view)
+                                            selectedMemberRefs.removeAt(idx)
+                                            sourceModeTouched = true
+                                            if (selectedMemberRefs.size < 2) {
+                                                memberOrderOpen = false
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    HacIcon(
+                                        glyph = HacGlyph.Close,
+                                        size = 16.dp,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun summarizeRuleMatch(r: RoutingRuleEntity): String {
@@ -847,7 +1028,7 @@ private fun summarizeRuleMatch(r: RoutingRuleEntity): String {
     addField("port", r.ports)
     addField("app", r.packages)
     if (parts.size < 3 && r.network.isNotBlank()) parts += r.network.trim().uppercase()
-    return parts.joinToString(" · ")
+    return parts.joinToString("  ")
 }
 
 @Composable

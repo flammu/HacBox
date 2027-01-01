@@ -36,6 +36,22 @@ pub fn disable_stdio_inheritance() {
     }
 }
 
+/// Match the AppUserModelID on the installed shortcuts before creating any windows.
+#[cfg(windows)]
+pub fn set_windows_app_user_model_id() {
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+    let id: Vec<u16> = WINDOWS_APP_USER_MODEL_ID
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: id is NUL-terminated and stays alive through the call.
+    let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+    if hr < 0 {
+        eprintln!("SetCurrentProcessExplicitAppUserModelID failed ({hr:#x})");
+    }
+}
+
 /// Builds the HKCU Run command string for Windows login autostart.
 pub fn format_windows_run_command(exe_path: &Path, silent: bool) -> PlatformResult<String> {
     let raw = exe_path.to_string_lossy();

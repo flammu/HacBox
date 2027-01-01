@@ -603,7 +603,9 @@ fun CloudSyncScreen(
                     try {
                         ensureWebDavSaved()
                         val res = app.cloudSync.pull(selectedModules)
-                        onReloadCoreIfRunning()
+                        if (res.appliedModules.any { it != SyncModuleIds.APPEARANCE }) {
+                            onReloadCoreIfRunning()
+                        }
                         val refreshed = runCatching { app.cloudSync.inspectRemote() }.getOrNull()
                         if (refreshed != null) remoteMeta = refreshed
                         val warnings = buildList {
@@ -834,15 +836,12 @@ fun CloudSyncScreen(
                         testingWebDav = true
                         try {
                             val cleanUrl = davUrlDraft.trim()
-                            app.settingsRepository.update {
-                                it.copy(
-                                    syncProvider = if (cleanUrl.isNotEmpty()) CloudSyncProvider.WEBDAV else CloudSyncProvider.NONE,
-                                    webdavUrl = cleanUrl,
-                                    webdavUsername = davUserDraft.trim(),
-                                    webdavPassword = davPassDraft,
-                                )
-                            }
-                            app.cloudSync.testConnection()
+                            app.cloudSync.testConnection(settings.copy(
+                                syncProvider = if (cleanUrl.isNotEmpty()) CloudSyncProvider.WEBDAV else CloudSyncProvider.NONE,
+                                webdavUrl = cleanUrl,
+                                webdavUsername = davUserDraft.trim(),
+                                webdavPassword = davPassDraft,
+                            ))
                             onShowMessage(strings.syncConnectionOk)
                         } catch (e: Exception) {
                             onShowMessage(e.message ?: "Connection failed")

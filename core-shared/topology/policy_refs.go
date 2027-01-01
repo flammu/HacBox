@@ -44,3 +44,18 @@ func IsPolicyRef(raw, tag string) bool {
 	return tag != "" && (ref == "pg:"+tag ||
 		(ref == tag && !strings.EqualFold(ref, "proxy") && !ReservedPolicyTag(ref)))
 }
+
+// Only built-ins are case insensitive. Keep user-defined tags byte-for-byte.
+func CanonicalRuleTarget(raw string) string {
+	t := strings.TrimSpace(raw)
+	switch strings.ToLower(t) {
+	case "direct", "proxy", "block", "tailscale":
+		return strings.ToLower(t)
+	case "reject":
+		return "block"
+	}
+	if id, ok := strings.CutPrefix(t, "chain:"); ok {
+		return "node:" + id
+	}
+	return t
+}

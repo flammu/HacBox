@@ -80,6 +80,9 @@ func TestOverrideProtectedPatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = PatchOverride(next, []byte(`{"enabled":true}`), false); err == nil {
+		t.Fatal("reactivated unsupported legacy patch")
+	}
 	view, err := OverrideView(next)
 	if err != nil || view["hasJsonMergePatch"] != true || strings.Contains(fmt.Sprint(view), "hidden") || !strings.Contains(fmt.Sprint(view), "example.test") {
 		t.Fatal(view, err)
@@ -243,6 +246,60 @@ func TestReplaceOnlyAndPortRange(t *testing.T) {
 		_, ok := resolve("hacbox_routing", object{"action": "explain", "host": "example.test", "port": json.Number(p)})
 		if ok != (p == "1" || p == "65535") {
 			t.Fatal(p)
+		}
+	}
+}
+
+func TestPatchOverrideRejectsHostSettings(t *testing.T) {
+	for _, patch := range []string{`{"log":{"output":"out"}}`, `{"experimental":{"cache_file":{"path":"cache"}}}`, `{"inbounds":[]}`} {
+		v, _ := json.Marshal(map[string]string{"jsonMergePatch": patch})
+		if _, err := PatchOverride("", v, true); err == nil {
+			t.Fatal(patch)
+		}
+	}
+	for _, key := range []string{"prependRules", "appendRules"} {
+		v, _ := json.Marshal(map[string][]string{key: {"{}"}})
+		if _, err := PatchOverride("", v, false); err == nil {
+			t.Fatal(key)
+		}
+	}
+}
+
+func TestControlUsesCompilerRuleSemantics(t *testing.T) {
+	for _, rule := range []string{"FINAL,DIRECT", " fInAl ,proxy", "MATCH,REJECT", "  { }"} {
+		v, _ := json.Marshal(map[string][]string{"appendRules": {rule}})
+		if _, err := PatchOverride("", v, false); err == nil {
+			t.Fatal(rule)
+		}
+	}
+	for _, merge := range []string{`{"dns":{"servers":[{"type":"hosts","path":"private.txt"}]}}`, `{"outbounds":[{"static_key_path":"private.key"}]}`, `{"route":{"rule_set":[{"type":"local","path":"private.srs"}]}}`, `{"outbounds":[{"tls":{"key_path":"key.pem"}}]}`, `{"outbounds":[{"tls":{"certificate_path":"cert.pem"}}]}`} {
+		v, _ := json.Marshal(map[string]string{"jsonMergePatch": merge})
+		if _, err := PatchOverride("", v, true); err == nil {
+			t.Fatal("accepted host files")
+		}
+	}
+	if _, err := PatchOverride("", []byte(`{"appendRules":["DOMAIN,host.example,DIRECT"]}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PatchOverride("", []byte(`{"appendRules":["FINAL,DIRECT"]}`), true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAdminOverrideMergeSurface(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		allowed bool
+	}{
+		{`{"DNS":{"Servers":[{"Type":"hosts","Path":"private.txt"}]}}`, false},
+		{`{"dns":{"servers":[{"type":"https","Type":"hosts","path":"private.txt"}]}}`, false},
+		{`{"network_namespaces":[]}`, false}, {`{"certificate_providers":[]}`, false}, {`{"http_clients":[]}`, false},
+		{`{"Route":{"DHCP_Lease_Files":["private"]}}`, false}, {`{"outbounds":[{"protect_path":"socket"}]}`, false},
+		{`{"log":{"level":"warn"},"dns":{"servers":[{"type":"https","path":"/dns-query"}]},"outbounds":[{"transport":{"type":"ws","path":"/socket"}}]}`, true},
+	} {
+		v, _ := json.Marshal(map[string]string{"jsonMergePatch": tc.raw})
+		if _, err := PatchOverride("", v, true); (err == nil) != tc.allowed {
+			t.Errorf("patch %s, err %v", tc.raw, err)
 		}
 	}
 }

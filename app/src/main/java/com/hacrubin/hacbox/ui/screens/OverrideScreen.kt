@@ -67,6 +67,7 @@ import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
@@ -268,6 +269,14 @@ fun OverrideScreen(
         return if (isEmpty) "" else overrideJsonCodec.encodeToString(dto)
     }
 
+    val initialOverrideJson = remember { buildOverrideJson() }
+    val hasUnsavedChanges = !saving && buildOverrideJson() != initialOverrideJson
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = activeEditor != null || injectDialogOpen || previewOpen,
+    )
+
     fun openTextEditor(kind: OverrideEditorKind) {
         draftError = null
         when (kind) {
@@ -437,7 +446,7 @@ fun OverrideScreen(
             title = if (isEnglish) "Overrides" else "配置覆写",
             hazeState = hazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(

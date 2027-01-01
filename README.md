@@ -8,6 +8,9 @@
     <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20Linux%20%7C%20macOS-34C759?style=flat-square" />
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
+    <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
+<a href="#contributors"><img alt="All Contributors" src="https://img.shields.io/badge/All%20Contributors-10-007AFF?style=flat-square" /></a>
+<!-- ALL-CONTRIBUTORS-BADGE:END -->
   </p>
   <p>
     <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/">项目主页</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/docs/">使用文档</a>
@@ -59,6 +62,7 @@
 - **内嵌 Tailscale 组网**：在代理内核中直接集成 Tailscale，支持一键查看在线设备、切换 Exit Node、MagicDNS 解析与节点延迟探测，无需额外常驻客户端。
 - **AI Agent 原生接入（CLI 与 MCP）**：桌面端提供独立命令行工具 `hacbox-cli` 与本地 stdio MCP；桌面端与 Android 均支持基于本机或 Tailscale Tailnet / Funnel HTTPS 的远程 MCP 服务（默认关闭，支持只读模式、临时写入授权租约、操作审计与快照一键回滚），详见 [Agent 接入指南](docs/agent-setup.md) 与 [MCP 动作矩阵](docs/mcp-actions.md)。
 - **模块化 WebDAV 云同步**：支持坚果云、Nextcloud、Alist 等标准 WebDAV 服务，按 7 个独立模块（订阅、策略组、路由、规则集、代理网络、分应用、外观）选择性上传与恢复，可选 **AES-256 端到端加密**。
+  首次推送新版加密备份前，请先升级所有同步设备。新版可以读取旧备份，旧版无法读取带 `aadVersion: 1` 的新加密备份。
 - **流量统计、轻量模式与外部控制**：支持今日 / 7 天 / 30 天代理与直连流量趋势及应用/域名/节点排行；桌面端支持窗口隐藏后自动进入「保留托盘」或「仅保留内核」轻量模式；按需开启 Clash API / sing-box API 与内置 **sing-box 仪表板**。
 
 ---
@@ -102,9 +106,46 @@ HacBox 提供两种代理模式，可在设置中随时切换：
 | 平台 | 安装包 | 说明 |
 | :--- | :--- | :--- |
 | **Android** | `HacBox-v*-arm64-v8a.apk` | 支持 Android 8.0 及以上系统 |
-| **Windows** | `HacBox-v*-win-x64.zip` | 支持 Windows 10 / 11 (x64)，解压即用，支持应用内原地更新 |
+| **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | 支持 Windows 10 / 11 (x64)，提供 MSI 安装包与便携 ZIP，支持应用内原地更新 |
 | **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | 支持主流 Linux x64 发行版 |
 | **macOS（预览）** | [从源码构建](docs/macos.md) | macOS 13 及以上，仅支持 Apple Silicon（ARM64），提供 ZIP 和 DMG |
+
+---
+
+<a id="contributors"></a>
+
+## 贡献者
+
+感谢以下在 Issue 中反馈问题与提出建议的朋友（[图标说明](https://allcontributors.org/en/reference/emoji-key/)）：
+
+<!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
+<!-- prettier-ignore-start -->
+<!-- markdownlint-disable -->
+<table>
+  <tbody>
+    <tr>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/WenSu577"><img src="https://avatars.githubusercontent.com/u/57711961?v=4&size=100" width="100px" height="100px" alt="WenSu577"/><br /><sub><b>WenSu577</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3AWenSu577" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/shionryuu"><img src="https://avatars.githubusercontent.com/u/8946974?v=4&size=100" width="100px" height="100px" alt="shionryuu"/><br /><sub><b>shionryuu</b></sub></a><br /><a href="#ideas-shionryuu" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/xmengnet"><img src="https://avatars.githubusercontent.com/u/51263043?v=4&size=100" width="100px" height="100px" alt="xmengnet"/><br /><sub><b>xmengnet</b></sub></a><br /><a href="#ideas-xmengnet" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/sxljj521-pixel"><img src="https://avatars.githubusercontent.com/u/271796666?v=4&size=100" width="100px" height="100px" alt="故山河万里"/><br /><sub><b>故山河万里</b></sub></a><br /><a href="#ideas-sxljj521-pixel" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/biankobe24"><img src="https://avatars.githubusercontent.com/u/9103468?v=4&size=100" width="100px" height="100px" alt="biankobe24"/><br /><sub><b>biankobe24</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Abiankobe24" title="Bug reports">🐛</a> <a href="#ideas-biankobe24" title="Ideas, Planning, & Feedback">🤔</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/Otis0227"><img src="https://avatars.githubusercontent.com/u/106000651?v=4&size=100" width="100px" height="100px" alt="Otis0227"/><br /><sub><b>Otis0227</b></sub></a><br /><a href="#ideas-Otis0227" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/ads12333"><img src="https://avatars.githubusercontent.com/u/195622540?v=4&size=100" width="100px" height="100px" alt="gitvip770"/><br /><sub><b>gitvip770</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Aads12333" title="Bug reports">🐛</a> <a href="#ideas-ads12333" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/zhangxuewen1112"><img src="https://avatars.githubusercontent.com/u/33448454?v=4&size=100" width="100px" height="100px" alt="Ioco"/><br /><sub><b>Ioco</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues/9" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/wanwushequ"><img src="https://avatars.githubusercontent.com/u/233606456?v=4&size=100" width="100px" height="100px" alt="Michael"/><br /><sub><b>Michael</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Awanwushequ" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="20%"><a href="https://github.com/necrosn"><img src="https://avatars.githubusercontent.com/u/72331367?v=4&size=100" width="100px" height="100px" alt="necrosn"/><br /><sub><b>necrosn</b></sub></a><br /><a href="#ideas-necrosn" title="Ideas, Planning, & Feedback">🤔</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- markdownlint-restore -->
+<!-- prettier-ignore-end -->
+
+<!-- ALL-CONTRIBUTORS-LIST:END -->
+
+本项目遵循 [all-contributors](https://github.com/all-contributors/allcontributors.org) 规范，欢迎任何形式的贡献！
 
 ---
 
@@ -122,7 +163,7 @@ HacBox 的构建离不开以下优秀的开源项目与设计参考：
 - [throneproj/Throne](https://github.com/throneproj/Throne) — sing-box API 与内置仪表板交互参考
 - [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) — 桌面端轻量模式参考
 - [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) — 交互工作流与测速设计参考
-- [chen08209/FlClash](https://github.com/chen08209/FlClash) — 现代界面与主题配色参考
+- [chen08209/FlClash](https://github.com/concord-net/FlClash) — 现代界面与主题配色参考
 - [chrisbanes/haze](https://github.com/chrisbanes/haze) — Android 渐进毛玻璃效果组件
 - [MetaCubeX/restls-client-go](https://github.com/MetaCubeX/restls-client-go) — Shadowsocks 的 Restls 插件支持
 - [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd) — Clash API 兼容的外部 Web 面板

@@ -31,6 +31,7 @@ pub enum HacGlyph {
     Sync,
     Add,
     Search,
+    Locate,
     Bolt,
     Grid,
     Cols2,
@@ -62,6 +63,7 @@ pub enum HacGlyph {
     Back,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
     Close,
     Check,
     Sort,
@@ -101,7 +103,7 @@ pub enum HacGlyph {
 
 impl HacGlyph {
     /// Complete slice of every glyph variant (useful for exhaustive tests and icon catalogs).
-    pub const ALL: [HacGlyph; 69] = [
+    pub const ALL: [HacGlyph; 71] = [
         Self::Dashboard,
         Self::Proxies,
         Self::Profiles,
@@ -110,6 +112,7 @@ impl HacGlyph {
         Self::Sync,
         Self::Add,
         Self::Search,
+        Self::Locate,
         Self::Bolt,
         Self::Grid,
         Self::Cols2,
@@ -138,6 +141,7 @@ impl HacGlyph {
         Self::Back,
         Self::ChevronRight,
         Self::ChevronDown,
+        Self::ChevronUp,
         Self::Close,
         Self::Check,
         Self::Sort,
@@ -192,6 +196,7 @@ impl HacGlyph {
             Self::Sync => &IC_SYNC,
             Self::Add => &IC_ADD,
             Self::Search => &IC_SEARCH,
+            Self::Locate => &IC_LOCATE,
             Self::Bolt => &IC_BOLT,
             Self::Grid => &IC_GRID,
             Self::Cols2 => &IC_COLS2,
@@ -220,6 +225,7 @@ impl HacGlyph {
             Self::Back => &IC_BACK,
             Self::ChevronRight => &IC_CHEVRON_RIGHT,
             Self::ChevronDown => &IC_CHEVRON_DOWN,
+            Self::ChevronUp => &IC_CHEVRON_UP,
             Self::Close => &IC_CLOSE,
             Self::Check => &IC_CHECK,
             Self::Sort => &IC_SORT,
@@ -374,6 +380,11 @@ def_icon!(
     r#"<line x1="12" y1="5.2" x2="12" y2="18.8" stroke="currentColor" stroke-width="2.45" stroke-linecap="round"/><line x1="5.2" y1="12" x2="18.8" y2="12" stroke="currentColor" stroke-width="2.45" stroke-linecap="round"/>"#
 );
 
+def_icon!(
+    IC_LOCATE,
+    "hac-locate",
+    r#"<circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
 def_icon!(
     IC_SEARCH,
     "hac-search",
@@ -580,6 +591,12 @@ def_icon!(
 );
 
 def_icon!(
+    IC_CHEVRON_UP,
+    "hac-chevron-up",
+    r#"<path d="M6.4 14.6L12 9L17.6 14.6" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+
+def_icon!(
     IC_CLOSE,
     "hac-close",
     r#"<line x1="6.5" y1="6.5" x2="17.5" y2="17.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><line x1="17.5" y1="6.5" x2="6.5" y2="17.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#
@@ -606,13 +623,13 @@ def_icon!(
 def_icon!(
     IC_ARROW_UP,
     "hac-arrow-up",
-    r#"<line x1="12" y1="18.2" x2="12" y2="6.2" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/><path d="M7.4 10.6L12 5.8L16.6 10.6" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"/>"#
+    r#"<line x1="12" y1="19.4" x2="12" y2="5.4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M6 10.6L12 4.6L18 10.6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 
 def_icon!(
     IC_ARROW_DOWN,
     "hac-arrow-down",
-    r#"<line x1="12" y1="5.8" x2="12" y2="17.8" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/><path d="M7.4 13.4L12 18.2L16.6 13.4" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"/>"#
+    r#"<line x1="12" y1="4.6" x2="12" y2="18.6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M6 13.4L12 19.4L18 13.4" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 
 def_icon!(

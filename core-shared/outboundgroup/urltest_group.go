@@ -180,6 +180,15 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 	if g == nil {
 		return
 	}
+	if !IsScreenInteractive() {
+		g.pendingProbe.Store(true)
+		if !IsScreenInteractive() {
+			return
+		}
+		if !g.pendingProbe.Swap(false) {
+			return
+		}
+	}
 	if g.pause != nil && (g.pause.IsDevicePaused() || g.pause.IsNetworkPaused()) {
 		return
 	}
@@ -249,6 +258,7 @@ type URLTestGroup struct {
 	outbound                     adapter.OutboundManager
 	pause                        pause.Manager
 	pauseCallback                *list.Element[pause.Callback]
+	screenListenerID             uint64
 	logger                       log.Logger
 	outbounds                    []adapter.Outbound
 	link                         string
@@ -267,6 +277,7 @@ type URLTestGroup struct {
 	closeCh                      chan struct{}
 	started                      atomic.Bool
 	closed                       atomic.Bool
+	pendingProbe                 atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
 }
 
@@ -317,14 +328,48 @@ func NewURLTestGroup(
 }
 
 func (g *URLTestGroup) PostStart() {
+	var runInitialProbe bool
 	g.access.Lock()
-	defer g.access.Unlock()
 	if g.closed.Load() {
+		g.access.Unlock()
 		return
 	}
 	g.started.Store(true)
 	g.lastActive.Store(time.Now())
-	go g.CheckOutbounds(g.ctx, false)
+	if g.screenListenerID == 0 {
+		g.screenListenerID = registerScreenListener(func(active bool) {
+			var triggerProbe bool
+			g.access.Lock()
+			if !g.closed.Load() {
+				if !active {
+					if g.ticker != nil {
+						g.ticker.Stop()
+					}
+				} else if g.pause == nil || !g.pause.IsPaused() {
+					if g.ticker != nil {
+						g.ticker.Reset(g.interval)
+					}
+					if g.pendingProbe.Swap(false) {
+						triggerProbe = true
+					}
+				}
+			}
+			g.access.Unlock()
+			if triggerProbe {
+				go g.CheckOutbounds(g.ctx, true)
+			}
+		})
+	}
+	if IsScreenInteractive() {
+		g.pendingProbe.Store(false)
+		runInitialProbe = true
+	} else {
+		g.pendingProbe.Store(true)
+	}
+	g.access.Unlock()
+	if runInitialProbe {
+		go g.CheckOutbounds(g.ctx, false)
+	}
 }
 
 func (g *URLTestGroup) Touch() {
@@ -341,6 +386,9 @@ func (g *URLTestGroup) Touch() {
 		return
 	}
 	ticker := time.NewTicker(g.interval)
+	if !IsScreenInteractive() {
+		ticker.Stop()
+	}
 	g.ticker = ticker
 	if g.pause != nil {
 		g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, nil)
@@ -350,8 +398,8 @@ func (g *URLTestGroup) Touch() {
 
 func (g *URLTestGroup) Close() error {
 	g.access.Lock()
-	defer g.access.Unlock()
 	if g.closed.Swap(true) {
+		g.access.Unlock()
 		return nil
 	}
 	if g.cancel != nil {
@@ -365,7 +413,11 @@ func (g *URLTestGroup) Close() error {
 		}
 		g.pauseCallback = nil
 	}
+	listenerID := g.screenListenerID
+	g.screenListenerID = 0
 	close(g.closeCh)
+	g.access.Unlock()
+	unregisterScreenListener(listenerID)
 	return nil
 }
 
@@ -414,7 +466,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 }
 
 func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeCh <-chan struct{}) {
-	if time.Since(g.lastActive.Load()) > g.interval {
+	if IsScreenInteractive() && (g.pause == nil || !g.pause.IsPaused()) && time.Since(g.lastActive.Load()) > g.interval {
 		g.lastActive.Store(time.Now())
 		g.CheckOutbounds(g.ctx, false)
 	}
@@ -437,6 +489,9 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeCh <-chan struct{}) {
 			g.access.Unlock()
 			return
 		}
+		if !IsScreenInteractive() || (g.pause != nil && g.pause.IsPaused()) {
+			continue
+		}
 		g.CheckOutbounds(g.ctx, false)
 	}
 }
@@ -456,6 +511,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	defer g.checking.Store(false)
 	result := urlTestOutbounds(ctx, g.ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
 	g.performUpdateCheck()
+	BumpGroupsRevision()
 	if g.history != nil {
 		g.history.NotifyUpdated()
 	}
@@ -487,6 +543,9 @@ func (g *URLTestGroup) performUpdateCheck() bool {
 	}
 	if updated {
 		g.interruptGroup.Interrupt(g.interruptExternalConnections)
+	}
+	if selected {
+		BumpGroupsRevision()
 	}
 	return selected
 }

@@ -86,7 +86,7 @@ func TestExportClashYAMLReferencesAndRules(t *testing.T) {
 			{Enabled: true, Ports: "80,443", Outbound: "block"},
 			{Enabled: true, RuleSets: "geosite-cn,geoip-cn", Outbound: "direct"},
 			{Enabled: true, Network: "udp", Outbound: "proxy"},
-			{Enabled: true, Domains: "a.invalid,b.invalid", Ports: "80,443", Packages: "example.test", Network: "tcp", Outbound: "direct"},
+			{Enabled: true, Domains: "a.invalid,b.invalid", Ports: "80,443", Packages: "example.test", ProcessNames: "example.test", Network: "tcp", Outbound: "direct"},
 			{Enabled: true, Domains: "c.invalid", Ports: "123,456", Outbound: "block"},
 			{Enabled: false, Domains: "disabled.invalid", Outbound: "direct"},
 		},

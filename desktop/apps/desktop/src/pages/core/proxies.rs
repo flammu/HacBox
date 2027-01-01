@@ -19,13 +19,72 @@ use hacbox_core_client::ProxyProfile;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     PrismSelectOption, ResolvedLocale, UiStrings, empty_state, flag_text_inline, hac_icon,
-    prism_pill_button, prism_popover_menu, prism_ring_spinner_paced, prism_select, prism_toolbar,
-    prism_top_scroll_fade_for, protocol_short_tag, search_pill, status_dot,
+    latency_colors, prism_pill_button, prism_popover_menu, prism_ring_spinner_paced, prism_select,
+    prism_toolbar, prism_top_scroll_fade_for, protocol_short_tag, search_pill, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, memo, row, text};
 
 use crate::app_state::{ChainEditorDraft, ConfirmDialogState, HacAppState, NodeEditorDraft};
 use crate::commands::AppCommand;
+
+pub(crate) fn locate_current_node(st: &mut HacAppState, policy: bool) {
+    if st
+        .settings
+        .outbound_mode
+        .trim()
+        .eq_ignore_ascii_case("DIRECT")
+    {
+        return;
+    }
+    st.close_popover();
+    if policy {
+        if !super::policy_groups::expand_observed_group(st) {
+            return;
+        }
+    } else {
+        let id = st.active_profile().map(|p| p.id);
+        if id.is_none() && !st.smart_active() {
+            return;
+        }
+        st.proxy_group_filter = st.active_outbound_group_id();
+        let hidden = if st.smart_active() {
+            !smart_visible(st, st.proxy_group_filter)
+        } else {
+            !compute_visible_nodes(st, st.proxy_group_filter)
+                .iter()
+                .any(|v| Some(v.0) == id)
+        };
+        if !effective_search_query(st).is_empty() && hidden {
+            st.proxy_search.clear();
+            st.proxy_search_edit.replace_text(String::new());
+        }
+    }
+    st.locate_pending = true;
+}
+
+pub(super) fn flashing(st: &HacAppState) -> Option<&str> {
+    st.locate_flash
+        .as_ref()
+        .filter(|(_, until)| *until > std::time::Instant::now())
+        .map(|(key, _)| key.as_str())
+}
+
+// Virtual cells outside the viewport have no layout key yet. Jump to the row
+// first, then let Rune center the target once the cell is mounted.
+pub(super) fn locate_row(page: El, viewport: &'static str, target: Option<(String, f32)>) -> El {
+    page.on_mount(move |st: &mut HacAppState, tx| {
+        if !st.locate_pending {
+            return;
+        }
+        st.locate_pending = false;
+        if let Some((key, y)) = &target {
+            tx.scroll_to_y(viewport, (*y - 48.).max(0.));
+            let duration = std::time::Duration::from_millis(1250);
+            st.locate_flash = Some((key.clone(), std::time::Instant::now() + duration));
+            tx.wake_after(duration);
+        }
+    })
+}
 
 fn effective_sort_mode(state: &HacAppState) -> &str {
     let raw = state
@@ -61,10 +120,95 @@ fn latency_sort_rank(ms: i64) -> (u8, i64) {
     }
 }
 
-/// Computes filtered & sorted `(profile_id, original_index)` pairs without cloning `ProxyProfile`s.
-fn compute_visible_nodes(state: &HacAppState, group_filter: i64) -> Vec<(i64, usize)> {
+fn effective_active_profile_id(state: &HacAppState) -> i64 {
+    if state.status.active_profile_id > 0 {
+        state.status.active_profile_id
+    } else {
+        state.settings.selected_profile_id
+    }
+}
+
+pub(super) fn disable_hide_timeout_nodes(st: &mut HacAppState) {
+    st.settings.hide_timeout_nodes = Some(false);
+    st.settings.extra.remove("hideTimeoutNodes");
+    st.dispatch(AppCommand::SaveSettings {
+        settings: Box::new(st.settings.clone()),
+        fields: vec!["hideTimeoutNodes".into()],
+        reload_if_running: false,
+    });
+}
+
+/// Compact subtle unhide banner shared by Node Mode and Policy Group Mode (zero middle dots).
+pub(super) fn hidden_timeout_banner(
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    banner_key: &'static str,
+    btn_key: &'static str,
+    hidden_count: usize,
+) -> El {
+    let t = &theme.tokens;
+    row()
+        .key(banner_key)
+        .w_full()
+        .px(14.0)
+        .py(6.0)
+        .radius(t.radii.block)
+        .continuous_corners()
+        .fill(t.block)
+        .border(1.0, t.card_border)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(hac_icon(HacGlyph::EyeOff, 14.0, t.text_muted, false))
+                .child(
+                    text(s.hidden_timed_out_count(hidden_count))
+                        .font(theme.ty.caption)
+                        .color(t.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .key(btn_key)
+                .role("button")
+                .label(s.show_nodes_action)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(26.0)
+                .px(12.0)
+                .center()
+                .radius(t.radii.pill)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .hover_fill(t.hover)
+                .press_fill(t.pressed)
+                .on_press(disable_hide_timeout_nodes)
+                .child(
+                    text(s.show_nodes_action)
+                        .font(theme.ty.caption_medium)
+                        .color(t.primary)
+                        .single_line(),
+                ),
+        )
+}
+
+/// Computes filtered & sorted `(profile_id, original_index)` pairs alongside the count of
+/// timed-out nodes hidden by `settings.hide_timeout_nodes`, without cloning `ProxyProfile`s.
+fn compute_visible_nodes_with_hidden(
+    state: &HacAppState,
+    group_filter: i64,
+) -> (Vec<(i64, usize)>, usize) {
     let query = effective_search_query(state).to_lowercase();
     let sort_mode = effective_sort_mode(state);
+    let hide_timeout = state.settings.hide_timeout_nodes.unwrap_or(false);
+    let active_id = effective_active_profile_id(state);
 
     let group_names: HashMap<i64, String> = if query.is_empty() {
         HashMap::new()
@@ -76,26 +220,32 @@ fn compute_visible_nodes(state: &HacAppState, group_filter: i64) -> Vec<(i64, us
             .collect()
     };
 
-    let mut matched: Vec<(i64, usize)> = state
-        .profiles
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            if group_filter > 0 && p.group_id != group_filter {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            p.name.to_lowercase().contains(&query)
+    let mut hidden_timeout_count = 0usize;
+    let mut matched: Vec<(i64, usize)> = Vec::new();
+    for (idx, p) in state.profiles.iter().enumerate() {
+        if group_filter > 0 && p.group_id != group_filter {
+            continue;
+        }
+        if !query.is_empty()
+            && !(p.name.to_lowercase().contains(&query)
                 || p.protocol.to_lowercase().contains(&query)
                 || p.config.server.to_lowercase().contains(&query)
                 || group_names
                     .get(&p.group_id)
-                    .is_some_and(|gn| gn.contains(&query))
-        })
-        .map(|(idx, p)| (p.id, idx))
-        .collect();
+                    .is_some_and(|gn| gn.contains(&query)))
+        {
+            continue;
+        }
+        if hide_timeout
+            && p.latency_ms == 0
+            && p.id != active_id
+            && !state.testing_profile_ids.contains(&p.id)
+        {
+            hidden_timeout_count += 1;
+            continue;
+        }
+        matched.push((p.id, idx));
+    }
 
     match sort_mode {
         "latency" => {
@@ -130,7 +280,11 @@ fn compute_visible_nodes(state: &HacAppState, group_filter: i64) -> Vec<(i64, us
         }
     }
 
-    matched
+    (matched, hidden_timeout_count)
+}
+
+fn compute_visible_nodes(state: &HacAppState, group_filter: i64) -> Vec<(i64, usize)> {
+    compute_visible_nodes_with_hidden(state, group_filter).0
 }
 
 fn find_profile(state: &HacAppState, id: i64, hint_idx: usize) -> Option<&ProxyProfile> {
@@ -234,7 +388,7 @@ fn build_node_card(
         .outbound_mode
         .trim()
         .eq_ignore_ascii_case("DIRECT");
-    let selected = !is_direct && pid == active_id;
+    let selected = !is_direct && !state.smart_active() && pid == active_id;
     let testing = state.testing_profile_ids.contains(&pid);
     let is_chain = profile.protocol.trim().eq_ignore_ascii_case("CHAIN");
     let display_name = {
@@ -246,7 +400,10 @@ fn build_node_card(
         }
     };
 
-    let fill = if selected {
+    let locating = selected && flashing(state) == Some(format!("node-select-{pid}").as_str());
+    let fill = if locating {
+        rune_kit::over(t.primary.alpha(0.27), t.card)
+    } else if selected {
         rune_kit::over(t.primary.alpha(0.11), t.card)
     } else {
         t.card
@@ -420,6 +577,11 @@ fn build_node_card(
     if is_direct {
         card = card.opacity(0.68);
     }
+    if locating {
+        card = card.on_mount(move |_st: &mut HacAppState, tx| {
+            tx.scroll_center_in("proxies-virtual-viewport", format!("node-select-{pid}"))
+        });
+    }
     card
 }
 
@@ -524,6 +686,156 @@ fn mount_open_node_menu(
     );
 }
 
+fn smart_visible(st: &HacAppState, gid: i64) -> bool {
+    let q = effective_search_query(st).to_lowercase();
+    st.settings.smart_mode.enabled
+        && !st.settings.policy_groups_enabled.unwrap_or(false)
+        && ("smart".contains(&q) || "智能".contains(&q) || "智慧".contains(&q))
+        && st.profiles.iter().any(|p| {
+            p.group_id == gid
+                && !p.protocol.eq_ignore_ascii_case("CUSTOM")
+                && !p.protocol.eq_ignore_ascii_case("SHADOWTLS")
+        })
+}
+
+fn smart_card(
+    st: &HacAppState,
+    gid: i64,
+    theme: &HacTheme,
+    s: &'static UiStrings,
+    w: f32,
+    h: f32,
+) -> El {
+    let t = &theme.tokens;
+    let cfg = &st.settings.smart_mode;
+    let is_direct = st
+        .settings
+        .outbound_mode
+        .trim()
+        .eq_ignore_ascii_case("DIRECT");
+    let selected = st.smart_active() && cfg.active_group_id == gid;
+    let tint = if selected { t.primary } else { t.text };
+    let bg = if selected {
+        rune_kit::over(
+            t.primary.alpha(if flashing(st) == Some("smart-select") {
+                0.27
+            } else {
+                0.11
+            }),
+            t.card,
+        )
+    } else {
+        t.card
+    };
+    let eff_group = cfg.effective_group_config(gid);
+    let summary = if selected && let Some((p, _)) = st.smart_target() {
+        p.name.clone()
+    } else {
+        match eff_group.strategy.as_str() {
+            "low_latency" => s.smart_latency,
+            "throughput" => s.smart_throughput,
+            "stability" => s.smart_stability,
+            "custom" => s.smart_custom,
+            _ => s.smart_balanced,
+        }
+        .to_owned()
+    };
+    let delay_ms = if selected {
+        st.smart_target().map(|(_, ms)| ms).filter(|&ms| ms > 0)
+    } else {
+        None
+    };
+    let more = el()
+        .key("smart-more")
+        .role("button")
+        .label(s.smart_adjust)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(24., 24.)
+        .radius(12.)
+        .hover_fill(t.hover)
+        .center()
+        .on_press(|st: &mut HacAppState| st.toggle_popover("smart-more"))
+        .child(hac_icon(HacGlyph::More, 14., t.text_muted, false));
+    let mut sub_row = row()
+        .key("smart-sub-row")
+        .w_full()
+        .min_h(20.0)
+        .center_y()
+        .justify_between()
+        .gap(8.)
+        .child(
+            flag_text_inline(theme, &summary, theme.ty.caption, t.text_muted, 15.0, 10.0).grow(1.),
+        );
+    if let Some(ms) = delay_ms {
+        let color = latency_colors(t, ms).0;
+        sub_row = sub_row.child(
+            el().key("smart-latency").py(2.0).child(
+                text(format!("{ms}ms"))
+                    .font(theme.ty.mono_sm)
+                    .color(color)
+                    .single_line(),
+            ),
+        );
+    }
+    let hit = col()
+        .key("smart-select")
+        .role("button")
+        .label(s.smart_mode_title)
+        .a11y_selected(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h_full()
+        .px(16.)
+        .py(12.)
+        .justify_between()
+        .radius(t.radii.node)
+        .continuous_corners()
+        .hover_fill(if selected { bg } else { t.hover })
+        .press_fill(if selected { bg } else { t.pressed })
+        .on_press(move |st: &mut HacAppState| {
+            st.close_popover();
+            if !st
+                .settings
+                .outbound_mode
+                .trim()
+                .eq_ignore_ascii_case("DIRECT")
+                && !selected
+            {
+                st.dispatch(AppCommand::SelectSmart(gid));
+            }
+        })
+        .child(
+            row()
+                .key("smart-top-row")
+                .w_full()
+                .min_h(24.0)
+                .center_y()
+                .gap(8.)
+                .child(hac_icon(HacGlyph::Bolt, 16., t.primary, false))
+                .child(
+                    text("Smart")
+                        .font(theme.ty.row_title_medium)
+                        .color(tint)
+                        .grow(1.),
+                )
+                .child(more),
+        )
+        .child(sub_row);
+    let mut card = el()
+        .size(w, h)
+        .radius(t.radii.node)
+        .continuous_corners()
+        .fill(bg)
+        .border(1., t.card_border)
+        .child(hit);
+    if is_direct {
+        card = card.opacity(0.68);
+    }
+    card
+}
+
 pub fn view_proxies(
     state: &HacAppState,
     theme: &HacTheme,
@@ -538,6 +850,42 @@ pub fn view_proxies(
     }
 
     let filter_gid = state.effective_proxy_group_id();
+    let smart = smart_visible(state, filter_gid);
+    let offset = usize::from(smart);
+    if smart && state.is_popover_open("smart-more") {
+        let mut items = vec![
+            PrismMenuItem::new("smart-settings", s.smart_adjust, |st: &mut HacAppState| {
+                st.open_smart_settings()
+            })
+            .glyph(HacGlyph::Tune),
+        ];
+        if state.smart_active()
+            && state.is_running()
+            && state.settings.smart_mode.active_group_id == filter_gid
+        {
+            items.push(
+                PrismMenuItem::new("smart-probe", s.smart_probe, |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::SmartAction { reset: false })
+                })
+                .glyph(HacGlyph::Bolt),
+            );
+            items.push(
+                PrismMenuItem::new("smart-reset", s.smart_reset, |st: &mut HacAppState| {
+                    st.dispatch(AppCommand::SmartAction { reset: true })
+                })
+                .glyph(HacGlyph::Reset),
+            );
+        }
+        prism_popover_menu(
+            theme,
+            "smart-more",
+            true,
+            Placement::BottomEnd,
+            items,
+            |st: &mut HacAppState| st.close_popover(),
+            layer,
+        );
+    }
     let active_outbound_gid = state.active_outbound_group_id();
 
     // Left toolbar: ONLY real subscription/local group pills (NO "全部" tab, NO numeric counts!)
@@ -616,11 +964,8 @@ pub fn view_proxies(
         .floor()
         .max(200.0);
     let cell_h: f32 = if cols == 1 { 98.0 } else { 82.0 };
-    let active_id = if state.status.active_profile_id > 0 {
-        state.status.active_profile_id
-    } else {
-        state.settings.selected_profile_id
-    };
+    let active_id = effective_active_profile_id(state);
+    let hide_timeout = state.settings.hide_timeout_nodes.unwrap_or(false);
     let is_direct = state
         .settings
         .outbound_mode
@@ -636,10 +981,17 @@ pub fn view_proxies(
         filter_gid.hash(&mut h);
         current_sort.hash(&mut h);
         search_raw.hash(&mut h);
+        hide_timeout.hash(&mut h);
         cols.hash(&mut h);
         cell_w.to_bits().hash(&mut h);
         cell_h.to_bits().hash(&mut h);
         active_id.hash(&mut h);
+        state.settings.smart_mode.hash(&mut h);
+        state.smart_active().hash(&mut h);
+        smart.hash(&mut h);
+        let smart_key = state.smart_target().map(|(p, ms)| (p.id, ms));
+        smart_key.hash(&mut h);
+        flashing(state).hash(&mut h);
         is_direct.hash(&mut h);
         is_gpu.hash(&mut h);
         theme.appearance.hash(&mut h);
@@ -684,33 +1036,57 @@ pub fn view_proxies(
         h.finish()
     };
 
-    let body = memo("proxies-node-grid-body", body_version, || {
-        let visible = compute_visible_nodes(state, filter_gid);
-        let visible_count = visible.len();
+    let body = memo("proxies-virtual-body", body_version, || {
+        let (visible, hidden_timeout_count) = compute_visible_nodes_with_hidden(state, filter_gid);
+        let visible_count = visible.len() + offset;
 
-        if visible_count == 0 {
-            empty_state(
-                theme,
-                s.no_nodes_yet,
-                s.no_nodes_hint,
-                Some(prism_pill_button(
+        if visible_count == 0 && hidden_timeout_count > 0 {
+            col().w_full().grow(1.0).child(
+                empty_state(
                     theme,
-                    "proxies-empty-add",
-                    s.add_import,
-                    Some(HacGlyph::Add),
-                    PrismButtonVariant::Primary,
-                    PrismButtonSize::Md,
-                    false,
-                    |st: &mut HacAppState| st.toggle_popover("titlebar-proxies-add-menu"),
-                )),
+                    s.hidden_timed_out_count(hidden_timeout_count),
+                    "",
+                    Some(prism_pill_button(
+                        theme,
+                        "proxies-empty-show-all",
+                        s.show_all_nodes,
+                        Some(HacGlyph::Eye),
+                        PrismButtonVariant::Primary,
+                        PrismButtonSize::Md,
+                        false,
+                        disable_hide_timeout_nodes,
+                    )),
+                )
+                .key("proxies-empty-hidden"),
             )
-            .key("proxies-empty")
+        } else if visible_count == 0 {
+            col().w_full().grow(1.0).child(
+                empty_state(
+                    theme,
+                    s.no_nodes_yet,
+                    s.no_nodes_hint,
+                    Some(prism_pill_button(
+                        theme,
+                        "proxies-empty-add",
+                        s.add_import,
+                        Some(HacGlyph::Add),
+                        PrismButtonVariant::Primary,
+                        PrismButtonSize::Md,
+                        false,
+                        |st: &mut HacAppState| st.toggle_popover("titlebar-proxies-add-menu"),
+                    )),
+                )
+                .key("proxies-empty"),
+            )
         } else {
             let mut key_hasher = std::collections::hash_map::DefaultHasher::new();
             filter_gid.hash(&mut key_hasher);
             current_sort.hash(&mut key_hasher);
+            hide_timeout.hash(&mut key_hasher);
             cols.hash(&mut key_hasher);
+
             visible_count.hash(&mut key_hasher);
+            offset.hash(&mut key_hasher);
             for &(id, _) in &visible {
                 id.hash(&mut key_hasher);
             }
@@ -721,7 +1097,7 @@ pub fn view_proxies(
             let build_rc = Rc::clone(&visible_rc);
             let theme_owned = theme.clone();
 
-            col()
+            let viewport = col()
                 .key("proxies-virtual-viewport")
                 .w_full()
                 .h(0.0)
@@ -744,11 +1120,26 @@ pub fn view_proxies(
                             visible_count,
                             (cell_w, cell_h),
                             move |_st: &HacAppState, i: usize| {
-                                let id = keys_rc.get(i).map(|&(pid, _)| pid).unwrap_or(i as i64);
+                                if i < offset {
+                                    return Cow::Borrowed("smart-card");
+                                }
+                                let Some(&(id, _)) = keys_rc.get(i - offset) else {
+                                    return Cow::Owned(format!("missing-node-{i}"));
+                                };
                                 Cow::Owned(format!("node-card-{id}"))
                             },
                             move |st: &HacAppState, i: usize| {
-                                let Some(&(pid, hint_idx)) = build_rc.get(i) else {
+                                if i < offset {
+                                    return smart_card(
+                                        st,
+                                        filter_gid,
+                                        &theme_owned,
+                                        s,
+                                        cell_w,
+                                        cell_h,
+                                    );
+                                }
+                                let Some(&(pid, hint_idx)) = build_rc.get(i - offset) else {
                                     return el().size(cell_w, cell_h);
                                 };
                                 let Some(profile) = find_profile(st, pid, hint_idx) else {
@@ -768,18 +1159,56 @@ pub fn view_proxies(
                             },
                         )
                         .virtual_rows_version(keys_version),
-                )
+                );
+
+            let mut container = col().w_full().h(0.0).grow(1.0).shrink().min_h(0.0).gap(8.0);
+            if hidden_timeout_count > 0 {
+                container = container.child(
+                    el().key("proxies-hidden-timeout-slot")
+                        .w_full()
+                        .shrink_by(0.0)
+                        .child(hidden_timeout_banner(
+                            theme,
+                            s,
+                            "proxies-hidden-timeout-banner",
+                            "proxies-unhide-timeout",
+                            hidden_timeout_count,
+                        )),
+                );
+            }
+            container.child(viewport)
         }
     });
 
-    col()
+    let page = col()
         .key("page-proxies")
         .w_full()
         .h_full()
         .min_h(0.0)
         .gap(10.0)
         .child(el().w_full().shrink_by(0.0).child(toolbar))
-        .child(body)
+        .child(body);
+    if !state.locate_pending {
+        return page;
+    }
+    let target = if state.smart_active() && smart {
+        Some(("smart-select".to_owned(), 0.))
+    } else {
+        compute_visible_nodes(state, filter_gid)
+            .iter()
+            .position(|v| v.0 == active_id)
+            .map(|index| {
+                (
+                    format!("node-select-{active_id}"),
+                    ((index + offset) / cols) as f32 * (cell_h + gap),
+                )
+            })
+    };
+    locate_row(
+        page.key("page-proxies-locate"),
+        "proxies-virtual-viewport",
+        target,
+    )
 }
 
 #[cfg(test)]
@@ -904,5 +1333,132 @@ mod tests {
             .to_png()
             .expect("PNG encode");
         assert!(pg_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn smart_card_uses_unified_latency_palette_flags_alignment_and_direct_dimming() {
+        use hacbox_core_client::{CoreState, ProxyGroup};
+
+        let (tx, _rx) = mpsc::channel();
+        let mut st = HacAppState::new(
+            CommandBus::new(tx),
+            LaunchOptions::default(),
+            "0.3.2".to_string(),
+            "/tmp/hacbox".to_string(),
+        );
+        st.platform = PlatformKind::Windows;
+        st.status.state = CoreState::Running;
+        st.settings.outbound_mode = "RULE".to_string();
+        st.settings.policy_groups_enabled = Some(false);
+        st.settings.selected_group_id = 1;
+        st.settings.smart_mode.enabled = true;
+        st.settings.smart_mode.active = true;
+        st.settings.smart_mode.active_group_id = 1;
+        st.proxy_group_filter = 1;
+        st.groups = vec![ProxyGroup {
+            id: 1,
+            name: "Alpha".to_string(),
+            ..Default::default()
+        }];
+        st.profiles = vec![ProxyProfile {
+            id: 101,
+            group_id: 1,
+            name: "🇭🇰 HK-VLESS-01".to_string(),
+            protocol: "VLESS".to_string(),
+            latency_ms: 200,
+            ..Default::default()
+        }];
+        st.set_runtime_groups(vec![OutboundGroupSnapshot {
+            tag: "proxy".to_string(),
+            group_type: "smart".to_string(),
+            selected: "node_101".to_string(),
+            resolved: "node_101".to_string(),
+            delay_ms: 200,
+            ..Default::default()
+        }]);
+
+        fn render(s: &HacAppState, cx: &mut Cx<HacAppState>) -> El {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+            let mut layer = Vec::new();
+            let ui = view_proxies(s, &theme, s.strings(), cx, &mut layer);
+            rune_kit::root(
+                col()
+                    .key("smart-card-test-root")
+                    .w_full()
+                    .h_full()
+                    .padding(16.0)
+                    .fill(theme.tokens.page)
+                    .child(ui),
+                layer,
+            )
+        }
+
+        let mut rt = Runtime::new(st, render, (1120.0, 720.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // Resolved node name rendered via `flag_text_inline` strips raw emoji into SVG + clean text.
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("HK-VLESS-01")),
+            "smart_card should split leading flag via flag_text_inline"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("🇭🇰 HK-VLESS-01")),
+            "smart_card must not render raw flag emoji string"
+        );
+
+        // 200ms uses unified latency_colors (<350 = green), matching sibling node card.
+        let theme = HacTheme::from_resolved(ResolvedAppearance::Light, PaletteId::Blue);
+        assert_eq!(latency_colors(&theme.tokens, 200).0, theme.tokens.green);
+        let smart_sub = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("smart-sub-row"))
+            .expect("smart-sub-row mounted");
+        let sibling_bottom = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bottom"))
+            .expect("sibling node bottom row mounted");
+        assert!(
+            (smart_sub.rect[1] + smart_sub.rect[3]
+                - (sibling_bottom.rect[1] + sibling_bottom.rect[3]))
+                .abs()
+                <= 1.5,
+            "smart_card sub_row bottom ({:?}) should align with sibling node card ({:?})",
+            smart_sub.rect,
+            sibling_bottom.rect
+        );
+
+        // Open smart-more popover -> all 3 items mounted cleanly.
+        let (mx, my) = rt.find("smart-more").expect("smart-more trigger");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.05);
+        assert!(rt.find("smart-settings").is_some());
+        assert!(rt.find("smart-probe").is_some());
+        assert!(rt.find("smart-reset").is_some());
+
+        // DIRECT mode dims smart_card cleanly without breaking pure-CPU rendering.
+        rt.update(|s, _| {
+            s.close_popover();
+            s.settings.outbound_mode = "DIRECT".to_string();
+        });
+        rt.frame(0.05);
+        assert!(rt.find("smart-select").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("smart-card"))
+        );
+        let png = rt
+            .capture_subtree_pixels("smart-card-test-root")
+            .expect("DIRECT smart_card passes CpuFirst::Only")
+            .to_png()
+            .expect("PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

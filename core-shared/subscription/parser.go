@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -79,10 +80,14 @@ type ParsedRule struct {
 	Domains            string `json:"domains,omitempty"`
 	DomainSuffixes     string `json:"domainSuffixes,omitempty"`
 	DomainKeywords     string `json:"domainKeywords,omitempty"`
+	SourceIpCidrs      string `json:"sourceIpCidrs,omitempty"`
+	Protocols          string `json:"protocols,omitempty"`
+	Invert             bool   `json:"invert,omitempty"`
 	DomainRegexes      string `json:"domainRegexes,omitempty"`
 	IpCidrs            string `json:"ipCidrs,omitempty"`
 	Ports              string `json:"ports,omitempty"`
 	Packages           string `json:"packages,omitempty"`
+	ProcessNames       string `json:"processNames,omitempty"`
 	ProcessPaths       string `json:"processPaths,omitempty"`
 	ProcessPathRegexes string `json:"processPathRegexes,omitempty"`
 	Network            string `json:"network,omitempty"`
@@ -100,19 +105,21 @@ type ParsedRuleAtom struct {
 
 // ParsedBundle is the full structured subscription representation shared between Android (libcore) and Desktop (core-daemon).
 type ParsedBundle struct {
-	Format                string              `json:"format"` // "clash_yaml" | "singbox_json"
-	Proxies               []ParsedProxy       `json:"proxies"`
-	ProxyProviders        []ProxyProviderSpec `json:"proxyProviders,omitempty"`
-	PolicyGroups          []ParsedPolicyGroup `json:"policyGroups,omitempty"`
-	RuleProviders         []RuleProviderSpec  `json:"ruleProviders,omitempty"`
-	Rules                 []ParsedRule        `json:"rules,omitempty"`
-	Hosts                 map[string][]string `json:"hosts,omitempty"`
-	FinalOutbound         string              `json:"finalOutbound,omitempty"`
-	Warnings              []string            `json:"warnings,omitempty"`
-	ProviderFetchFailures []string            `json:"providerFetchFailures,omitempty"`
-	ValidatedByCore       bool                `json:"validatedByCore,omitempty"`
-	DependencyError       string              `json:"dependencyError,omitempty"`
-	dnsCfg                ClashDNSConfig
+	Format                    string              `json:"format"` // "clash_yaml" | "singbox_json"
+	Proxies                   []ParsedProxy       `json:"proxies"`
+	ProxyProviders            []ProxyProviderSpec `json:"proxyProviders,omitempty"`
+	PolicyGroups              []ParsedPolicyGroup `json:"policyGroups,omitempty"`
+	RuleProviders             []RuleProviderSpec  `json:"ruleProviders,omitempty"`
+	Rules                     []ParsedRule        `json:"rules,omitempty"`
+	Hosts                     map[string][]string `json:"hosts,omitempty"`
+	FinalOutbound             string              `json:"finalOutbound,omitempty"`
+	Warnings                  []string            `json:"warnings,omitempty"`
+	ProviderFetchFailures     []string            `json:"providerFetchFailures,omitempty"`
+	ValidatedByCore           bool                `json:"validatedByCore,omitempty"`
+	DependencyError           string              `json:"dependencyError,omitempty"`
+	dnsCfg                    ClashDNSConfig
+	unmappedRuleSet           int
+	unsupportedRestrictedRule int // one-based native rule number, checked only for FULL_CONFIG
 }
 
 // HasFullConfig reports whether the parsed subscription actually carries policy groups, rules, hosts, or providers.
@@ -120,7 +127,9 @@ func (b *ParsedBundle) HasFullConfig() bool {
 	if b == nil {
 		return false
 	}
-	return len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0 || b.FinalOutbound != ""
+	// A document containing only an unsupported restrictive rule still
+	// needs full validation. Do not silently downgrade it to nodes-only.
+	return b.unsupportedRestrictedRule != 0 || len(b.PolicyGroups) > 0 || len(b.Rules) > 0 || len(b.Hosts) > 0 || len(b.ProxyProviders) > 0 || b.FinalOutbound != ""
 }
 
 // ErrNotFullConfig lets callers try a node list without hiding validation failures.
@@ -165,9 +174,49 @@ func (b *ParsedBundle) ValidateCompatibility() error {
 	return nil
 }
 
-// FetchAndMergeProxyProviders fetches remote HTTP proxy-providers best-effort and appends their nodes,
-// expanding `use:` lists inside PolicyGroups.
+// ProxyFunc is evaluated by net/http for every destination, including redirects.
+type ProxyFunc = func(*http.Request) (*url.URL, error)
+
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func MixedProxy(port int) ProxyFunc {
+	if port <= 0 {
+		return nil
+	}
+	return http.ProxyURL(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
+}
+
+// NewHTTPTransport keeps DNS and connection timeouts consistent across the
+// subscription and its proxy providers. net.Dialer races address families.
+func NewHTTPTransport(proxy ProxyFunc) *http.Transport {
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		Proxy:                 proxy,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+	}
+}
+
 func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, proxyPort int, userAgent string) {
+	FetchProviders(ctx, bundle, MixedProxy(proxyPort), userAgent)
+}
+
+// FetchProviders merges remote nodes in declaration order and expands group references.
+func FetchProviders(ctx context.Context, bundle *ParsedBundle, proxy ProxyFunc, userAgent string) {
 	if bundle == nil || len(bundle.ProxyProviders) == 0 {
 		return
 	}
@@ -175,16 +224,8 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	// across batches so later providers still get an attempt.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	tr := &http.Transport{}
-	if proxyPort > 0 {
-		if pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
-			tr.Proxy = http.ProxyURL(pu)
-		}
-	}
-	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
-	directClient := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 12 * time.Second}
+	client := &http.Client{Transport: NewHTTPTransport(proxy)}
 	defer client.CloseIdleConnections()
-	defer directClient.CloseIdleConnections()
 	if strings.TrimSpace(userAgent) == "" {
 		userAgent = "HacBox/0.2.5 (Prefer ClashMeta Format; clash-verge; mihomo)"
 	}
@@ -196,17 +237,13 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	fetchBody := func(c *http.Client, spec ProxyProviderSpec) (body []byte, statusCode int, isReadErr bool, retryable bool, err error) {
 		budget := 10 * time.Second
 		if deadline, ok := ctx.Deadline(); ok {
-			tries := 1
-			if proxyPort > 0 && c == client {
-				tries = 2
-			}
-			budget = min(budget, time.Until(deadline)/time.Duration(max(1, batches*tries)))
+			budget = min(budget, time.Until(deadline)/time.Duration(batches))
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.URL, nil)
 		if err != nil {
-			return nil, 0, false, false, err
+			return nil, 0, false, false, errors.New("invalid provider URL")
 		}
 		req.Header.Set("User-Agent", userAgent)
 		for k, v := range spec.Headers {
@@ -214,6 +251,9 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		}
 		resp, err := c.Do(req)
 		if err != nil {
+			if e, ok := err.(*url.Error); ok {
+				err = e.Err
+			}
 			return nil, 0, false, true, err
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -245,12 +285,18 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		err     error
 	}
 	fetch := func(spec ProxyProviderSpec) result {
-		if _, err := url.ParseRequestURI(spec.URL); err != nil {
+		target, err := url.ParseRequestURI(spec.URL)
+		if err != nil {
 			return result{err: errors.New("invalid provider URL")}
 		}
 		body, status, readErr, retry, err := fetchBody(client, spec)
-		if retry && proxyPort > 0 && ctx.Err() == nil {
-			body, status, readErr, _, err = fetchBody(directClient, spec)
+		// A local converter can still be reached if the mixed listener refuses
+		// it. Never replay a remote provider URL or its headers outside the proxy.
+		host := target.Hostname()
+		if retry && proxy != nil && ctx.Err() == nil && IsLoopbackHost(host) {
+			local := &http.Client{Transport: NewHTTPTransport(nil), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			defer local.CloseIdleConnections()
+			body, status, readErr, _, err = fetchBody(local, spec)
 		}
 		return result{body, status, readErr, err}
 	}
@@ -506,7 +552,7 @@ func resolveBundleDetours(bundle *ParsedBundle, invalid map[int]bool) error {
 		p.DialerProxyIndex = nil
 		if p.unresolved {
 			if invalid == nil {
-				return fmt.Errorf("unresolved cached detour for %q", p.Name)
+				return fmt.Errorf("unresolved detour for %q", p.Name)
 			}
 			invalid[i] = true
 			continue
@@ -1416,7 +1462,7 @@ func MapBuiltinRuleSetTag(kind, val string) string {
 		case "cn":
 			return "geoip-cn"
 		case "private", "lan":
-			return "geosite-private"
+			return "geoip-private"
 		}
 	case "GEOSITE":
 		if strings.HasPrefix(v, "geoip-") {
@@ -1604,16 +1650,47 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			bundle.Rules = append(bundle.Rules, rules...)
 			atoms = atoms[:0]
 		}
-		for _, item := range rl {
+		var omitted, next, unmapped int
+		for index, item := range rl {
 			line := strVal(item)
 			if rule, ok := parseCombinedRule(line); ok {
+				rule.ProcessNames = rule.Packages
 				flush()
 				bundle.Rules = append(bundle.Rules, rule)
 				continue
 			}
 			atom, ok := ParseMihomoRuleLine(line)
 			if !ok {
+				if strings.TrimSpace(line) != "" {
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped invalid Clash rule #%d", index+1))
+				}
 				continue
+			}
+			// Missing external datasets are advisory. A later scoped CN route
+			// is not a catch-all. Keep the stronger check for unknown predicates.
+			supported, external := true, false
+			switch atom.Kind {
+			case "GEOIP", "GEOSITE":
+				external = MapBuiltinRuleSetTag(atom.Kind, atom.Value) == ""
+			case "RULE-SET":
+				external = MapBuiltinRuleSetTag("GEOSITE", atom.Value) == ""
+			case "IP-ASN":
+				external = true
+			case "NETWORK":
+				supported = strings.EqualFold(atom.Value, "TCP") || strings.EqualFold(atom.Value, "UDP")
+			case "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX":
+				_, err := regexp.Compile(atom.Value)
+				supported = err == nil
+			case "SRC-IP-CIDR", "SRC-IP-CIDR6", "MATCH", "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6", "DST-PORT", "PROCESS-NAME", "PROCESS-PATH":
+			default:
+				supported = false
+			}
+			if external && unmapped == 0 && !isBuiltinDetourTarget(atom.Outbound) {
+				unmapped = index + 1
+			}
+			if !supported && omitted == 0 && !isBuiltinDetourTarget(atom.Outbound) {
+				flush()
+				omitted, next = index+1, len(bundle.Rules)
 			}
 			if atom.Kind == "MATCH" {
 				bundle.FinalOutbound = atom.Outbound
@@ -1622,6 +1699,10 @@ func parseClashYAML(content string) (*ParsedBundle, bool) {
 			atoms = append(atoms, atom)
 		}
 		flush()
+		if omitted != 0 && mayRouteDirect(bundle, next, false) {
+			bundle.unsupportedRestrictedRule = omitted
+		}
+		bundle.unmappedRuleSet = unmapped
 	}
 
 	// 6. Static hosts
@@ -1656,6 +1737,7 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		domainKeywords     []string
 		domainRegexes      []string
 		ipCidrs            []string
+		sourceIpCidrs      []string
 		ports              []string
 		packages           []string
 		processPaths       []string
@@ -1706,6 +1788,9 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		case "IP-CIDR", "IP-CIDR6":
 			a := getForDim(at.Outbound, "ip", "")
 			a.ipCidrs = append(a.ipCidrs, at.Value)
+		case "SRC-IP-CIDR", "SRC-IP-CIDR6":
+			a := getForDim(at.Outbound, "src_ip", "")
+			a.sourceIpCidrs = append(a.sourceIpCidrs, at.Value)
 		case "DST-PORT":
 			a := getForDim(at.Outbound, "port", "")
 			a.ports = append(a.ports, at.Value)
@@ -1741,7 +1826,11 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 			}
 		case "GEOIP", "GEOSITE":
 			if tag := MapBuiltinRuleSetTag(at.Kind, at.Value); tag != "" {
-				a := getForDim(at.Outbound, "rs", "")
+				dim := "rs"
+				if tag == "geoip-private" {
+					dim = "private"
+				}
+				a := getForDim(at.Outbound, dim, "")
 				if !containsStr(a.ruleSets, tag) {
 					a.ruleSets = append(a.ruleSets, tag)
 				}
@@ -1779,12 +1868,14 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 			Domains:            strings.Join(uniqueStrings(a.domains), ","),
 			DomainSuffixes:     strings.Join(uniqueStrings(a.domainSuffixes), ","),
 			DomainKeywords:     strings.Join(uniqueStrings(a.domainKeywords), ","),
-			DomainRegexes:      strings.Join(uniqueStrings(a.domainRegexes), ","),
+			DomainRegexes:      nativeExpressions(uniqueStrings(a.domainRegexes)),
 			IpCidrs:            strings.Join(uniqueStrings(a.ipCidrs), ","),
+			SourceIpCidrs:      strings.Join(uniqueStrings(a.sourceIpCidrs), ","),
 			Ports:              strings.Join(uniqueStrings(a.ports), ","),
 			Packages:           strings.Join(uniqueStrings(a.packages), ","),
+			ProcessNames:       strings.Join(uniqueStrings(a.packages), ","),
 			ProcessPaths:       strings.Join(uniqueStrings(a.processPaths), ","),
-			ProcessPathRegexes: strings.Join(uniqueStrings(a.processPathRegexes), ","),
+			ProcessPathRegexes: nativeExpressions(uniqueStrings(a.processPathRegexes)),
 			Network:            a.network,
 			RuleSets:           strings.Join(uniqueStrings(a.ruleSets), ","),
 			Outbound:           a.outbound,
@@ -1802,6 +1893,89 @@ func compactMihomoRuleAtoms(atoms []ParsedRuleAtom, warnings []string) ([]Parsed
 		warnings = append(warnings, fmt.Sprintf("skipped %d unmapped Mihomo rule types/sets without local .srs (%s)", len(unsupported), strings.Join(names, ", ")))
 	}
 	return out, warnings
+}
+
+// Regex lists use newlines. Group imported expressions containing legacy
+// delimiters so older comma/semicolon lists remain unambiguous at runtime.
+func nativeExpressions(value any) string {
+	expressions := anyToStringSlice(value)
+	for i, expr := range expressions {
+		if strings.ContainsAny(expr, ",;") {
+			expressions[i] = "(?:" + expr + ")"
+		}
+	}
+	return strings.Join(expressions, "\n")
+}
+
+func onlyRouteCondition(rule map[string]any, condition string) bool {
+	for key := range rule {
+		switch key {
+		case "type", "action", "outbound", condition:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// Unknown predicates need all reachable targets checked. For external data
+// sets, follow the default choice through nested selectors, without treating
+// a manual DIRECT option as an unconditional direct route.
+func mayRouteDirect(bundle *ParsedBundle, next int, defaultOnly bool) bool {
+	groups := make(map[string][]string)
+	tags := make(map[string]bool)
+	nodes := make(map[string]int64)
+	for _, group := range bundle.PolicyGroups {
+		tags[group.Tag] = true
+	}
+	if defaultOnly {
+		for i, proxy := range bundle.Proxies {
+			if !strings.EqualFold(proxy.Config.Protocol, "custom") {
+				nodes[proxy.Name] = int64(i + 1)
+			}
+		}
+	}
+	for _, group := range bundle.PolicyGroups {
+		members := group.Members
+		// Expanded providers bind by index, even for a proxy named DIRECT.
+		members = members[:max(0, len(members)-len(group.ProviderMemberIndices))]
+		if defaultOnly && group.Type == "selector" {
+			// The compiler skips unresolved names. Follow the first usable choice.
+			for len(members) > 0 && NormalizeTargetRef(members[0], tags, nodes) == "proxy" {
+				members = members[1:]
+			}
+			if len(members) > 0 {
+				members = members[:1]
+			}
+		}
+		groups[group.Tag] = members
+	}
+	final := bundle.FinalOutbound
+	if final == "" {
+		// Compilation prefers a named FINAL/MATCH selector over the first group.
+		policies := make([]topology.PolicyGroupInput, len(bundle.PolicyGroups))
+		for i, group := range bundle.PolicyGroups {
+			policies[i].Tag = group.Tag
+		}
+		final = topology.DefaultFinalTag(policies)
+	}
+	pending := []string{final}
+	for _, rule := range bundle.Rules[next:] {
+		pending = append(pending, rule.Outbound)
+	}
+	for len(pending) > 0 {
+		tag := pending[0]
+		pending = pending[1:]
+		if isBuiltinDetourTarget(tag) {
+			return true
+		}
+		if !tags[tag] {
+			tag = strings.TrimPrefix(tag, "pg:")
+		}
+		pending = append(pending, groups[tag]...)
+		delete(groups, tag)
+	}
+	return false
 }
 
 func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
@@ -1868,6 +2042,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 	}
 
 	aliases := make(map[string]string)
+	dnsOutbounds := make(map[string]bool)
 	for _, item := range outbounds {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -1882,6 +2057,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 			}
 			continue
 		case "dns":
+			dnsOutbounds[tag] = true
 			continue
 		case "selector", "urltest", "fallback":
 			if tag == "" {
@@ -1911,6 +2087,7 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 	}
 
+	var omittedRule, nextRoute int
 	if route, ok := root["route"].(map[string]any); ok {
 		bundle.FinalOutbound = strings.TrimSpace(strVal(route["final"]))
 		if rules, ok := route["rules"].([]any); ok {
@@ -1930,6 +2107,34 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 				if ob == "" {
 					continue
 				}
+				// HacBox intercepts DNS itself. A legacy DNS outbound is never a proxy target.
+				if action == "" || action == "route" {
+					mode := strings.ToLower(strVal(rm["clash_mode"]))
+					modeSwitch := (mode == "global" || mode == "direct") && onlyRouteCondition(rm, "clash_mode")
+					if modeSwitch || dnsOutbounds[ob] {
+						continue
+					}
+				}
+				// Keep native list semantics. Never silently discard a qualifier
+				// and turn a scoped exception into a general route.
+				unsupported := rm["package_name"] != nil && (rm["process_name"] != nil || rm["process_path"] != nil || rm["process_path_regex"] != nil)
+				for key := range rm {
+					switch key {
+					case "type", "action", "outbound", "method", "no_drop", "domain", "domain_suffix", "domain_keyword", "domain_regex", "source_ip_cidr", "ip_cidr", "invert", "port", "port_range", "package_name", "process_name", "process_path", "process_path_regex", "network", "protocol", "rule_set":
+					default:
+						unsupported = true
+					}
+				}
+				if unsupported || (action != "" && action != "route" && action != "reject") {
+					// Omitting a direct exception narrows it. Omitting a reject or
+					// proxy rule can instead expose the flow to a later direct route.
+					if omittedRule == 0 && !isBuiltinDetourTarget(cmp.Or(aliases[ob], ob)) {
+						omittedRule, nextRoute = i+1, len(bundle.Rules)
+					}
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped unsupported route rule #%d", i+1))
+					continue
+				}
+				invert, _ := rm["invert"].(bool)
 				portVals := append(anyToStringSlice(rm["port"]), anyToStringSlice(rm["port_range"])...)
 				pr := ParsedRule{
 					Name:               fmt.Sprintf("%s #%d", ob, i+1),
@@ -1937,18 +2142,22 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 					Domains:            strings.Join(anyToStringSlice(rm["domain"]), ","),
 					DomainSuffixes:     strings.Join(anyToStringSlice(rm["domain_suffix"]), ","),
 					DomainKeywords:     strings.Join(anyToStringSlice(rm["domain_keyword"]), ","),
-					DomainRegexes:      strings.Join(anyToStringSlice(rm["domain_regex"]), ","),
+					DomainRegexes:      nativeExpressions(rm["domain_regex"]),
+					SourceIpCidrs:      strings.Join(anyToStringSlice(rm["source_ip_cidr"]), ","),
+					Protocols:          strings.Join(anyToStringSlice(rm["protocol"]), ","),
+					Invert:             invert,
 					IpCidrs:            strings.Join(anyToStringSlice(rm["ip_cidr"]), ","),
 					Ports:              strings.Join(portVals, ","),
-					Packages:           strings.Join(append(anyToStringSlice(rm["package_name"]), anyToStringSlice(rm["process_name"])...), ","),
+					Packages:           strings.Join(anyToStringSlice(rm["package_name"]), ","),
+					ProcessNames:       strings.Join(anyToStringSlice(rm["process_name"]), ","),
 					ProcessPaths:       strings.Join(anyToStringSlice(rm["process_path"]), ","),
-					ProcessPathRegexes: strings.Join(anyToStringSlice(rm["process_path_regex"]), ","),
-					Network:            strings.ToLower(strVal(rm["network"])),
+					ProcessPathRegexes: nativeExpressions(rm["process_path_regex"]),
+					Network:            strings.ToLower(strings.Join(anyToStringSlice(rm["network"]), ",")),
 					RuleSets:           strings.Join(anyToStringSlice(rm["rule_set"]), ","),
 					Outbound:           ob,
 				}
 				if pr.Domains == "" && pr.DomainSuffixes == "" && pr.DomainKeywords == "" && pr.DomainRegexes == "" &&
-					pr.IpCidrs == "" && pr.Ports == "" && pr.Packages == "" && pr.ProcessPaths == "" && pr.ProcessPathRegexes == "" &&
+					pr.Protocols == "" && pr.SourceIpCidrs == "" && pr.IpCidrs == "" && pr.Ports == "" && pr.Packages == "" && pr.ProcessNames == "" && pr.ProcessPaths == "" && pr.ProcessPathRegexes == "" &&
 					pr.RuleSets == "" && pr.Network == "" {
 					continue
 				}
@@ -1966,7 +2175,12 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 		}
 		resolve(&bundle.FinalOutbound)
 		for i := range bundle.Proxies {
-			resolve(&bundle.Proxies[i].DialerProxyName)
+			node := &bundle.Proxies[i]
+			resolve(&node.DialerProxyName)
+			// A named direct outbound cannot supply an omitted destination.
+			if node.Config.Server == "" && isBuiltinDetourTarget(node.DialerProxyName) {
+				node.unresolved = true
+			}
 		}
 		for i := range bundle.Rules {
 			resolve(&bundle.Rules[i].Outbound)
@@ -1976,6 +2190,12 @@ func parseSingBoxJSON(content string) (*ParsedBundle, bool) {
 				resolve(&pg.Members[i])
 			}
 		}
+	}
+	// Without a remaining route, final or selector, ResolveRouting falls
+	// back to the user's local policy, which may be direct.
+	if omittedRule != 0 && (len(bundle.Rules) == 0 && bundle.FinalOutbound == "" && len(bundle.PolicyGroups) == 0 ||
+		mayRouteDirect(bundle, nextRoute, false)) {
+		bundle.unsupportedRestrictedRule = omittedRule
 	}
 	if dnsObj, ok := root["dns"].(map[string]any); ok {
 		if servers, ok := dnsObj["servers"].([]any); ok {
@@ -2586,6 +2806,23 @@ func parseSingBoxOpenVPNEndpoint(ep map[string]any) (ParsedProxy, bool) {
 	}, true
 }
 
+// A stream dialer such as ShadowTLS supplies the connection itself. Only
+// accept an omitted address pair, never a bad explicit port or a direct dial.
+// The document resolver must still validate the dependency before insertion.
+func OmittedDetourAddress(ob map[string]any) bool {
+	target := strings.TrimSpace(strVal(ob["detour"]))
+	_, host := ob["server"]
+	_, port := ob["server_port"]
+	if host || port || target == "" || isBuiltinDetourTarget(target) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(strVal(ob["type"]))) {
+	case "shadowsocks", "vmess", "vless", "trojan", "socks", "http", "anytls", "shadowtls":
+		return true
+	}
+	return false
+}
+
 func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	t := strings.ToLower(strings.TrimSpace(strVal(ob["type"])))
 	server := strings.TrimSpace(strVal(ob["server"]))
@@ -2600,7 +2837,7 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 	if port <= 0 && t == "mieru" {
 		port = parseFirstPort(strVal(ob["port_range"]))
 	}
-	if server == "" || port <= 0 {
+	if (server == "" || port <= 0) && !OmittedDetourAddress(ob) {
 		if t == "ssh" && server != "" {
 			port = 22
 		} else if t == "masque" && server != "" {
@@ -2609,7 +2846,13 @@ func parseSingBoxOutboundMap(ob map[string]any) (ParsedProxy, bool) {
 			return ParsedProxy{}, false
 		}
 	}
-	tag := firstNonEmpty(strVal(ob["tag"]), fmt.Sprintf("%s %s:%d", strings.ToUpper(t), server, port))
+	tag := strings.TrimSpace(strVal(ob["tag"]))
+	if tag == "" {
+		tag = strings.ToUpper(t)
+		if server != "" {
+			tag += fmt.Sprintf(" %s:%d", server, port)
+		}
+	}
 	cfg := topology.ProxyConfig{
 		Server:            server,
 		ServerPort:        port,
@@ -3565,6 +3808,9 @@ func anyToStringSlice(v any) []string {
 	switch x := v.(type) {
 	case nil:
 		return nil
+	case int, int64, float64:
+		// A sing-box listable port may also be a single JSON number.
+		return []string{strVal(x)}
 	case string:
 		if s := strings.TrimSpace(x); s != "" {
 			return []string{s}

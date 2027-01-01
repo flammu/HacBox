@@ -55,7 +55,7 @@ func (m *linuxMatcher) indexExecutables(epoch uint32) (map[executableID]struct{}
 		if (st.Nlink > 1 && !m.names[filepath.Base(path)]) || (st.Dev == self.Dev && st.Ino == self.Ino) {
 			return
 		}
-		dev := unix.Major(st.Dev)<<20 | unix.Minor(st.Dev)
+		dev := executableDevice(path, filepath.Dir(path), &st)
 		id := executableID{Inode: st.Ino, Device: dev, Epoch: epoch}
 		// Longer names use procfs. A truncated name must never grant access.
 		name := filepath.Base(path)

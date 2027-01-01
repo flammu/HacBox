@@ -190,6 +190,36 @@ impl TraySnapshot {
         }
         self.quick_nodes = quick;
 
+        let smart = &snap.settings.smart_mode;
+        if smart.enabled
+            && smart.active
+            && smart.active_group_id == active_sub_id
+            && !snap.settings.policy_groups_enabled.unwrap_or(false)
+            && !snap
+                .settings
+                .outbound_mode
+                .trim()
+                .eq_ignore_ascii_case("DIRECT")
+        {
+            self.active_profile_id = 0;
+            self.active_profile_name = snap
+                .runtime_groups
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|g| self.connected && g.group_type == "smart" && g.tag == "proxy")
+                .and_then(|g| {
+                    let id = g.resolved.strip_prefix("node_")?.parse::<i64>().ok()?;
+                    let p = snap.profiles.iter().find(|p| p.id == id)?;
+                    Some(if g.delay_ms > 0 {
+                        format!("Smart {} ({} ms)", p.name, g.delay_ms)
+                    } else {
+                        format!("Smart {}", p.name)
+                    })
+                })
+                .unwrap_or_else(|| "Smart".into());
+            return;
+        }
         let resolved_builtin = active_group.and_then(|pg| {
             let raw = if !pg.resolved.trim().is_empty() {
                 pg.resolved.trim()
@@ -728,6 +758,44 @@ mod tests {
                 !isolated
             );
         }
+    }
+
+    #[test]
+    fn smart_tray_tracks_the_runtime_primary_without_a_synthetic_profile() {
+        use hacbox_core_client::{OutboundGroupSnapshot, ProxyProfile};
+        let mut snap = StateSnapshot::default();
+        snap.status.state = CoreState::Running;
+        snap.settings.outbound_mode = "RULE".into();
+        snap.settings.policy_groups_enabled = Some(false);
+        snap.settings.selected_profile_id = 1;
+        snap.settings.smart_mode.enabled = true;
+        snap.settings.smart_mode.active = true;
+        snap.settings.smart_mode.active_group_id = 42;
+        snap.profiles = (1..=2)
+            .map(|id| ProxyProfile {
+                id,
+                group_id: 42,
+                name: format!("Exit {id}"),
+                ..Default::default()
+            })
+            .collect();
+        let mut tray = TraySnapshot::default();
+        for id in [2, 1] {
+            snap.runtime_groups = Some(vec![OutboundGroupSnapshot {
+                tag: "proxy".into(),
+                group_type: "smart".into(),
+                resolved: format!("node_{id}"),
+                delay_ms: 23,
+                ..Default::default()
+            }]);
+            tray.apply_core_snapshot(&snap);
+            assert_eq!(tray.active_profile_name, format!("Smart Exit {id} (23 ms)"));
+            assert_eq!(tray.quick_nodes.len(), 2);
+            assert_eq!(snap.settings.selected_profile_id, 1);
+        }
+        snap.status.state = CoreState::Stopped;
+        tray.apply_core_snapshot(&snap);
+        assert_eq!(tray.active_profile_name, "Smart");
     }
 
     #[test]

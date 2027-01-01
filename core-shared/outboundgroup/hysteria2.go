@@ -222,8 +222,13 @@ func (r *hy2Resolver) Lookup(ctx context.Context, domain string, options adapter
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.pending != attempt || h.netGen != attemptNetGen || ctx.Err() != nil {
+	if h.netGen != attemptNetGen || ctx.Err() != nil || h.closed {
 		return nil, context.Canceled
+	}
+	// A concurrent stream can finish the handshake while this lookup is in flight.
+	// Discard its stale answer and let openHy2 rejoin the current session.
+	if h.pending != attempt {
+		return nil, errHy2NeedRace
 	}
 	if len(addresses) < 2 || options.Strategy == C.DomainStrategyIPv4Only || options.Strategy == C.DomainStrategyIPv6Only {
 		return addresses, nil

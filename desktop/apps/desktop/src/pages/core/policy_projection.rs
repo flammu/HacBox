@@ -119,6 +119,8 @@ impl Scope {
     pub(super) fn version(self, state: &HacAppState) -> u64 {
         let mut h = DefaultHasher::new();
         self.hash(&mut h);
+        let hide_timeout = state.settings.hide_timeout_nodes.unwrap_or(false);
+        hide_timeout.hash(&mut h);
         for (idx, pg) in state
             .policy_groups
             .iter()
@@ -135,14 +137,30 @@ impl Scope {
             pg.source_group_ids.hash(&mut h);
             pg.include_regex.hash(&mut h);
             pg.exclude_regex.hash(&mut h);
+            if hide_timeout {
+                pg.selected.hash(&mut h);
+            }
         }
         state.runtime_groups.versions().0.hash(&mut h);
+        if hide_timeout {
+            state.runtime_groups.hash_display(&mut h);
+            state.testing_profile_ids.len().hash(&mut h);
+            let testing_mix = state.testing_profile_ids.iter().fold(0u64, |sum, pid| {
+                let mut part = DefaultHasher::new();
+                pid.hash(&mut part);
+                sum.wrapping_add(part.finish())
+            });
+            testing_mix.hash(&mut h);
+        }
         for p in &state.profiles {
             p.id.hash(&mut h);
             p.group_id.hash(&mut h);
             p.order_index.hash(&mut h);
             p.name.hash(&mut h);
             protocol(p).hash(&mut h);
+            if hide_timeout {
+                p.latency_ms.hash(&mut h);
+            }
             if self.origin > 0 {
                 source_name(p).hash(&mut h);
             }
@@ -187,6 +205,8 @@ pub(super) struct Section {
     runtime: Option<usize>,
     // A node shared across several groups retains a single canonical tag.
     offline: Vec<Rc<str>>,
+    visible_indices: Option<Vec<usize>>,
+    pub hidden_timeout_count: usize,
 }
 
 impl Section {
@@ -203,15 +223,23 @@ impl Section {
     }
 
     pub fn count(&self, state: &HacAppState) -> usize {
-        self.runtime(state)
-            .map_or(self.offline.len(), |g| g.all.len())
+        if let Some(ref visible) = self.visible_indices {
+            visible.len()
+        } else {
+            self.runtime(state)
+                .map_or(self.offline.len(), |g| g.all.len())
+        }
     }
 
     pub fn member<'a>(&'a self, state: &'a HacAppState, index: usize) -> Option<&'a str> {
+        let raw_idx = match self.visible_indices {
+            Some(ref visible) => *visible.get(index)?,
+            None => index,
+        };
         if let Some(rt) = self.runtime(state) {
-            rt.all.get(index).map(String::as_str)
+            rt.all.get(raw_idx).map(String::as_str)
         } else {
-            self.offline.get(index).map(AsRef::as_ref)
+            self.offline.get(raw_idx).map(AsRef::as_ref)
         }
     }
 }
@@ -220,8 +248,98 @@ pub(super) struct Projection {
     pub origin: i64,
     pub sections: Vec<Section>,
     pub tags: HashSet<String>,
+    pub total_hidden_timeout: usize,
     profiles_by_id: HashMap<i64, usize>,
     profiles_by_name: HashMap<String, Option<usize>>,
+}
+
+fn member_is_selected(selected: &str, member: &str, profile: Option<&ProxyProfile>) -> bool {
+    let sel = selected.trim();
+    if sel.is_empty() {
+        return false;
+    }
+    if group_ref(sel) == member
+        || node_id(sel).is_some_and(|id| node_id(member) == Some(id))
+        || (matches!(member, "direct" | "block") && sel.eq_ignore_ascii_case(member))
+    {
+        return true;
+    }
+    profile.is_some_and(|p| node_id(sel) == Some(p.id) || sel == p.name)
+}
+
+fn hidden_timeout_profile_id(
+    state: &HacAppState,
+    projection: &Projection,
+    rt: Option<&OutboundGroupSnapshot>,
+    selected: &str,
+    member: &str,
+) -> Option<i64> {
+    if member.eq_ignore_ascii_case("DIRECT")
+        || member.eq_ignore_ascii_case("BLOCK")
+        || member.eq_ignore_ascii_case("REJECT")
+        || projection.tags.contains(group_ref(member))
+    {
+        return None;
+    }
+    let profile = projection.profile(state, member)?;
+    if state.testing_profile_ids.contains(&profile.id)
+        || member_is_selected(selected, member, Some(profile))
+    {
+        return None;
+    }
+    let effective_delay = state
+        .runtime_groups
+        .latest(member)
+        .or_else(|| rt.and_then(|r| r.delays.as_ref()?.get(member)).copied())
+        .unwrap_or(profile.latency_ms);
+    (effective_delay == 0).then_some(profile.id)
+}
+
+fn filter_section_timeouts(
+    state: &HacAppState,
+    projection: &Projection,
+    cfg: Option<&PolicyGroup>,
+    rt: Option<&OutboundGroupSnapshot>,
+    offline: &[Rc<str>],
+    hidden_profile_ids: &mut HashSet<i64>,
+) -> (Option<Vec<usize>>, usize) {
+    let selected = rt
+        .map(|r| r.selected.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg.map(|g| g.selected.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            rt.map(|r| r.resolved.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    let total = rt.map_or(offline.len(), |r| r.all.len());
+    let mut visible = Vec::with_capacity(total);
+    let mut hidden_count = 0usize;
+    let mut push_member = |raw_idx: usize, member: &str| {
+        if let Some(pid) = hidden_timeout_profile_id(state, projection, rt, selected, member) {
+            hidden_count += 1;
+            hidden_profile_ids.insert(pid);
+        } else {
+            visible.push(raw_idx);
+        }
+    };
+    if let Some(r) = rt {
+        for (raw_idx, member) in r.all.iter().enumerate() {
+            push_member(raw_idx, member.as_str());
+        }
+    } else {
+        for (raw_idx, member) in offline.iter().enumerate() {
+            push_member(raw_idx, member.as_ref());
+        }
+    }
+    if hidden_count == 0 {
+        (None, 0)
+    } else {
+        (Some(visible), hidden_count)
+    }
 }
 
 impl Projection {
@@ -314,11 +432,13 @@ impl Projection {
                     .or_insert(Some(idx));
             }
         }
+        let hide_timeout = state.settings.hide_timeout_nodes.unwrap_or(false);
         let mut out = Self {
             origin: scope.origin,
             profiles_by_name,
             sections: Vec::new(),
             tags,
+            total_hidden_timeout: 0,
             profiles_by_id: state
                 .profiles
                 .iter()
@@ -328,6 +448,7 @@ impl Projection {
         };
         let mut seen = HashSet::new();
         let mut offline = None;
+        let mut hidden_profile_ids = HashSet::new();
         for (idx, pg) in configured {
             if !seen.insert(pg.tag.as_str()) || pg.hidden {
                 continue;
@@ -340,23 +461,53 @@ impl Projection {
             } else {
                 Vec::new()
             };
+            let (visible_indices, hidden_timeout_count) = if hide_timeout {
+                let rt = runtime.and_then(|i| state.runtime_groups.get(i));
+                filter_section_timeouts(
+                    state,
+                    &out,
+                    Some(pg),
+                    rt,
+                    &members,
+                    &mut hidden_profile_ids,
+                )
+            } else {
+                (None, 0)
+            };
             out.sections.push(Section {
                 tag: pg.tag.clone(),
                 config: Some(idx),
                 runtime,
                 offline: members,
+                visible_indices,
+                hidden_timeout_count,
             });
         }
         for (idx, rt) in state.runtime_groups.iter().enumerate() {
             if seen.insert(&rt.tag) {
+                let (visible_indices, hidden_timeout_count) = if hide_timeout {
+                    filter_section_timeouts(
+                        state,
+                        &out,
+                        None,
+                        Some(rt),
+                        &[],
+                        &mut hidden_profile_ids,
+                    )
+                } else {
+                    (None, 0)
+                };
                 out.sections.push(Section {
                     tag: rt.tag.clone(),
                     config: None,
                     runtime: Some(idx),
                     offline: Vec::new(),
+                    visible_indices,
+                    hidden_timeout_count,
                 });
             }
         }
+        out.total_hidden_timeout = hidden_profile_ids.len();
         out
     }
 }

@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/mactun/protocol"
-	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
 func TestNetworkServiceAcceptsCompleteBypassList(t *testing.T) {
@@ -20,101 +19,18 @@ func TestNetworkServiceAcceptsCompleteBypassList(t *testing.T) {
 	}
 }
 
-func TestBuildBypassDomainsIncludesCustomManualDirectRulesOnly(t *testing.T) {
-	rules := []model.RoutingRule{
-		{
-			ID:             1,
-			Name:           "Intranet Direct",
-			Enabled:        true,
-			Domains:        "intranet.example.test",
-			DomainSuffixes: "bbs.example.org, .internal.example.test",
-			Outbound:       "direct",
-		},
-		{
-			ID:             2,
-			Name:           "China Direct Domains",
-			Enabled:        true,
-			RuleSets:       "geosite-cn",
-			DomainSuffixes: "cn, jd.com",
-			Outbound:       "direct",
-		},
-		{
-			ID:             3,
-			Name:           "Disabled Direct",
-			Enabled:        false,
-			DomainSuffixes: "disabled.example.org",
-			Outbound:       "direct",
-		},
-		{
-			ID:             4,
-			Name:           "Proxy Rule",
-			Enabled:        true,
-			DomainSuffixes: "proxy.example.com",
-			Outbound:       "proxy",
-		},
+func TestSystemProxyDefaultsAndExplicitExtras(t *testing.T) {
+	got := MergeBypassDomains(nil)
+	if !slices.Equal(got, DefaultBypassDomains) {
+		t.Fatalf("defaults changed: %v", got)
 	}
-
-	got := BuildBypassDomains(rules)
-	for _, want := range []string{"intranet.example.test", "bbs.example.org", "*.bbs.example.org", "internal.example.test", "*.internal.example.test"} {
-		if !slices.Contains(got, want) {
-			t.Fatalf("expected bypass list to contain %q, got %v", want, got)
+	for _, local := range []string{"localhost", "127.*", "10.*", "192.168.*", "*.local", "<local>"} {
+		if !slices.Contains(got, local) {
+			t.Fatalf("missing %s", local)
 		}
 	}
-	for _, unwanted := range []string{"cn", "*.cn", "disabled.example.org", "proxy.example.com"} {
-		if slices.Contains(got, unwanted) {
-			t.Fatalf("expected bypass list NOT to contain %q, got %v", unwanted, got)
-		}
-	}
-}
-
-func TestBuildBypassDomainsRespectsHigherPriorityNonDirectRules(t *testing.T) {
-	rules := []model.RoutingRule{
-		{
-			ID:         1,
-			OrderIndex: 0,
-			Name:       "Proxy specific host",
-			Enabled:    true,
-			Domains:    "sub.demo.example, exact.example",
-			Outbound:   "proxy",
-		},
-		{
-			ID:             2,
-			OrderIndex:     1,
-			Name:           "Later direct catch-all",
-			Enabled:        true,
-			Domains:        "exact.example, safe.example",
-			DomainSuffixes: "demo.example",
-			Outbound:       "direct",
-		},
-	}
-	got := BuildBypassDomains(rules)
-	if slices.Contains(got, "exact.example") || slices.Contains(got, "demo.example") || slices.Contains(got, "*.demo.example") {
-		t.Fatalf("higher-priority proxy rules must shadow direct bypass, got %v", got)
-	}
-	if !slices.Contains(got, "safe.example") {
-		t.Fatalf("expected non-conflicting safe.example in bypass list, got %v", got)
-	}
-
-	// Keyword non-direct rule must block subsequent wildcard suffixes; opaque process/rule_set rules stop further bypasses.
-	kwRules := []model.RoutingRule{
-		{ID: 1, Enabled: true, DomainKeywords: "secure", Outbound: "block"},
-		{ID: 2, Enabled: true, DomainSuffixes: "example.org", Domains: "plain.local", Outbound: "direct"},
-	}
-	kwGot := BuildBypassDomains(kwRules)
-	if slices.Contains(kwGot, "*.example.org") || slices.Contains(kwGot, "example.org") {
-		t.Fatalf("keyword block rule must shadow subsequent wildcard suffix, got %v", kwGot)
-	}
-	if !slices.Contains(kwGot, "plain.local") {
-		t.Fatalf("non-matching exact domain plain.local should still bypass, got %v", kwGot)
-	}
-
-	opaqueRules := []model.RoutingRule{
-		{ID: 1, Enabled: true, Domains: "above.example", Outbound: "direct"},
-		{ID: 2, Enabled: true, ProcessNames: "demo.exe", Outbound: "proxy"},
-		{ID: 3, Enabled: true, Domains: "below.example", Outbound: "direct"},
-	}
-	opaqueGot := BuildBypassDomains(opaqueRules)
-	if !slices.Contains(opaqueGot, "above.example") || slices.Contains(opaqueGot, "below.example") {
-		t.Fatalf("opaque higher-priority proxy rule must stop later bypasses while preserving earlier ones, got %v", opaqueGot)
+	extra := MergeBypassDomains(SplitBypassArg("localhost; office.example,OFFICE.example"))
+	if !slices.Equal(extra, append(slices.Clone(got), "office.example")) {
+		t.Fatalf("explicit exceptions: %v", extra)
 	}
 }

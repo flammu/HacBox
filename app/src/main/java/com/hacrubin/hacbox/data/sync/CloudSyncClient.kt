@@ -141,6 +141,7 @@ internal object CloudSyncPendingCommitStore {
         nodeRec: PreservedNodeReconciliation?,
         groupRec: PreservedGroupReconciliation?,
         txId: String = "",
+        insertedProfiles: List<com.hacrubin.hacbox.data.db.ProxyProfileEntity> = emptyList(),
     ): Pair<AppSettings, String?> {
         // P1-01 (T15 & T16): Strictly idempotent guard — if this exact transaction ID was already
         // committed to DataStore before a crash, NEVER re-apply relative node remapping!
@@ -156,6 +157,7 @@ internal object CloudSyncPendingCommitStore {
                 groupRec = groupRec,
                 insertedGroupIds = insertedGroupIds,
                 insertedProfileByGroup = insertedProfileByGroup,
+                insertedProfiles = insertedProfiles,
             )
             nextSelected.copy(overrideJson = nodeRec.reconcileOverrideJson(nextSelected.overrideJson))
         } else {
@@ -241,6 +243,7 @@ internal object CloudSyncPendingCommitStore {
                 nodeRec = nodeRec,
                 groupRec = groupRec,
                 txId = intent.txId,
+                insertedProfiles = newProfiles,
             ).first
         }
         clearIntent(intentFile)
@@ -643,6 +646,42 @@ class CloudSyncManager(
             Result.failure(e)
         }
 
+    private fun fileMatchesTemp(existing: File, stagedTemp: File): Boolean {
+        if (!existing.isFile || !stagedTemp.isFile) return false
+        if (existing.length() != stagedTemp.length()) return false
+        return runCatching {
+            existing.readBytes().contentEquals(stagedTemp.readBytes())
+        }.getOrDefault(false)
+    }
+
+    private suspend fun isAnyRuleSetReferencedByActiveRuntime(
+        live: AppSettings,
+        changedTags: Set<String>,
+    ): Boolean {
+        if (changedTags.isEmpty() || live.outboundMode != com.hacrubin.hacbox.data.model.OutboundMode.RULE) {
+            return false
+        }
+        val activeProfile = if (live.selectedProfileId > 0L) repository.getProfile(live.selectedProfileId) else null
+        val activeGroupId = activeProfile?.groupId?.takeIf { it > 0L }
+            ?: live.selectedGroupId.takeIf { it > 0L }
+            ?: repository.getAllGroups().firstOrNull()?.id
+            ?: 0L
+        val (activeRules, _) = repository.effectiveRoutingForGroup(
+            subGroupId = activeGroupId,
+            policyMode = live.policyGroupsEnabled,
+            globalProfileId = live.activeRoutingProfileId,
+        )
+        val referenced = HashSet<String>()
+        for (rule in activeRules) {
+            if (!rule.enabled) continue
+            com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.splitTokens(rule.ruleSets)
+                .mapTo(referenced) { it.trim().lowercase() }
+        }
+        com.hacrubin.hacbox.service.CoreBridge.overrideRuleSets(live)
+            .mapTo(referenced) { it.trim().lowercase() }
+        return changedTags.any { it.trim().lowercase() in referenced }
+    }
+
     // Caller holds ruleSetMutationMutex. Downloads finish before taking the configuration,
     // settings, file and Room locks. Release all four before waiting for a service reload.
     internal suspend fun publishLocalRuleSets(
@@ -656,6 +695,7 @@ class CloudSyncManager(
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val dir = RuleSetManager.rulesetDir(context)
         var previous = emptyList<CustomRuleSetEntity>()
+        var shouldAwaitReload = false
         suspend fun commit(
             files: Map<String, RuleSetManager.StagedRuleSet>,
             restoring: Boolean,
@@ -663,12 +703,38 @@ class CloudSyncManager(
         ): RuleSetManager.BatchPublishHandle = repository.configurationMutex.withLock {
             settingsRepository.withWriteLock { live, _ ->
                 RuleSetManager.fileMutex.withLock {
+                    val changedTags = if (!restoring && awaitReload) {
+                        val diff = HashSet<String>()
+                        for (rawTag in tags) {
+                            val tag = RuleSetManager.validateTag(rawTag) ?: continue
+                            val stagedItem = files[rawTag] ?: files[tag]
+                            if (stagedItem != null) {
+                                val ext = if (stagedItem.format == "source") ".json" else ".srs"
+                                val altExt = if (stagedItem.format == "source") ".srs" else ".json"
+                                val dest = File(dir, "$tag$ext")
+                                val alt = File(dir, "$tag$altExt")
+                                if (alt.exists() || !fileMatchesTemp(dest, stagedItem.tempFile)) {
+                                    diff.add(tag)
+                                }
+                            } else {
+                                // Delete operation: changed if any local file existed before removal.
+                                if (File(dir, "$tag.srs").exists() || File(dir, "$tag.json").exists()) {
+                                    diff.add(tag)
+                                }
+                            }
+                        }
+                        diff
+                    } else {
+                        emptySet()
+                    }
                     if (!restoring) {
                         authorize()
                         previous = repository.getAllCustomRuleSets().filter {
                             RuleSetManager.validateTag(it.tag) in tags
                         }
                     }
+                    val needLiveReload = !restoring && awaitReload &&
+                        isAnyRuleSetReferencedByActiveRuntime(live, changedTags)
                     val txId = UUID.randomUUID().toString()
                     val handle = RuleSetManager.beginBatchPublishInDir(
                         dir, files, emptyList(), emptyList(), emptyList(), emptyList(),
@@ -688,7 +754,7 @@ class CloudSyncManager(
                                 }
                             }
                             if (!restoring) {
-                                if (coreController.coreState.value in setOf(CoreState.RUNNING, CoreState.STARTING)) {
+                                if (needLiveReload && coreController.coreState.value in setOf(CoreState.RUNNING, CoreState.STARTING)) {
                                     repository.validateCandidateConfig(context, live).getOrThrow()
                                 }
                                 authorize()
@@ -698,15 +764,18 @@ class CloudSyncManager(
                         RuleSetManager.rollbackBatchPublishInDir(handle).exceptionOrNull()?.let(failure::addSuppressed)
                         throw failure
                     }
+                    if (!restoring) {
+                        shouldAwaitReload = needLiveReload
+                    }
                     // Once Room has committed, leave a failed journal retirement to recovery.
-                    RuleSetManager.commitBatchPublishInDir(handle, keepBackups = awaitReload && !restoring)
+                    RuleSetManager.commitBatchPublishInDir(handle, keepBackups = needLiveReload && !restoring)
                     handle
                 }
             }
         }
         withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
             val published = commit(staged, false, edit)
-            if (!awaitReload) return@withContext
+            if (!shouldAwaitReload) return@withContext
             try {
                 check(coreController.reloadAndAwaitIfRunning(context)) {
                     coreController.lastError.value ?: "Rule-set live reload failed"
@@ -874,8 +943,8 @@ class CloudSyncManager(
         return WebDavConfig(s.webdavUrl, s.webdavUsername, s.webdavPassword, s.syncFileName)
     }
 
-    suspend fun testConnection(): String = withContext(Dispatchers.IO) {
-        val s = settingsRepository.current()
+    suspend fun testConnection(draft: AppSettings? = null): String = withContext(Dispatchers.IO) {
+        val s = draft ?: settingsRepository.current()
         val cfg = requireWebDavConfig(s)
         executeWithFallback(clientsFor(s, proxyFirst = false)) { client ->
             CloudSyncTransport.webDavTest(client, cfg)
@@ -946,17 +1015,19 @@ class CloudSyncManager(
     }
 
     private suspend fun recoverInterruptedSyncLocked() = repository.configurationMutex.withLock {
-        recoverUnderConfigurationLock()
+        recoverUnderConfigurationLock(cleanupOrphanedBackups = true)
     }
 
-    internal suspend fun recoverUnderConfigurationLock() {
+    // A VPN reload can be awaited by the writer that still owns the backups.
+    // Only callers holding ruleSetMutationMutex can retire orphan files.
+    internal suspend fun recoverUnderConfigurationLock(cleanupOrphanedBackups: Boolean = false) {
         val lastCommittedTxId = repository.getLastCommittedSyncTxId()
         RuleSetManager.fileMutex.withLock {
             RuleSetManager.recoverPendingJournal(
                 context,
                 repository.getAllCustomRuleSets(),
                 lastCommittedTxId,
-                cleanupOrphanedBackups = true,
+                cleanupOrphanedBackups = cleanupOrphanedBackups,
             )
         }
         CloudSyncPendingCommitStore.reconcilePendingSettings(
@@ -986,7 +1057,7 @@ class CloudSyncManager(
 
     suspend fun push(selectedModules: Collection<String>? = null): CloudSyncPushResult = syncMutex.withLock {
         withContext(Dispatchers.IO) {
-            recoverInterruptedSyncLocked()
+            ruleSetMutationMutex.withLock { recoverInterruptedSyncLocked() }
             val devName = deviceName()
             // Recompose after conflicts, including changes detected with weak validators.
             for (attempt in 1..3) {
@@ -998,7 +1069,7 @@ class CloudSyncManager(
 
                 try {
                     val dl = downloadRawWithMeta(s)
-                    prevPayload = CloudSyncCrypto.decodeEnvelope(dl.bytes, s.syncEncryptionPassword)
+                    prevPayload = CloudSyncCrypto.decodePushBase(dl.bytes, s.syncEncryptionPassword)
                     remoteETag = CloudSyncTransport.resolveReplaceETag(dl.etag)
                     if (remoteETag == null) {
                         baseDigest = java.security.MessageDigest.getInstance("SHA-256").digest(dl.bytes)
@@ -1074,7 +1145,7 @@ class CloudSyncManager(
         stagedByTag: MutableMap<String, RuleSetManager.StagedRuleSet>,
     ): CloudSyncPullResult =
         withContext(Dispatchers.IO) {
-            recoverInterruptedSyncLocked()
+            ruleSetMutationMutex.withLock { recoverInterruptedSyncLocked() }
             val s = settingsRepository.current()
             val raw = downloadRaw(s)
             val payload = CloudSyncCrypto.decodeEnvelope(raw, s.syncEncryptionPassword)
@@ -1109,6 +1180,11 @@ class CloudSyncManager(
 
             if (previewOutcome.customRuleSets != null) {
                 val effectiveSource = previewOutcome.settings.ruleSetSource
+                // Only bypass a broken local proxy when the user explicitly selected DIRECT.
+                val proxyPort = if (
+                    coreController.coreState.value == CoreState.RUNNING &&
+                    s.outboundMode != com.hacrubin.hacbox.data.model.OutboundMode.DIRECT
+                ) s.mixedPort.coerceIn(1024, 65535) else 0
                 for (entry in previewOutcome.customRuleSets) {
                     if (RuleSetManager.isBundledTag(entry.tag)) continue
                     val prev = prevRuleSetsByTag[entry.tag]
@@ -1127,7 +1203,7 @@ class CloudSyncManager(
                         reusableReadyTags += entry.tag.trim().lowercase()
                         continue
                     }
-                    val fetched = RuleSetManager.fetchStagedRuleSet(context, entry, effectiveSource)
+                    val fetched = RuleSetManager.fetchStagedRuleSet(context, entry, effectiveSource, proxyPort)
                     val staged = fetched.getOrNull()
                     if (staged != null) {
                         stagedByTag[entry.tag] = staged
@@ -1257,7 +1333,7 @@ class CloudSyncManager(
                                 },
                                 deferredMissingRuleSets = bootstrapDeferredRuleSets,
                                 liveSettingsBeforeCommit = liveSettings,
-                                finalSettingsBuilder = { insertedGroupIds, insertedProfileByGroup, nodeRec, groupRec ->
+                                finalSettingsBuilder = { insertedGroupIds, insertedProfileByGroup, insertedProfiles, nodeRec, groupRec ->
                                     CloudSyncPendingCommitStore.applyUnifiedSyncedSettings(
                                         cur = liveSettings,
                                         remote = payload,
@@ -1271,6 +1347,7 @@ class CloudSyncManager(
                                         nodeRec = nodeRec,
                                         groupRec = groupRec,
                                         txId = txId,
+                                        insertedProfiles = insertedProfiles,
                                     )
                                 },
                             )

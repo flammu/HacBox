@@ -236,13 +236,8 @@ data class PreservedNodeReconciliation(
         return confirmed[id]
     }
 
-    fun reconcileRuleOutbound(outbound: String): String {
-        val trimmed = outbound.trim()
-        if (!trimmed.startsWith("node:")) return outbound
-        val id = trimmed.removePrefix("node:").toLongOrNull()?.takeIf { it > 0L } ?: return outbound
-        val mapped = confirmed[id] ?: return "proxy"
-        return "node:$mapped"
-    }
+    fun reconcileRuleOutbound(outbound: String): String =
+        reconcileFinal(com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.canonicalTarget(outbound))
 
     fun reconcileFinal(ref: String): String {
         val id = parseNodeId(ref) ?: return ref
@@ -640,6 +635,43 @@ object CloudSyncEngine {
         )
     }
 
+    private val smartInfoExcludeRegex =
+        Regex("(?i)剩余|流量|到期|过期|重置|官网|网址|订阅|通知|公告|客服|群组|expire|traffic|reset")
+
+    private fun compileSmartFilterRegexForJvm(pattern: String): Regex? {
+        if (pattern.isEmpty()) return null
+        val (re, _) = HacBoxRepository.compileGoRe2ForJvm(pattern)
+        if (re != null) return re
+        if (("(?=" in pattern || "(?!" in pattern) && "(?<=" !in pattern && "(?<!" !in pattern) {
+            return runCatching { Regex(pattern) }.getOrNull()
+        }
+        return null
+    }
+
+    private fun hasEligibleSmartCandidate(
+        mode: com.hacrubin.hacbox.data.model.SmartModeSettings,
+        candidates: List<ProxyProfileEntity>,
+    ): Boolean {
+        if (candidates.isEmpty()) return false
+        return try {
+            com.hacrubin.hacbox.service.CoreBridge.smartCandidates(mode, candidates).isNotEmpty()
+        } catch (_: LinkageError) {
+            val includeRe = if (mode.includeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.includeRegex) ?: return false
+            val excludeRe = if (mode.excludeRegex.isEmpty()) null else compileSmartFilterRegexForJvm(mode.excludeRegex) ?: return false
+            val manualExcludes = mode.excludedNodeNames.mapNotNullTo(HashSet()) { it.trim().takeIf(String::isNotEmpty) }
+            candidates.any { p ->
+                !p.protocol.equals("CUSTOM", ignoreCase = true) &&
+                    !p.protocol.equals("SHADOWTLS", ignoreCase = true) &&
+                    (!mode.excludeInfoNodes || !smartInfoExcludeRegex.containsMatchIn(p.name)) &&
+                    p.name.trim() !in manualExcludes &&
+                    (includeRe == null || includeRe.containsMatchIn(p.name)) &&
+                    (excludeRe == null || !excludeRe.containsMatchIn(p.name))
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /**
      * Reconciles persisted active selection (`selectedGroupId`, `selectedProfileId`, and
      * `lastProfileByGroup`) through node & group fingerprint reconciliation so colliding numeric IDs
@@ -651,6 +683,7 @@ object CloudSyncEngine {
         groupRec: PreservedGroupReconciliation,
         insertedGroupIds: List<Long>,
         insertedProfileByGroup: Map<Long, List<Long>>,
+        insertedProfiles: List<ProxyProfileEntity> = emptyList(),
     ): AppSettings {
         val profileGroupById = HashMap<Long, Long>()
         for ((gid, pids) in insertedProfileByGroup) {
@@ -684,7 +717,20 @@ object CloudSyncEngine {
             val targetGid = if (mappedPid in insertedProfileByGroup[mappedGid].orEmpty()) mappedGid else actualGid
             nextLastByGroup[targetGid] = mappedPid
         }
+        val remappedSmart = cur.smartMode.remapGroups(groupRec::remapOriginGroupId)
         return cur.copy(
+            smartMode = if (remappedSmart.active) {
+                val mapped = groupRec.remapOriginGroupId(remappedSmart.activeGroupId)
+                val mappedProfiles = if (mapped != null && mapped > 0L) {
+                    insertedProfiles.filter { it.id > 0L && it.groupId == mapped }
+                } else {
+                    emptyList()
+                }
+                if (mapped == null || mapped <= 0L || mapped !in insertedGroupIds || mapped != nextGroupId ||
+                    nextProfileId !in insertedProfileByGroup[mapped].orEmpty() ||
+                    !hasEligibleSmartCandidate(remappedSmart.effectiveForGroup(mapped), mappedProfiles)) remappedSmart.deselect()
+                else remappedSmart.copy(activeGroupId = mapped)
+            } else remappedSmart,
             selectedGroupId = nextGroupId,
             selectedProfileId = nextProfileId,
             lastProfileByGroup = nextLastByGroup,
@@ -1079,6 +1125,10 @@ object CloudSyncEngine {
                     { it.domains },
                     { it.domainSuffixes },
                     { it.domainKeywords },
+                    { it.invert },
+                    { it.sourceIpCidrs },
+                    { it.protocols },
+                    { it.domainRegexes },
                     { it.ipCidrs },
                     { it.ruleSets },
                     { it.ports },
@@ -2887,7 +2937,16 @@ object CloudSyncEngine {
                 dto.copy(id = assigned)
             }
         }
-        val localAssigned = localRuleDtos.map { dto ->
+        // FULL_CONFIG may also supply desktop rules locally. Match occurrences
+        // after origin remapping, retaining remote IDs and intentional duplicates.
+        val remoteCopies = preserved.groupingBy { it.copy(id = 0L) }.eachCount().toMutableMap()
+        val localAssigned = localRuleDtos.mapNotNull { dto ->
+            val key = dto.copy(id = 0L)
+            val copies = remoteCopies[key] ?: 0
+            if (copies > 0) {
+                remoteCopies[key] = copies - 1
+                return@mapNotNull null
+            }
             if (dto.id > 0L && usedIds.add(dto.id)) {
                 dto
             } else {

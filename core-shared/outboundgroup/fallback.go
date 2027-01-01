@@ -55,6 +55,7 @@ func NewOutboundRegistry() *outbound.Registry {
 	registry := include.OutboundRegistry()
 	RegisterURLTest(registry)
 	RegisterFallback(registry)
+	outbound.Register[SmartOptions](registry, TypeSmart, NewSmart)
 	registerHysteria2(registry)
 	xhttp.RegisterOutbounds(registry)
 	naiveoutbound.RegisterOutbound(registry)
@@ -89,6 +90,7 @@ type Fallback struct {
 	logger                       log.ContextLogger
 	pause                        pause.Manager
 	pauseCallback                *list.Element[pause.Callback]
+	screenListenerID             uint64
 	tags                         []string
 	outbounds                    []adapter.Outbound
 	link                         string
@@ -107,6 +109,7 @@ type Fallback struct {
 	closeCh                      chan struct{}
 	started                      atomic.Bool
 	closed                       atomic.Bool
+	pendingProbe                 atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
 }
 
@@ -173,20 +176,53 @@ func (f *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		f.outbounds = outbounds
 		f.performUpdateCheck()
 	case adapter.StartStateStarted:
+		var runInitialProbe bool
 		f.access.Lock()
 		f.started.Store(true)
 		f.lastActive.Store(time.Now())
+		if f.screenListenerID == 0 {
+			f.screenListenerID = registerScreenListener(func(active bool) {
+				var triggerProbe bool
+				f.access.Lock()
+				if !f.closed.Load() {
+					if !active {
+						if f.ticker != nil {
+							f.ticker.Stop()
+						}
+					} else if f.pause == nil || !f.pause.IsPaused() {
+						if f.ticker != nil {
+							f.ticker.Reset(f.interval)
+						}
+						if f.pendingProbe.Swap(false) {
+							triggerProbe = true
+						}
+					}
+				}
+				f.access.Unlock()
+				if triggerProbe {
+					go f.checkOutbounds(f.ctx, true)
+				}
+			})
+		}
+		if IsScreenInteractive() {
+			f.pendingProbe.Store(false)
+			runInitialProbe = true
+		} else {
+			f.pendingProbe.Store(true)
+		}
 		f.access.Unlock()
 		scope.Add(f.Close)
-		go f.checkOutbounds(f.ctx, false)
+		if runInitialProbe {
+			go f.checkOutbounds(f.ctx, false)
+		}
 	}
 	return nil
 }
 
 func (f *Fallback) Close() error {
 	f.access.Lock()
-	defer f.access.Unlock()
 	if f.closed.Swap(true) {
+		f.access.Unlock()
 		return nil
 	}
 	if f.cancel != nil {
@@ -200,7 +236,11 @@ func (f *Fallback) Close() error {
 		}
 		f.pauseCallback = nil
 	}
+	listenerID := f.screenListenerID
+	f.screenListenerID = 0
 	close(f.closeCh)
+	f.access.Unlock()
+	unregisterScreenListener(listenerID)
 	return nil
 }
 
@@ -218,6 +258,9 @@ func (f *Fallback) touch() {
 		return
 	}
 	ticker := time.NewTicker(f.interval)
+	if !IsScreenInteractive() {
+		ticker.Stop()
+	}
 	f.ticker = ticker
 	if f.pause != nil {
 		f.pauseCallback = pause.RegisterTicker(f.pause, ticker, f.interval, nil)
@@ -226,7 +269,7 @@ func (f *Fallback) touch() {
 }
 
 func (f *Fallback) loopCheck(ticker *time.Ticker, closeCh <-chan struct{}) {
-	if time.Since(f.lastActive.Load()) > f.interval {
+	if IsScreenInteractive() && (f.pause == nil || !f.pause.IsPaused()) && time.Since(f.lastActive.Load()) > f.interval {
 		f.lastActive.Store(time.Now())
 		f.checkOutbounds(f.ctx, false)
 	}
@@ -248,6 +291,9 @@ func (f *Fallback) loopCheck(ticker *time.Ticker, closeCh <-chan struct{}) {
 			}
 			f.access.Unlock()
 			return
+		}
+		if !IsScreenInteractive() || (f.pause != nil && f.pause.IsPaused()) {
+			continue
 		}
 		f.checkOutbounds(f.ctx, false)
 	}
@@ -292,6 +338,7 @@ func (f *Fallback) performUpdateCheck() bool {
 	}
 	if updated {
 		f.interruptGroup.Interrupt(f.interruptExternalConnections)
+		BumpGroupsRevision()
 	}
 	return updated
 }
@@ -307,6 +354,7 @@ func (f *Fallback) urlTest(ctx context.Context, force bool) (map[string]uint16, 
 	defer f.checking.Store(false)
 	result := urlTestOutbounds(ctx, f.ctx, f.outbound, f.history, f.logger, f.outbounds, f.link, f.interval, force)
 	f.performUpdateCheck()
+	BumpGroupsRevision()
 	if f.history != nil {
 		f.history.NotifyUpdated()
 	}
@@ -359,6 +407,15 @@ func (f *Fallback) PerformUpdateCheck() {
 func (f *Fallback) InterfaceUpdated(ctx context.Context) {
 	if !f.started.Load() {
 		return
+	}
+	if !IsScreenInteractive() {
+		f.pendingProbe.Store(true)
+		if !IsScreenInteractive() {
+			return
+		}
+		if !f.pendingProbe.Swap(false) {
+			return
+		}
 	}
 	if f.pause != nil && (f.pause.IsDevicePaused() || f.pause.IsNetworkPaused()) {
 		return

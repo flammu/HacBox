@@ -1,14 +1,14 @@
 package com.hacrubin.hacbox.data.repo
 
 import androidx.compose.runtime.Immutable
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -16,14 +16,14 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 enum class EgressIpType {
     RESIDENTIAL,
@@ -66,20 +66,26 @@ data class EgressIpUiState(
 )
 
 /**
- * High-speed concurrent-racing egress IP, organization & quality inspector.
+ * High-speed 3-tier waterfall egress IP, organization & quality inspector.
  *
  * Key optimizations & accuracy improvements:
- * - Races multiple FlClash-aligned providers concurrently (ip-api.com, ipquery.io, iplocate.io, ipapi.is)
- *   on shared keep-alive OkHttpClient pools, returning on the very first rich result (~150–450ms) and
- *   immediately cancelling slower peer HTTP calls.
+ * - Stage 1 races real 0-100 fraud-score providers (ipquery.io, my.ippure.com) first for up to
+ *   2400 ms so percentage scores are not preempted by fast unscored providers. Unscored IPv6
+ *   responses (e.g. my.ippure.com over IPv6 omitting fraudScore) are held as backup while waiting
+ *   for the scored peer.
+ * - Stage 2 falls back to fast rich-quality providers (ip-api.com, iplocate.io, ipapi.is).
+ * - Stage 3 falls back to basic GeoIP providers (ipwho.is, ip.sb, ipinfo.io) only if Stage 2 fails
+ *   and no Stage 1 backup is available.
  * - Aligns organization display with FlClash by preferring concise netblock/company `org` strings
  *   (e.g. "Cloudflare", "DigitalOcean", "Example Campus Net") over verbose upstream transit ISP names.
  * - Preserves strict proxy/direct path separation: never silently falls back from proxy -> direct.
  * - Fixes FlClash #2990 misclassification by preferring IP-level `company.type` over coarse ASN flags.
  */
 object EgressIpInspector {
+    private const val DEFAULT_STAGE1_TIMEOUT_MS = 1600L
+    private const val DEFAULT_STAGE_RACE_TIMEOUT_MS = 2500L
     private val json = Json { ignoreUnknownKeys = true }
-    private val scoreNumberRegex = Regex("""(\d+(?:\.\d+)?)""")
+    private val scoreNumberRegex = Regex("""^\s*(\d+(?:\.\d+)?)(%?)(?:\s|$)""")
     private val leadingAsnRegex = Regex("""^AS\d+\s+""", RegexOption.IGNORE_CASE)
 
     private data class Endpoint(
@@ -88,17 +94,32 @@ object EgressIpInspector {
         val parser: (String, Boolean, Long) -> EgressIpInfo?,
     )
 
-    // Primary race: fast endpoints providing IP + Country + concise Org + IP Type/Quality signals.
-    private val primaryEndpoints = listOf(
-        Endpoint(
-            id = "ip-api.com",
-            url = "http://ip-api.com/json/?fields=status,countryCode,country,city,isp,org,as,asname,mobile,proxy,hosting,query",
-            parser = ::parseIpApiCom,
-        ),
+    private data class ScoredRaceOutcome(
+        val winner: EgressIpInfo?,
+        val unscoredBackup: EgressIpInfo?,
+        val lastError: Throwable?,
+    )
+
+    // Stage 1: real 0-100 fraud-score providers (IPv4 & IPv6).
+    private val scoredEndpoints = listOf(
         Endpoint(
             id = "ipquery.io",
             url = "https://api.ipquery.io/?format=json",
             parser = ::parseIpQuery,
+        ),
+        Endpoint(
+            id = "my.ippure.com",
+            url = "https://my.ippure.com/v1/info",
+            parser = ::parseIpPure,
+        ),
+    )
+
+    // Stage 2: fast rich-quality fallback providers (IP type + quality signals without 0-100 fraud %).
+    private val fallbackRichEndpoints = listOf(
+        Endpoint(
+            id = "ip-api.com",
+            url = "http://ip-api.com/json/?fields=status,countryCode,country,city,isp,org,as,asname,mobile,proxy,hosting,query",
+            parser = ::parseIpApiCom,
         ),
         Endpoint(
             id = "iplocate.io",
@@ -112,9 +133,8 @@ object EgressIpInspector {
         ),
     )
 
-    // Secondary fallback race only if every primary provider fails or is unreachable.
-    private val fallbackEndpoints = listOf(
-        Endpoint("ippure", "https://my.ippure.com/v1/info", ::parseIpPure),
+    // Stage 3: basic GeoIP fallback only if Stage 2 fails and no Stage 1 backup exists.
+    private val fallbackBasicEndpoints = listOf(
         Endpoint("ipwho.is", "https://ipwho.is/", ::parseIpWhoIs),
         Endpoint("ip.sb", "https://api.ip.sb/geoip", ::parseIpSb),
         Endpoint("ipinfo.io", "https://ipinfo.io/json", ::parseIpInfo),
@@ -170,102 +190,143 @@ object EgressIpInspector {
         nowMs: Long = System.currentTimeMillis(),
         isDirectOverride: Boolean? = null,
         outboundFetcher: ((url: String) -> Result<String>)? = null,
+        outboundFetcherWithCancel: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)? = null,
+        stage1TimeoutMs: Long = DEFAULT_STAGE1_TIMEOUT_MS,
+        stageRaceTimeoutMs: Long = DEFAULT_STAGE_RACE_TIMEOUT_MS,
     ): Result<EgressIpInfo> = withContext(Dispatchers.IO) {
-        val isDirect = isDirectOverride ?: (proxyPort == null && outboundFetcher == null)
-        val client = if (outboundFetcher == null) clientFor(proxyPort) else null
+        val effectiveFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)? =
+            outboundFetcherWithCancel ?: outboundFetcher?.let { legacy ->
+                { url, _ -> legacy(url) }
+            }
+        val isDirect = isDirectOverride ?: (proxyPort == null && effectiveFetcher == null)
+        val client = if (effectiveFetcher == null) clientFor(proxyPort) else null
 
-        val primaryResult = raceEndpoints(primaryEndpoints, client, outboundFetcher, isDirect, nowMs)
-        if (primaryResult.isSuccess) return@withContext primaryResult
+        val stage1 = raceScoredEndpoints(
+            endpoints = scoredEndpoints,
+            client = client,
+            outboundFetcher = effectiveFetcher,
+            isDirect = isDirect,
+            nowMs = nowMs,
+            timeoutMs = stage1TimeoutMs,
+        )
+        if (stage1.winner != null) {
+            return@withContext Result.success(stage1.winner)
+        }
+        val stage1Backup = stage1.unscoredBackup
+        if (stage1Backup != null && stage1Backup.quality != EgressQualityGrade.UNKNOWN) {
+            return@withContext Result.success(stage1Backup)
+        }
 
-        raceEndpoints(fallbackEndpoints, client, outboundFetcher, isDirect, nowMs)
+        val stage2 = raceEndpoints(
+            endpoints = fallbackRichEndpoints,
+            client = client,
+            outboundFetcher = effectiveFetcher,
+            isDirect = isDirect,
+            nowMs = nowMs,
+            timeoutMs = stageRaceTimeoutMs,
+        )
+        if (stage2.isSuccess) return@withContext stage2
+
+        if (stage1Backup != null) {
+            return@withContext Result.success(stage1Backup)
+        }
+
+        val stage3 = raceEndpoints(
+            endpoints = fallbackBasicEndpoints,
+            client = client,
+            outboundFetcher = effectiveFetcher,
+            isDirect = isDirect,
+            nowMs = nowMs,
+            timeoutMs = stageRaceTimeoutMs,
+        )
+        if (stage3.isSuccess) return@withContext stage3
+
+        Result.failure(
+            stage3.exceptionOrNull()
+                ?: stage2.exceptionOrNull()
+                ?: stage1.lastError
+                ?: IOException("All IP inspection endpoints failed"),
+        )
+    }
+
+    private suspend fun raceScoredEndpoints(
+        endpoints: List<Endpoint>,
+        client: OkHttpClient?,
+        outboundFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)?,
+        isDirect: Boolean,
+        nowMs: Long,
+        timeoutMs: Long,
+    ): ScoredRaceOutcome = coroutineScope {
+        val channel = Channel<Result<EgressIpInfo>>(capacity = endpoints.size)
+        val jobs = endpoints.map { ep ->
+            launch {
+                val result = fetchEndpoint(ep, client, outboundFetcher, isDirect, nowMs)
+                channel.trySend(result)
+            }
+        }
+
+        var winner: EgressIpInfo? = null
+        var unscoredBackup: EgressIpInfo? = null
+        var lastError: Throwable? = null
+        try {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                repeat(endpoints.size) {
+                    val result = channel.receive()
+                    result.exceptionOrNull()?.let { lastError = it }
+                    val candidate = result.getOrNull() ?: return@repeat
+                    if (candidate.abuserScore != null && candidate.quality != EgressQualityGrade.UNKNOWN) {
+                        winner = candidate
+                        return@withTimeoutOrNull
+                    }
+                    if (unscoredBackup == null ||
+                        (unscoredBackup!!.quality == EgressQualityGrade.UNKNOWN &&
+                            candidate.quality != EgressQualityGrade.UNKNOWN)
+                    ) {
+                        unscoredBackup = candidate
+                    }
+                }
+            }
+        } finally {
+            jobs.forEach { it.cancel() }
+            channel.close()
+        }
+
+        ScoredRaceOutcome(
+            winner = winner,
+            unscoredBackup = unscoredBackup,
+            lastError = lastError,
+        )
     }
 
     private suspend fun raceEndpoints(
         endpoints: List<Endpoint>,
         client: OkHttpClient?,
-        outboundFetcher: ((url: String) -> Result<String>)?,
+        outboundFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)?,
         isDirect: Boolean,
         nowMs: Long,
+        timeoutMs: Long,
     ): Result<EgressIpInfo> = coroutineScope {
         val channel = Channel<Result<EgressIpInfo>>(capacity = endpoints.size)
-        val activeCalls = ConcurrentHashMap.newKeySet<Call>()
-
         val jobs = endpoints.map { ep ->
-            launch(Dispatchers.IO) {
-                ensureActive()
-                if (outboundFetcher != null) {
-                    try {
-                        val fetched = outboundFetcher(ep.url)
-                        val body = fetched.getOrNull()
-                        if (body == null) {
-                            channel.trySend(Result.failure(fetched.exceptionOrNull() ?: IOException("${ep.id}: fetch failed")))
-                            return@launch
-                        }
-                        val parsed = ep.parser(body, isDirect, nowMs)
-                        if (parsed != null && parsed.ip.isNotBlank()) {
-                            channel.trySend(Result.success(parsed))
-                        } else {
-                            channel.trySend(Result.failure(IOException("${ep.id}: empty payload")))
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (t: Throwable) {
-                        channel.trySend(Result.failure(t))
-                    }
-                    return@launch
-                }
-                val request = Request.Builder()
-                    .url(ep.url)
-                    .header("User-Agent", "HacBox/1.0")
-                    .header("Accept", "application/json")
-                    .build()
-                val call = client!!.newCall(request)
-                activeCalls.add(call)
-                if (!isActive) {
-                    call.cancel()
-                    activeCalls.remove(call)
-                    return@launch
-                }
-                try {
-                    call.execute().use { response ->
-                        if (!response.isSuccessful) {
-                            channel.trySend(Result.failure(IOException("${ep.id}: HTTP ${response.code}")))
-                            return@launch
-                        }
-                        val body = response.body?.string().orEmpty()
-                        val parsed = ep.parser(body, isDirect, nowMs)
-                        if (parsed != null && parsed.ip.isNotBlank()) {
-                            channel.trySend(Result.success(parsed))
-                        } else {
-                            channel.trySend(Result.failure(IOException("${ep.id}: empty payload")))
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    call.cancel()
-                    throw e
-                } catch (t: Throwable) {
-                    channel.trySend(Result.failure(t))
-                } finally {
-                    activeCalls.remove(call)
-                }
+            launch {
+                val result = fetchEndpoint(ep, client, outboundFetcher, isDirect, nowMs)
+                channel.trySend(result)
             }
         }
 
         var lastError: Throwable? = null
         var winner: EgressIpInfo? = null
         try {
-            for (i in endpoints.indices) {
-                val res = channel.receive()
-                val ok = res.getOrNull()
-                if (ok != null) {
-                    winner = ok
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                for (i in endpoints.indices) {
+                    val result = channel.receive()
+                    result.exceptionOrNull()?.let { lastError = it }
+                    val candidate = result.getOrNull() ?: continue
+                    winner = candidate
                     break
-                } else {
-                    lastError = res.exceptionOrNull()
                 }
             }
         } finally {
-            activeCalls.forEach { runCatching { it.cancel() } }
             jobs.forEach { it.cancel() }
             channel.close()
         }
@@ -275,6 +336,51 @@ object EgressIpInspector {
             Result.success(resolved)
         } else {
             Result.failure(lastError ?: IOException("All IP inspection endpoints failed"))
+        }
+    }
+
+    private suspend fun fetchEndpoint(
+        ep: Endpoint,
+        client: OkHttpClient?,
+        outboundFetcher: ((url: String, registerCancel: (() -> Unit) -> Unit) -> Result<String>)?,
+        isDirect: Boolean,
+        nowMs: Long,
+    ): Result<EgressIpInfo> = suspendCancellableCoroutine { cont ->
+        val call = client?.newCall(
+            Request.Builder().url(ep.url)
+                .header("User-Agent", "HacBox/1.0")
+                .header("Accept", "application/json")
+                .build(),
+        )
+        val cancelHook = AtomicReference<(() -> Unit)?>(null)
+        val cancelled = AtomicBoolean(false)
+        fun registerCancel(cb: () -> Unit) {
+            cancelHook.set(cb)
+            if (cancelled.get()) {
+                cancelHook.getAndSet(null)?.let { runCatching { it() } }
+            }
+        }
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+            call?.cancel()
+            cancelHook.getAndSet(null)?.let { runCatching { it() } }
+        }
+        // DNS and JNI can block until their own I/O timeout. Never hold up the
+        // winner while cancelling them or start another probe on timeout.
+        Dispatchers.IO.dispatch(cont.context) {
+            if (!cont.isActive || cancelled.get()) return@dispatch
+            cont.resume(runCatching {
+                val body = if (outboundFetcher != null) {
+                    outboundFetcher(ep.url, ::registerCancel).getOrThrow()
+                } else {
+                    checkNotNull(call).execute().use { response ->
+                        if (!response.isSuccessful) throw IOException("${ep.id}: HTTP ${response.code}")
+                        response.body?.string().orEmpty()
+                    }
+                }
+                ep.parser(body, isDirect, nowMs)?.takeIf { it.ip.isNotBlank() }
+                    ?: throw IOException("${ep.id}: empty payload")
+            })
         }
     }
 
@@ -348,7 +454,7 @@ object EgressIpInspector {
         val isTor = riskObj?.bool("is_tor") == true
         val isProxy = riskObj?.bool("is_proxy") == true
         val isDatacenter = riskObj?.bool("is_datacenter") == true
-        val riskScore = riskObj?.int("risk_score")
+        val riskScore = riskObj?.str("risk_score")?.toFloatOrNull()?.takeIf { it in 0f..100f }
 
         val ipType = when {
             isMobile -> EgressIpType.RESIDENTIAL
@@ -517,7 +623,7 @@ object EgressIpInspector {
         val ip = root.str("ip").ifBlank { return null }
         val isResidential = root.bool("isResidential")
         val isDataCenter = root.bool("isDataCenter")
-        val fraudScore = root.int("fraudScore")
+        val fraudScore = root.str("fraudScore").toFloatOrNull()?.takeIf { it in 0f..100f }
 
         val ipType = when {
             isResidential == true -> EgressIpType.RESIDENTIAL
@@ -547,7 +653,7 @@ object EgressIpInspector {
             quality = quality,
             abuserScore = fraudScore?.let { it / 100f },
             isDirect = isDirect,
-            source = "ippure",
+            source = "my.ippure.com",
             checkedAtMs = nowMs,
         )
     }
@@ -672,7 +778,9 @@ object EgressIpInspector {
 
     internal fun parseAbuserScore(raw: String?): Float? {
         if (raw.isNullOrBlank()) return null
-        return scoreNumberRegex.find(raw)?.groupValues?.getOrNull(1)?.toFloatOrNull()
+        val match = scoreNumberRegex.find(raw) ?: return null
+        val score = match.groupValues[1].toFloatOrNull()?.takeIf { it in 0f..100f } ?: return null
+        return if (match.groupValues[2] == "%" || score > 1f) score / 100f else score
     }
 
     internal fun evaluateQuality(
@@ -708,7 +816,7 @@ object EgressIpInspector {
 
     internal fun evaluateFraudScoreQuality(
         ipType: EgressIpType,
-        fraudScore: Int?,
+        fraudScore: Float?,
         isTor: Boolean,
         isVpn: Boolean,
         isProxy: Boolean,

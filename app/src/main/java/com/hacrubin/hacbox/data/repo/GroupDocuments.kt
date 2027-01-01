@@ -4,6 +4,7 @@ import com.hacrubin.hacbox.data.db.ProxyGroupEntity
 import com.hacrubin.hacbox.data.model.GroupFileExport
 import com.hacrubin.hacbox.data.model.ParsedFullPolicyGroupDto
 import com.hacrubin.hacbox.data.model.ParsedFullProxyDto
+import com.hacrubin.hacbox.data.parser.ParsedProxy
 import okio.Buffer
 import okio.source
 import java.io.IOException
@@ -47,7 +48,13 @@ internal fun ParsedFullPolicyGroupDto.initialSelection(refs: List<String>): Stri
 // The native parser validates the graph. Bind the returned indexes only to
 // rows inserted by this transaction, including forward references.
 internal fun ParsedFullProxyDto.localDetourRef(ids: List<Long>): String {
-    val index = dialerProxyIndex
+    return localDetourRef(dialerProxyName, dialerProxyIndex, ids)
+}
+
+internal fun ParsedProxy.localDetourRef(ids: List<Long>): String =
+    localDetourRef(dialerProxyName, dialerProxyIndex, ids)
+
+private fun localDetourRef(dialerProxyName: String, index: Int?, ids: List<Long>): String {
     if (index == null) {
         return when (dialerProxyName.trim().uppercase()) {
             "", "DIRECT", "PASS" -> ""

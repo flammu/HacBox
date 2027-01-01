@@ -14,6 +14,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,7 +37,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -50,6 +50,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
@@ -81,6 +85,8 @@ import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
+import com.hacrubin.hacbox.ui.components.PrismBottomSheet
+import com.hacrubin.hacbox.ui.components.PrismGroupedCard
 import com.hacrubin.hacbox.ui.components.PrismHairlineDivider
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismMotion
@@ -89,6 +95,8 @@ import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
 import com.hacrubin.hacbox.ui.components.PulsingStatusDot
 import com.hacrubin.hacbox.ui.components.QuietLatencyText
 import com.hacrubin.hacbox.ui.components.SectionHeader
+import com.hacrubin.hacbox.ui.components.PrismOverscrollStyle
+import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.components.prismCombinedPressable
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.i18n.HacBoxStrings
@@ -96,6 +104,7 @@ import com.hacrubin.hacbox.ui.i18n.LocalStrings
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
 import com.hacrubin.hacbox.ui.theme.MonoMetricStyle
 import kotlinx.coroutines.delay
+import java.util.Locale
 
 /**
  * Unified Prism Dashboard Hero Card (pure elevated surface, seamless single-zone flow):
@@ -119,20 +128,6 @@ fun FusedDashboardHeroSection(
     val egressState by coreController.egressIpState.collectAsStateWithLifecycle()
 
     var ipRevealed by rememberSaveable { mutableStateOf(false) }
-
-    var elapsedMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(coreState, connectedSinceMs, isActiveTab, lifecycleOwner) {
-        if (coreState == CoreState.RUNNING && connectedSinceMs > 0L && isActiveTab) {
-            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    elapsedMs = (System.currentTimeMillis() - connectedSinceMs).coerceAtLeast(0L)
-                    delay(1000L)
-                }
-            }
-        } else if (coreState != CoreState.RUNNING || connectedSinceMs <= 0L) {
-            elapsedMs = 0L
-        }
-    }
 
     val isRunning = coreState == CoreState.RUNNING
     val isTransitioning = coreState == CoreState.STARTING || coreState == CoreState.STOPPING
@@ -207,15 +202,11 @@ fun FusedDashboardHeroSection(
                     ) {
                         TinyTagPill(text = modeLabel)
                         if (isRunning) {
-                            Text(
-                                text = FormatUtils.formatDuration(elapsedMs),
-                                style = MonoMetricStyle.copy(
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            ClassicHeroUptimeText(
+                                coreController = coreController,
+                                coreState = coreState,
+                                connectedSinceMs = connectedSinceMs,
+                                isActiveTab = isActiveTab,
                             )
                         }
                     }
@@ -251,6 +242,31 @@ fun FusedDashboardHeroSection(
 }
 
 @Composable
+private fun ClassicHeroUptimeText(
+    coreController: CoreController,
+    coreState: CoreState,
+    connectedSinceMs: Long,
+    isActiveTab: Boolean,
+) {
+    val elapsedSec = rememberAlignedDashboardElapsedSec(
+        coreController = coreController,
+        coreState = coreState,
+        connectedSinceMs = connectedSinceMs,
+        isActiveTab = isActiveTab,
+    )
+    Text(
+        text = FormatUtils.formatDuration(elapsedSec * 1000L),
+        style = MonoMetricStyle.copy(
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+        ),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
 internal fun EgressRowSection(
     egressState: EgressIpUiState,
     ipRevealed: Boolean,
@@ -275,7 +291,7 @@ internal fun EgressRowSection(
             .heightIn(min = 72.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        // Primary row: Flag + IP + Type/Quality pills on left, Refresh on top-right
+        // Keep the IP and its quality indicator together at narrow widths.
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -334,16 +350,18 @@ internal fun EgressRowSection(
                         Spacer(Modifier.height(5.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             if (typeText.isNotEmpty()) {
-                                TinyTagPill(text = typeText)
+                                Text(
+                                    text = typeText,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
                             }
                             if (quality != EgressQualityGrade.UNKNOWN) {
-                                TinyTagPill(
-                                    text = "${strings.ipQualityPrefix}${qualityLabel(quality, strings)}",
-                                    accentTint = qualityColor(quality, surfaces.isDark),
-                                )
+                                IpMeter(quality, info?.fraudPoints(), strings, surfaces.isDark)
                             }
                         }
                     } else if (info == null && egressState.loading) {
@@ -365,7 +383,7 @@ internal fun EgressRowSection(
 
         // Dedicated full-width Organization row (generous width + tap to expand complete IP/Org/ASN/Region info)
         val orgText = formatOrgText(info)
-        if (info != null && orgText.isNotEmpty()) {
+        if (info != null) {
             Spacer(Modifier.height(9.dp))
             Row(
                 modifier = Modifier
@@ -385,7 +403,7 @@ internal fun EgressRowSection(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = strings.orgLabel,
+                        text = if (orgText.isNotBlank()) strings.orgLabel else strings.egressSourceLabel,
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -395,7 +413,7 @@ internal fun EgressRowSection(
                         softWrap = false,
                     )
                     Text(
-                        text = orgText,
+                        text = orgText.ifBlank { info.source.ifBlank { "--" } },
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -491,6 +509,15 @@ internal fun EgressRowSection(
                             )
                         }
                     }
+                    EgressDetailRow(strings.ipTypeLabelTitle, ipTypeLabel(info.ipType, strings).ifBlank { "--" })
+                    val risk = info.fraudPoints()
+                    if (info.source == "ipapi.is") info.riskPoints()?.let { rate ->
+                        EgressDetailRow(strings.ipAbuseRate, "${scoreText(rate)}%")
+                    }
+                    EgressDetailRow(
+                        strings.ipGradeLabel,
+                        formatIpGradeDetailText(info.quality, risk, strings),
+                    )
                     if (info.source.isNotBlank()) {
                         EgressDetailRow(
                             label = strings.egressSourceLabel,
@@ -555,6 +582,8 @@ fun OutboundModeAndNodeCard(
     policyGroupsEnabled: Boolean = false,
     policyModels: List<PolicyGroupDisplayModel> = emptyList(),
     selectedProfile: ProxyProfileEntity?,
+    isSmartModeActive: Boolean = false,
+    smartStrategy: String = "balanced",
     onOpenPolicyGroup: ((String) -> Unit)? = null,
     onTestPolicyGroup: ((String) -> Unit)? = null,
     onSelectOutboundMode: (OutboundMode) -> Unit,
@@ -704,13 +733,10 @@ fun OutboundModeAndNodeCard(
                                     onDismissRequest = { groupMenuOpen = false },
                                     offset = androidx.compose.ui.unit.IntOffset(0, 96),
                                     minWidth = 176.dp,
-                                    actions = policyModels.map { m ->
-                                        PrismMenuAction(
-                                            title = m.displayName,
-                                            selected = m.tag == activePolicyGroup.tag,
-                                            onClick = { coreController.setEgressTargetGroup(m.tag) },
-                                        )
-                                    },
+                                    actions = policyTargetActions(
+                                        policyModels, activePolicyGroup, strings.locateCurrentNode,
+                                        onOpenPolicyGroup, coreController::setEgressTargetGroup,
+                                    ),
                                 )
                             }
                         }
@@ -797,7 +823,7 @@ fun OutboundModeAndNodeCard(
                                 Spacer(Modifier.width(11.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     FlagSafeText(
-                                        text = selectedProfile.name,
+                                        text = if (isSmartModeActive) strings.smartModeTitle else selectedProfile.name,
                                         style = MaterialTheme.typography.titleSmall.copy(
                                             fontSize = 14.5.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -806,25 +832,49 @@ fun OutboundModeAndNodeCard(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    Spacer(Modifier.height(4.dp))
-                                    val isChain = selectedProfile.protocolEnum == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        TinyTagPill(
-                                            text = if (isChain) "CHAIN" else selectedProfile.protocolEnum.shortTag,
-                                            accentTint = MaterialTheme.colorScheme.primary,
-                                        )
-                                        if (!isChain) {
-                                            Text(
-                                                text = "${selectedProfile.server}:${selectedProfile.serverPort}",
+                                    if (isSmartModeActive) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            if (selectedProfile.protocol.isNotEmpty()) {
+                                                val isChain = selectedProfile.protocolEnum == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN
+                                                TinyTagPill(
+                                                    text = if (isChain) "CHAIN" else selectedProfile.protocolEnum.shortTag,
+                                                    accentTint = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                            FlagSafeText(
+                                                text = selectedProfile.name.ifBlank { smartStrategyLabel(smartStrategy, strings) },
                                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f, fill = false),
                                             )
+                                        }
+                                    } else if (selectedProfile.protocol.isNotEmpty()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        val isChain = selectedProfile.protocolEnum == com.hacrubin.hacbox.data.model.ProxyProtocol.CHAIN
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            TinyTagPill(
+                                                text = if (isChain) "CHAIN" else selectedProfile.protocolEnum.shortTag,
+                                                accentTint = MaterialTheme.colorScheme.primary,
+                                            )
+                                            if (!isChain) {
+                                                Text(
+                                                    text = selectedProfile.displayAddress(),
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1230,7 +1280,7 @@ internal fun qualityLabel(grade: EgressQualityGrade, strings: HacBoxStrings): St
 
 internal fun qualityColor(grade: EgressQualityGrade, isDark: Boolean): Color = when (grade) {
     EgressQualityGrade.EXCELLENT -> if (isDark) Color(0xFF34D399) else Color(0xFF15803D)
-    EgressQualityGrade.GOOD -> if (isDark) Color(0xFF4ADE80) else Color(0xFF16A34A)
+    EgressQualityGrade.GOOD -> if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
     EgressQualityGrade.FAIR -> if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
     EgressQualityGrade.RISK -> if (isDark) Color(0xFFF87171) else Color(0xFFDC2626)
     EgressQualityGrade.UNKNOWN -> Color.Gray
@@ -1239,4 +1289,342 @@ internal fun qualityColor(grade: EgressQualityGrade, isDark: Boolean): Color = w
 internal fun formatOrgText(info: EgressIpInfo?): String {
     if (info == null) return ""
     return info.org.ifBlank { info.asn }
+}
+
+internal fun EgressIpInfo.fraudPoints() = riskPoints()?.takeUnless { source == "ipapi.is" }
+
+internal fun EgressIpInfo.riskPoints() = abuserScore?.takeIf { it in 0f..1f }?.let { it * 100 }
+
+internal fun scoreText(points: Float): String = when {
+    points > 0f && points < 0.01f -> "<0.01"
+    points > 99.99f && points < 100f -> ">99.99"
+    else -> String.format(Locale.ROOT, "%.2f", points).trimEnd('0').trimEnd('.')
+}
+
+internal fun formatIpMeterText(
+    grade: EgressQualityGrade,
+    risk: Float?,
+    strings: HacBoxStrings,
+): String {
+    val gradeText = qualityLabel(grade, strings)
+    if (risk == null) return gradeText
+    val riskText = "${scoreText(risk)}%"
+    if (grade == EgressQualityGrade.RISK) return "$gradeText $riskText"
+    return "$gradeText ${strings.ipRiskLabel} $riskText"
+}
+
+internal fun formatIpGradeDetailText(
+    grade: EgressQualityGrade,
+    risk: Float?,
+    strings: HacBoxStrings,
+): String {
+    val gradeText = qualityLabel(grade, strings)
+    if (risk != null) {
+        val riskPart = "${strings.ipRiskLabel} ${scoreText(risk)}/100"
+        return if (gradeText.isNotBlank()) "$gradeText ($riskPart)" else riskPart
+    }
+    return gradeText.ifBlank { "--" }
+}
+
+@Composable
+internal fun IpMeter(grade: EgressQualityGrade, risk: Float?, strings: HacBoxStrings, dark: Boolean) {
+    val lit = when (grade) {
+        EgressQualityGrade.EXCELLENT -> 4
+        EgressQualityGrade.GOOD -> 3
+        EgressQualityGrade.FAIR -> 2
+        EgressQualityGrade.RISK -> 1
+        EgressQualityGrade.UNKNOWN -> 0
+    }
+    val tint = qualityColor(grade, dark)
+    val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+    val labelText = formatIpMeterText(grade, risk, strings)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Canvas(Modifier.width(38.dp).height(5.dp)) {
+            val gap = 2.dp.toPx()
+            val w = (size.width - 3 * gap) / 4
+            repeat(4) { index ->
+                drawRoundRect(
+                    if (index < lit) tint else muted,
+                    Offset(index * (w + gap), 0f),
+                    Size(w, size.height),
+                    CornerRadius(2.dp.toPx()),
+                )
+            }
+        }
+        Text(
+            text = labelText,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+            color = tint,
+            maxLines = 1,
+        )
+    }
+}
+
+internal fun formatCompactIpQualityText(
+    grade: EgressQualityGrade,
+    risk: Float?,
+    strings: HacBoxStrings,
+): String {
+    if (risk != null) return "${scoreText(risk)}%"
+    return qualityLabel(grade, strings)
+}
+
+@Composable
+internal fun CompactIpQualityBars(
+    grade: EgressQualityGrade,
+    dark: Boolean,
+    widthDp: Float = 26f,
+    heightDp: Float = 4f,
+) {
+    val lit = when (grade) {
+        EgressQualityGrade.EXCELLENT -> 4
+        EgressQualityGrade.GOOD -> 3
+        EgressQualityGrade.FAIR -> 2
+        EgressQualityGrade.RISK -> 1
+        EgressQualityGrade.UNKNOWN -> 0
+    }
+    if (lit == 0) return
+    val tint = qualityColor(grade, dark)
+    val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+    Canvas(Modifier.width(widthDp.dp).height(heightDp.dp)) {
+        val gap = 1.5.dp.toPx()
+        val w = (size.width - 3 * gap) / 4
+        repeat(4) { index ->
+            drawRoundRect(
+                if (index < lit) tint else muted,
+                Offset(index * (w + gap), 0f),
+                Size(w, size.height),
+                CornerRadius(2.dp.toPx()),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun EgressIpDetailSheet(
+    egressState: EgressIpUiState,
+    onCopyIp: (String) -> Unit,
+    onRefreshIp: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val strings = LocalStrings.current
+    val surfaces = LocalPrismSurfaces.current
+    val view = LocalView.current
+    val scrollState = rememberScrollState()
+    val info = egressState.info
+
+    PrismBottomSheet(
+        onDismiss = onDismiss,
+        containerColor = surfaces.page,
+        maxHeightFraction = 0.82f,
+        canScrollBackward = { scrollState.value > 0 },
+        header = { requestDismiss ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 16.dp, top = 4.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = strings.egressDetailsTitle,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    IpRefreshMiniButton(loading = egressState.loading, onClick = onRefreshIp)
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(surfaces.block)
+                            .prismPressable(scaleDown = 0.88f, onClick = requestDismiss),
+                    ) {
+                        HacIcon(
+                            glyph = HacGlyph.Close,
+                            size = 15.dp,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        },
+    ) { headerPadding, bottomPadding, allowTopOverscroll ->
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .prismVerticalOverscroll(
+                    style = PrismOverscrollStyle.SHEET,
+                    allowTopOverscroll = allowTopOverscroll(),
+                )
+                .verticalScroll(scrollState)
+                .padding(start = 16.dp, end = 16.dp, top = headerPadding + 8.dp, bottom = bottomPadding + 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (info == null) {
+                PrismGroupedCard {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 22.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = when {
+                                egressState.loading -> strings.egressDetecting
+                                egressState.error != null -> strings.egressTapToRetry
+                                else -> "--"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            } else {
+                // Hero summary card
+                PrismGroupedCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CountryFlagIcon(
+                                countryCode = info.countryCode,
+                                width = 36.dp,
+                                height = 24.dp,
+                                cornerRadius = 5.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = info.ip,
+                                    style = MonoMetricStyle.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val typeText = ipTypeLabel(info.ipType, strings)
+                                if (typeText.isNotEmpty() || info.quality != EgressQualityGrade.UNKNOWN) {
+                                    Spacer(Modifier.height(5.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        if (typeText.isNotEmpty()) {
+                                            Text(
+                                                text = typeText,
+                                                style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        if (info.quality != EgressQualityGrade.UNKNOWN) {
+                                            IpMeter(info.quality, info.fraudPoints(), strings, surfaces.isDark)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(surfaces.block)
+                                .prismPressable(scaleDown = 0.88f) {
+                                    HacHaptics.actionConfirm(view)
+                                    onCopyIp(info.ip)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            HacIcon(
+                                glyph = HacGlyph.Copy,
+                                size = 15.dp,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                // Detailed metadata card
+                PrismGroupedCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        EgressDetailRow(
+                            label = strings.orgLabel,
+                            value = info.org.ifBlank { "--" },
+                            multiLine = true,
+                        )
+                        if (info.asn.isNotBlank()) {
+                            EgressDetailRow(label = "ASN", value = info.asn, mono = true)
+                        }
+                        val locationText = buildList {
+                            if (info.country.isNotBlank()) add(info.country)
+                            else if (info.countryCode.isNotBlank()) add(info.countryCode)
+                            if (info.city.isNotBlank() && !info.city.equals(info.country, ignoreCase = true)) {
+                                add(info.city)
+                            }
+                        }.joinToString(", ")
+                        if (locationText.isNotEmpty()) {
+                            EgressDetailRow(label = strings.egressLocationLabel, value = locationText)
+                        }
+                        EgressDetailRow(
+                            label = strings.ipTypeLabelTitle,
+                            value = ipTypeLabel(info.ipType, strings).ifBlank { "--" },
+                        )
+                        val risk = info.fraudPoints()
+                        if (info.source == "ipapi.is") {
+                            info.riskPoints()?.let { rate ->
+                                EgressDetailRow(strings.ipAbuseRate, "${scoreText(rate)}%")
+                            }
+                        }
+                        EgressDetailRow(
+                            label = strings.ipGradeLabel,
+                            value = formatIpGradeDetailText(info.quality, risk, strings),
+                        )
+                        if (info.source.isNotBlank()) {
+                            EgressDetailRow(label = strings.egressSourceLabel, value = info.source, mono = true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun policyTargetActions(
+    groups: List<PolicyGroupDisplayModel>,
+    active: PolicyGroupDisplayModel?,
+    locateTitle: String,
+    onLocate: ((String) -> Unit)?,
+    onObserve: (String) -> Unit,
+): List<PrismMenuAction> = buildList {
+    if (active != null && onLocate != null) {
+        add(PrismMenuAction(title = locateTitle, glyph = HacGlyph.Locate, onClick = { onLocate(active.tag) }))
+    }
+    groups.forEach { group ->
+        add(PrismMenuAction(
+            title = group.displayName,
+            selected = group.tag == active?.tag,
+            onClick = { onObserve(group.tag) },
+        ))
+    }
 }

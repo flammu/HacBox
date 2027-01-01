@@ -1105,6 +1105,18 @@ func normalizeRoutingForHash(in routingData) routingData {
 		if a.DomainKeywords != b.DomainKeywords {
 			return a.DomainKeywords < b.DomainKeywords
 		}
+		if a.Invert != b.Invert {
+			return !a.Invert
+		}
+		if a.Protocols != b.Protocols {
+			return a.Protocols < b.Protocols
+		}
+		if a.SourceIpCidrs != b.SourceIpCidrs {
+			return a.SourceIpCidrs < b.SourceIpCidrs
+		}
+		if a.DomainRegexes != b.DomainRegexes {
+			return a.DomainRegexes < b.DomainRegexes
+		}
 		if a.IpCidrs != b.IpCidrs {
 			return a.IpCidrs < b.IpCidrs
 		}
@@ -2516,15 +2528,11 @@ func (e *Engine) ComposePushPayload(
 
 	// P1-01 & P1-07: Maintain node/group reference consistency across cloud modules on split pushes,
 	// rejecting corrupted remote dependent modules instead of laundering them into valid empties.
-	if slices.Contains(pushed, ModuleSubscriptions) {
-		groupRec := emptyGroupReconciliation()
-		nodeRec := emptyNodeReconciliation()
-		if prevRemoteSubsOK {
-			groupRec = buildPreservedGroupReconciliation(prevRemoteSubs.Groups, local.Groups)
-			nodeRec = buildPreservedNodeReconciliationWithGroups(
-				prevRemoteSubs.Profiles, local.Profiles, &groupRec, prevRemoteSubs.Groups, local.Groups,
-			)
-		}
+	if slices.Contains(pushed, ModuleSubscriptions) && prevRemoteSubsOK {
+		groupRec := buildPreservedGroupReconciliation(prevRemoteSubs.Groups, local.Groups)
+		nodeRec := buildPreservedNodeReconciliationWithGroups(
+			prevRemoteSubs.Profiles, local.Profiles, &groupRec, prevRemoteSubs.Groups, local.Groups,
+		)
 		for _, depID := range depMods {
 			if slices.Contains(pushed, depID) {
 				continue
@@ -2675,6 +2683,16 @@ func (e *Engine) ComposePushPayload(
 
 func remoteOrNil(p *SyncPayload) *SyncPayload { return p }
 
+// PullNodeReconciliation reports how local profile IDs reconciled against
+// remote profile IDs when ApplyPullPayloadDetailed applied ModuleSubscriptions.
+type PullNodeReconciliation struct {
+	Applied     bool
+	Confirmed   map[int64]int64
+	Remap       map[int64]int64
+	StaleIDs    map[int64]struct{}
+	ValidNewIDs map[int64]struct{}
+}
+
 // ApplyPullPayload selectively restores ONLY `selectedModules` from `remote` onto `local`,
 // skipping incompatible platform modules and leaving all unselected local domains untouched.
 func (e *Engine) ApplyPullPayload(
@@ -2683,16 +2701,29 @@ func (e *Engine) ApplyPullPayload(
 	selectedModules []string,
 	platform string,
 ) (SyncState, []string, error) {
+	next, applied, _, err := e.ApplyPullPayloadDetailed(local, remote, selectedModules, platform)
+	return next, applied, err
+}
+
+// ApplyPullPayloadDetailed behaves like ApplyPullPayload and also returns the
+// profile ID reconciliation details needed to remap and tombstone node traffic.
+func (e *Engine) ApplyPullPayloadDetailed(
+	local SyncState,
+	remote *SyncPayload,
+	selectedModules []string,
+	platform string,
+) (SyncState, []string, PullNodeReconciliation, error) {
+	var pullRec PullNodeReconciliation
 	if strings.TrimSpace(platform) == "" {
 		platform = runtime.GOOS
 	}
 	next := cloneSyncState(local)
 	if remote == nil {
-		return next, nil, fmt.Errorf("empty remote payload")
+		return next, nil, pullRec, fmt.Errorf("empty remote payload")
 	}
 	selected := NormalizeModuleSelection(selectedModules)
 	if len(selected) == 0 {
-		return local, nil, fmt.Errorf("unknown sync module selection")
+		return local, nil, pullRec, fmt.Errorf("unknown sync module selection")
 	}
 	modules := e.NormalizePayload(remote)
 	subEnv, subPresent := modules[ModuleSubscriptions]
@@ -2709,7 +2740,7 @@ func (e *Engine) ApplyPullPayload(
 			continue
 		}
 		if err := validateModuleStructureForPlatform(id, env, platform); err != nil {
-			return local, nil, err
+			return local, nil, pullRec, err
 		}
 	}
 
@@ -2737,7 +2768,7 @@ func (e *Engine) ApplyPullPayload(
 	var routes routingData
 	if env, ok := modules[ModuleRouting]; ok && env.Version == 1 && slices.Contains(selected, ModuleRouting) {
 		if err := json.Unmarshal(env.Data, &routes); err != nil {
-			return local, nil, err
+			return local, nil, pullRec, err
 		}
 	}
 	var applied []string
@@ -2775,7 +2806,7 @@ func (e *Engine) ApplyPullPayload(
 		}
 		didApply, err := mod.Apply(&next, env, platform)
 		if err != nil {
-			return local, nil, err
+			return local, nil, pullRec, err
 		}
 		if didApply {
 			if !includeSubscriptions && id == ModuleRouting {
@@ -2804,7 +2835,7 @@ func (e *Engine) ApplyPullPayload(
 							continue
 						}
 						idx, exists := localIdxByID[localGID]
-						if !exists || !next.Groups[idx].PendingSyncRouting || strings.EqualFold(next.Groups[idx].ImportMode, "FULL_CONFIG") {
+						if !exists || (!next.Groups[idx].PendingSyncRouting && !strings.EqualFold(next.Groups[idx].ImportMode, "FULL_CONFIG")) {
 							continue
 						}
 						start := len(restoredSubRules)
@@ -2851,9 +2882,14 @@ func (e *Engine) ApplyPullPayload(
 				for _, g := range local.Groups {
 					eligible[g.ID] = g.PendingSyncRouting || strings.EqualFold(g.ImportMode, "FULL_CONFIG")
 				}
-				for _, pg := range preservedSubPolicyGroups {
-					delete(eligible, pg.OriginGroupId)
+				// Replace only matched subscriptions represented by incoming policies.
+				replace := map[int64]bool{}
+				for _, pg := range next.PolicyGroups {
+					if gid, ok := incomingGroupRec.confirmed[pg.OriginGroupId]; ok && eligible[gid] {
+						replace[gid] = true
+					}
 				}
+				preservedSubPolicyGroups = slices.DeleteFunc(preservedSubPolicyGroups, func(pg model.PolicyGroup) bool { return replace[pg.OriginGroupId] })
 				for _, pg := range next.PolicyGroups {
 					if gid, ok := incomingGroupRec.confirmed[pg.OriginGroupId]; ok && eligible[gid] {
 						pg.ID = 0
@@ -2953,12 +2989,21 @@ func (e *Engine) ApplyPullPayload(
 			next.Settings.OverrideJson = nodeRec.reconcileOverrideJSON(next.Settings.OverrideJson)
 		}
 	}
+	if slices.Contains(applied, ModuleSubscriptions) {
+		pullRec = PullNodeReconciliation{
+			Applied:     true,
+			Confirmed:   nodeRec.confirmed,
+			Remap:       nodeRec.remap,
+			StaleIDs:    nodeRec.staleIDs,
+			ValidNewIDs: nodeRec.validNewIDs,
+		}
+	}
 	if slices.Contains(applied, ModulePolicyGroups) {
 		restoreLocalSelections(local.PolicyGroups, &next, groupRec, nodeRec)
 	}
 	next.Settings.SyncLastAtMs = model.NowMs()
 	next.Settings.SyncLastDevice = remote.DeviceName
-	return next, applied, nil
+	return next, applied, pullRec, nil
 }
 
 // Cloud telemetry is absent or belongs to another device, including in v1
@@ -3509,6 +3554,20 @@ func reconcileSelectedSettings(
 	newGroups []model.ProxyGroup,
 	newProfiles []model.ProxyProfile,
 ) {
+	dst.SmartMode = dst.SmartMode.RemapGroups(groupRec.remapOriginGroupID)
+	if smart := &dst.SmartMode; smart.Active {
+		mapped, ok := groupRec.remapOriginGroupID(smart.ActiveGroupID)
+		smart.Active, smart.ActiveGroupID = false, 0
+		eligible, err := smart.EffectiveForGroup(mapped).CandidateFilter()
+		if ok && err == nil {
+			for _, p := range newProfiles {
+				if p.ID > 0 && p.GroupID == mapped && eligible(p.Name, string(p.Protocol)) {
+					smart.Active, smart.ActiveGroupID = true, mapped
+					break
+				}
+			}
+		}
+	}
 	profileGroup := make(map[int64]int64, len(newProfiles))
 	profilesByGroup := make(map[int64][]int64, len(newGroups))
 	for _, p := range newProfiles {
@@ -3557,6 +3616,9 @@ func reconcileSelectedSettings(
 		}
 	}
 
+	if dst.SmartMode.Active && dst.SmartMode.ActiveGroupID != dst.SelectedGroupId {
+		dst.SmartMode.Active, dst.SmartMode.ActiveGroupID = false, 0
+	}
 	if len(dst.LastProfileByGroup) > 0 {
 		nextLast := make(map[int64]int64, len(dst.LastProfileByGroup))
 		for oldGid, oldPid := range dst.LastProfileByGroup {
@@ -3606,20 +3668,8 @@ func (r preservedNodeReconciliation) reconcileFinal(ref string) string {
 	return "block"
 }
 func (r preservedNodeReconciliation) reconcileRuleOutbound(outbound string) string {
-	trimmed := strings.TrimSpace(outbound)
-	rest, ok := strings.CutPrefix(trimmed, "node:")
-	if !ok {
-		return outbound
-	}
-	id, err := strconv.ParseInt(rest, 10, 64)
-	if err != nil || id <= 0 {
-		return outbound
-	}
-	nextID, ok := r.confirmed[id]
-	if !ok {
-		return "proxy"
-	}
-	return "node:" + strconv.FormatInt(nextID, 10)
+	// An unconfirmed node must not inherit a selector that can point to direct.
+	return r.reconcileFinal(topology.CanonicalRuleTarget(outbound))
 }
 
 func (r preservedNodeReconciliation) reconcilePolicyGroup(pg model.PolicyGroup, groupRec *preservedGroupReconciliation) model.PolicyGroup {

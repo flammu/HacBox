@@ -38,6 +38,7 @@ func TopologyProfiles(profiles []model.ProxyProfile) []topology.ProfileInput {
 			Protocol:        proto,
 			Config:          p.Config.TopologyConfig(),
 			OrderIndex:      p.OrderIndex,
+			LatencyMs:       p.LatencyMs,
 		}
 	}
 	return out
@@ -252,7 +253,7 @@ func BuildRuntimeConfigWithScopedTopology(
 	isDirectOnly := strings.EqualFold(settings.OutboundMode, "DIRECT")
 	usePolicyGroups := settings.PolicyGroupsEnabled && len(policyGroups) > 0 && !isDirectOnly
 
-	if !isDirectOnly && !usePolicyGroups {
+	if !isDirectOnly && !usePolicyGroups && !(settings.SmartMode.Enabled && settings.SmartMode.Active && !settings.PolicyGroupsEnabled) {
 		for _, p := range profiles {
 			if p.ID == activeProfileID && p.Config.Protocol == model.ProtocolCustom && strings.TrimSpace(p.Config.RawSingBoxJson) != "" {
 				return &RuntimeBuildOutput{
@@ -283,6 +284,10 @@ func BuildRuntimeConfigWithScopedTopology(
 			if strings.EqualFold(strings.TrimSpace(r.Outbound), TailscaleEndpointTag) && !settings.Tailscale.Enabled {
 				continue
 			}
+			r = NormalizeRule(r)
+			if !validRuleFilters(r) {
+				return nil, fmt.Errorf("invalid port or network in rule %q", r.Name)
+			}
 			enabledRules = append(enabledRules, r)
 			ruleOutbounds = append(ruleOutbounds, r.Outbound)
 		}
@@ -312,9 +317,13 @@ func BuildRuntimeConfigWithScopedTopology(
 	}
 
 	serverStrat := domainStrategyValue(settings.ServerDomainStrategy)
+	if !isDirectOnly && !settings.PolicyGroupsEnabled && settings.SmartMode.Active && settings.SmartMode.Enabled && settings.SmartMode.ForGroup(resolvedActiveGroupID, false) == nil {
+		return nil, fmt.Errorf("smart: invalid fallback group")
+	}
 	compiled, err := topology.Compile(topology.CompileRequest{
 		ActiveProfileID:      activeProfileID,
 		ActiveGroupID:        resolvedActiveGroupID,
+		Smart:                settings.SmartMode.ForGroup(resolvedActiveGroupID, settings.PolicyGroupsEnabled),
 		Profiles:             TopologyProfiles(profiles),
 		PolicyGroups:         topoGroups,
 		AllPolicyGroups:      allTopoGroups,
@@ -370,10 +379,7 @@ func BuildRuntimeConfigWithScopedTopology(
 	clientInbounds := runtimeClientInbounds(settings.TunEnabled)
 
 	root := map[string]any{
-		"log": map[string]any{
-			"level":     "info",
-			"timestamp": false,
-		},
+		"log": buildLogObject(settings),
 	}
 
 	if useFakeIp || settings.TunEnabled || compiled.MultiGroupMode {
@@ -615,6 +621,7 @@ func BuildRuntimeConfigWithScopedTopology(
 		needDirectResolve := settings.EnableDnsRouting &&
 			!strings.EqualFold(strings.TrimSpace(settings.DirectDns), "local") &&
 			!(settings.ResolveDestination && !settings.EnableFakeDns)
+		localSuffixes := mixedLocalSuffixes(settings)
 		if strings.EqualFold(settings.OutboundMode, "RULE") {
 			for _, r := range enabledRules {
 				mapped := r
@@ -625,14 +632,20 @@ func BuildRuntimeConfigWithScopedTopology(
 				} else if strings.EqualFold(strings.TrimSpace(r.Outbound), "proxy") {
 					mapped.Outbound = compiled.PrimaryTag
 				}
-				routeRules = append(routeRules, buildRouteRulesWithDirectResolve(mapped, activeRuleSetTags, directStrat, needDirectResolve)...)
+				routeRules = append(routeRules, buildRouteRulesWithDirectResolve(mapped, activeRuleSetTags, directStrat, needDirectResolve, localSuffixes)...)
+			}
+			if strings.EqualFold(settings.ResolvedDefaultOutbound, "direct") && len(localSuffixes) > 0 {
+				routeRules = append(routeRules, localResolve(localSuffixes))
 			}
 		} else if isDirectOnly && needDirectResolve && settings.BypassLanInCore {
+			// The DNS router already sends local suffixes to dns-local.
 			resolveRule := map[string]any{"action": "resolve"}
 			if directStrat != "" {
 				resolveRule["strategy"] = directStrat
 			}
 			routeRules = append(routeRules, resolveRule)
+		} else if isDirectOnly && len(localSuffixes) > 0 {
+			routeRules = append(routeRules, localResolve(localSuffixes))
 		}
 	}
 

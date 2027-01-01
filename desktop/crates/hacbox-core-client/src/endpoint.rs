@@ -92,6 +92,11 @@ pub fn is_service_endpoint_fresh(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let windows_staged_service = input.platform == PlatformKind::Windows
+        && std::env::var("ProgramFiles").is_ok_and(|root| {
+            normalize_path_for_platform(ep_path, PlatformKind::Windows)
+                == windows_service_path(&root)
+        });
     let linux_staged_service = input.platform == PlatformKind::Linux
         && normalize_path_for_platform(ep_path, PlatformKind::Linux)
             == normalize_path_for_platform(LINUX_INSTALLED_CORE_BIN, PlatformKind::Linux);
@@ -100,7 +105,9 @@ pub fn is_service_endpoint_fresh(
         let same_path = normalize_path_for_platform(ep_path, input.platform)
             == normalize_path_for_platform(input.expected_binary_path, input.platform);
         if !same_path
-            && !(linux_staged_service && !expected_sha.is_empty() && ep_sha == expected_sha)
+            && !((linux_staged_service || windows_staged_service)
+                && !expected_sha.is_empty()
+                && ep_sha == expected_sha)
         {
             return ServiceEndpointFreshnessResult {
                 fresh: false,
@@ -212,6 +219,11 @@ pub fn parse_loopback_port(addr: &str) -> Option<u16> {
     if port == 0 { None } else { Some(port) }
 }
 
+fn windows_service_path(root: &str) -> String {
+    let root = normalize_path_for_platform(root, PlatformKind::Windows);
+    format!(r"{root}\hacboxservice\hacbox-core.exe")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +237,18 @@ mod tests {
             started_at: 10_000,
             binary_path: Some(bin.into()),
             binary_sha256: sha.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn program_files_trailing_separator_does_not_change_service_identity() {
+        let expected = r"c:\program files\hacboxservice\hacbox-core.exe";
+        for root in [
+            r"C:\Program Files",
+            r"C:\Program Files\",
+            "C:/Program Files/",
+        ] {
+            assert_eq!(windows_service_path(root), expected);
         }
     }
 

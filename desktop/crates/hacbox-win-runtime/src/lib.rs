@@ -6,7 +6,7 @@ pub mod sysproxy;
 pub mod sysproxy_watch;
 pub mod updater_plan;
 
-pub use bypass::{extract_direct_bypass_arg, resolve_active_scoped_rules};
+pub use bypass::extract_direct_bypass_arg;
 pub use heap::{
     WinHeapOpGuard, compact_process_heap, is_heap_op_running, optimize_and_compact_if_idle,
     optimize_if_idle, optimize_windows_heaps, try_acquire_heap_op,

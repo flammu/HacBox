@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -37,7 +36,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,14 +55,19 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.hacrubin.hacbox.HacBoxApp
+import com.hacrubin.hacbox.data.db.ProxyGroupEntity
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.db.RoutingRuleEntity
 import com.hacrubin.hacbox.data.model.AppSettings
+import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.repo.RuleSetManager
+import kotlinx.coroutines.flow.flowOf
 import com.hacrubin.hacbox.ui.components.FlCard
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
@@ -79,10 +82,12 @@ import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismMenuAction
 import com.hacrubin.hacbox.ui.components.PrismSearchBar
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismSettingRow
 import com.hacrubin.hacbox.ui.components.PrismSwitchRow
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
@@ -91,6 +96,35 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+internal fun filterScopedChainProfiles(
+    profiles: List<ProxyProfileEntity>,
+    groups: List<ProxyGroupEntity>,
+    originGroupId: Long,
+    selectedGroupId: Long,
+    currentOutbound: String,
+    initialOutbound: String = currentOutbound,
+): List<ProxyProfileEntity> {
+    val scopeGroupId = if (originGroupId > 0L) originGroupId else selectedGroupId
+    val manualGroupIds = groups.asSequence()
+        .filter { it.groupType == GroupType.MANUAL }
+        .mapTo(HashSet()) { it.id }
+    val preservedIds = buildSet {
+        for (raw in listOf(currentOutbound, initialOutbound)) {
+            raw.nodeReferenceId()?.let(::add)
+        }
+    }
+    val filtered = profiles.filter { profile ->
+        if (profile.protocolEnum != ProxyProtocol.CHAIN) return@filter false
+        if (profile.id in preservedIds) return@filter true
+        if (scopeGroupId > 0L && profile.groupId == scopeGroupId) return@filter true
+        profile.groupId in manualGroupIds
+    }
+    if (preservedIds.isEmpty()) return filtered
+    // Keep preserved selections ahead of the take(16) menu slice so existing assignments never disappear.
+    val (preserved, others) = filtered.partition { it.id in preservedIds }
+    return preserved + others
+}
 
 /**
  * Full-page secondary Routing Rule editor mirroring [ProfileEditorScreen]:
@@ -121,8 +155,10 @@ fun RuleEditorScreen(
     val initialDisplayName = remember(initial.id, initial.name, strings) {
         if (initial.id > 0L) strings.presetRuleDisplayName(initial.name) else initial.name
     }
+    val initialOutbound = remember(initial) { initial.outbound.ifBlank { "direct" } }
+    val initialNetwork = remember(initial) { initial.network.trim().lowercase() }
     var name by remember(initial) { mutableStateOf(initialDisplayName) }
-    var outbound by remember(initial) { mutableStateOf(initial.outbound.ifBlank { "direct" }) }
+    var outbound by remember(initial) { mutableStateOf(initialOutbound) }
     var ruleSets by remember(initial) { mutableStateOf(initial.ruleSets) }
     var packages by remember(initial) { mutableStateOf(initial.packages) }
     var domainSuffixes by remember(initial) { mutableStateOf(initial.domainSuffixes) }
@@ -130,13 +166,30 @@ fun RuleEditorScreen(
     var domainKeywords by remember(initial) { mutableStateOf(initial.domainKeywords) }
     var ipCidrs by remember(initial) { mutableStateOf(initial.ipCidrs) }
     var ports by remember(initial) { mutableStateOf(initial.ports) }
-    var network by remember(initial) { mutableStateOf(initial.network.trim().lowercase()) }
+    var network by remember(initial) { mutableStateOf(initialNetwork) }
     var enabled by remember(initial) { mutableStateOf(initial.enabled) }
 
     var outboundMenuOpen by remember { mutableStateOf(false) }
     var networkMenuOpen by remember { mutableStateOf(false) }
     var ruleSetPickerOpen by remember { mutableStateOf(false) }
     var appPickerOpen by remember { mutableStateOf(false) }
+
+    val hasUnsavedChanges = name.trim() != initialDisplayName.trim() ||
+        outbound != initialOutbound ||
+        ruleSets.trim() != initial.ruleSets.trim() ||
+        packages.trim() != initial.packages.trim() ||
+        domainSuffixes.trim() != initial.domainSuffixes.trim() ||
+        domains.trim() != initial.domains.trim() ||
+        domainKeywords.trim() != initial.domainKeywords.trim() ||
+        ipCidrs.trim() != initial.ipCidrs.trim() ||
+        ports.trim() != initial.ports.trim() ||
+        network != initialNetwork ||
+        enabled != initial.enabled
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = ruleSetPickerOpen || appPickerOpen,
+    )
 
     val selectedPackageList = remember(packages) {
         SingBoxConfigBuilder.splitTokens(packages).distinct()
@@ -150,7 +203,7 @@ fun RuleEditorScreen(
         }
     }
 
-    val sharedInstalledApps by InstalledAppsCache.appsFlow.collectAsState()
+    val sharedInstalledApps by InstalledAppsCache.appsFlow.collectAsStateWithLifecycle()
     var installedApps by remember { mutableStateOf(InstalledAppsCache.apps ?: emptyList()) }
     var fallbackAppLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var appsLoading by remember { mutableStateOf(false) }
@@ -301,31 +354,27 @@ fun RuleEditorScreen(
         InstalledAppsPermission.isRomRuntimePermissionDeclared(context)
     }
 
+    val groupsFlow = remember(context) {
+        (context.applicationContext as? HacBoxApp)?.repository?.groupsFlow ?: flowOf(emptyList())
+    }
+    val proxyGroups by groupsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val profileById = remember(profiles) { profiles.associateBy { it.id } }
-    val chainProfiles = remember(profiles) {
-        profiles.filter { it.protocolEnum == ProxyProtocol.CHAIN }
+    val chainProfiles = remember(profiles, proxyGroups, initial.originGroupId, settings.selectedGroupId, outbound, initial.outbound) {
+        filterScopedChainProfiles(
+            profiles = profiles,
+            groups = proxyGroups,
+            originGroupId = initial.originGroupId,
+            selectedGroupId = settings.selectedGroupId,
+            currentOutbound = outbound,
+            initialOutbound = initial.outbound,
+        )
     }
     val selectedTagSet = remember(ruleSets) {
         SingBoxConfigBuilder.splitTokens(ruleSets).toSet()
     }
 
-    fun outboundDisplayLabel(raw: String): String {
-        val t = raw.trim()
-        return when {
-            t.equals("direct", ignoreCase = true) -> strings.outboundDirectLabel
-            t.equals("block", ignoreCase = true) -> strings.outboundBlockLabel
-            t.equals("proxy", ignoreCase = true) -> strings.outboundProxyLabel
-            t.equals("tailscale", ignoreCase = true) -> strings.tailscaleOutboundLabel
-            t.startsWith("pg:") -> stripLeadingGroupEmoji(t.removePrefix("pg:"), stripEmojis)
-            t.startsWith("node:") -> {
-                val pid = t.removePrefix("node:").toLongOrNull()
-                pid?.let { profileById[it]?.name }
-                    ?.let { stripLeadingGroupEmoji(it, stripEmojis) }
-                    ?: (if (isEnglish) "Missing node" else "已失效节点")
-            }
-            else -> stripLeadingGroupEmoji(t, stripEmojis).ifBlank { strings.outboundProxyLabel }
-        }
-    }
+    fun outboundDisplayLabel(raw: String): String =
+        routeOutboundLabel(raw, profileById, stripEmojis, strings).ifBlank { strings.outboundProxyLabel }
 
     fun networkDisplayLabel(raw: String): String = when (raw.lowercase()) {
         "tcp" -> "TCP"
@@ -368,7 +417,6 @@ fun RuleEditorScreen(
 
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     val listState = rememberLazyListState()
     val headerNeedsBlur by remember(listState) { derivedStateOf { listState.canScrollBackward } }
@@ -388,12 +436,13 @@ fun RuleEditorScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 10.dp,
-                    bottom = navBarBottom + 40.dp,
+                    bottom = 32.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -730,7 +779,7 @@ fun RuleEditorScreen(
             title = if (initial.id == 0L) strings.newRoutingRule else strings.editRoutingRule,
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(
@@ -1028,6 +1077,7 @@ fun RuleEditorScreen(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .weight(1f, fill = false)
                             .heightIn(max = 340.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {

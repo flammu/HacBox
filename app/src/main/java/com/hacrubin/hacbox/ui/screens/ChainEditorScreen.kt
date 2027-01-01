@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -66,9 +69,11 @@ import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDialogActionMode
 import com.hacrubin.hacbox.ui.components.PrismHeaderDefaults
 import com.hacrubin.hacbox.ui.components.PrismSecondaryHeader
+import com.hacrubin.hacbox.ui.components.rememberUnsavedChangesBackHandler
 import com.hacrubin.hacbox.ui.components.PrismTextField
 import com.hacrubin.hacbox.ui.components.PrismTopIconButton
 import com.hacrubin.hacbox.ui.components.ProtocolBadge
+import com.hacrubin.hacbox.ui.components.prismImeAndNavPadding
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismVerticalOverscroll
 import com.hacrubin.hacbox.ui.i18n.LocalStrings
@@ -85,6 +90,7 @@ private val ChainTrackColumnWidth = 60.dp
  * Continuous edge-to-edge track axis, inline relay insertion (no ghost slots on cancel),
  * always-deletable extra hops, zero Material ripples, and zero explanatory clutter.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChainEditorScreen(
     initialId: Long,
@@ -107,15 +113,15 @@ fun ChainEditorScreen(
     val stripEmojis = settings.stripGroupEmojis
 
     var name by remember { mutableStateOf(initialName) }
-    var slots by remember {
+    val initialSlots = remember {
         val cleaned = initialHops.map { it.trim() }.filter { it.isNotEmpty() }
-        val init = when {
+        when {
             cleaned.size >= 2 -> cleaned
             cleaned.size == 1 -> listOf(cleaned[0], "")
             else -> listOf("", "")
         }
-        mutableStateOf(init)
     }
+    var slots by remember { mutableStateOf(initialSlots) }
 
     // pickingSlotIndex >= 0 edits that slot; insertingRelay = true inserts before exit ONLY on selection.
     var pickingSlotIndex by remember { mutableIntStateOf(-1) }
@@ -123,6 +129,13 @@ fun ChainEditorScreen(
     var pickerSearch by remember { mutableStateOf("") }
     var pickerScope by remember { mutableStateOf("all") }
     var errorText by remember { mutableStateOf<String?>(null) }
+
+    val hasUnsavedChanges = name.trim() != initialName.trim() || slots != initialSlots
+    val requestBack = rememberUnsavedChangesBackHandler(
+        hasUnsavedChanges = hasUnsavedChanges,
+        onConfirmDiscard = onBack,
+        blockedByOverlay = insertingRelay || pickingSlotIndex in slots.indices,
+    )
 
     val profileById = remember(allProfiles) { allProfiles.associateBy { it.id } }
     val selectableNodes = remember(allProfiles, initialId) {
@@ -140,8 +153,7 @@ fun ChainEditorScreen(
     }
     fun isMissingNodeRef(ref: String): Boolean {
         val t = ref.trim()
-        if (!t.startsWith("node:")) return false
-        val pid = t.removePrefix("node:").toLongOrNull() ?: return true
+        val pid = t.nodeReferenceId() ?: return t.startsWith("node:")
         return profileById[pid] == null
     }
     val filledHops = remember(slots) { slots.filter { it.isNotBlank() } }
@@ -149,9 +161,10 @@ fun ChainEditorScreen(
 
     fun displayNameForRef(ref: String): String {
         val t = ref.trim()
+        val id = t.nodeReferenceId()
         return when {
-            t.startsWith("node:") -> {
-                val p = t.removePrefix("node:").toLongOrNull()?.let { profileById[it] }
+            id != null -> {
+                val p = profileById[id]
                 p?.let { stripLeadingGroupEmoji(it.name, stripEmojis) }
                     ?: (if (isEnglish) "Missing node (tap to replace)" else "节点已失效（点击重选）")
             }
@@ -216,6 +229,7 @@ fun ChainEditorScreen(
     val headerHazeState = remember { HazeState() }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.isImeVisible
     val stemColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (surfaces.isDark) 0.28f else 0.20f)
     val activeStemColor = primary.copy(alpha = if (surfaces.isDark) 0.55f else 0.42f)
 
@@ -237,12 +251,13 @@ fun ChainEditorScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
+                    .prismImeAndNavPadding()
                     .prismVerticalOverscroll(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusBarTop + PrismHeaderDefaults.ContentHeight + 12.dp,
-                    bottom = navBarBottom + 44.dp,
+                    bottom = 36.dp,
                 ),
             ) {
                 item(key = "name") {
@@ -301,9 +316,7 @@ fun ChainEditorScreen(
                         isLast -> if (isEnglish) "Exit" else "出口"
                         else -> if (isEnglish) "Relay" else "中继"
                     }
-                    val profile = ref.takeIf { it.startsWith("node:") }
-                        ?.removePrefix("node:")
-                        ?.toLongOrNull()
+                    val profile = ref.nodeReferenceId()
                         ?.let { profileById[it] }
                     val isGroupRef = ref.startsWith("pg:")
                     val isFilled = ref.isNotBlank()
@@ -396,7 +409,7 @@ fun ChainEditorScreen(
             title = if (isEnglish) "Chain Proxy" else "链式代理",
             hazeState = headerHazeState,
             blurAllowed = headerNeedsBlur,
-            onBack = onBack,
+            onBack = requestBack,
             modifier = Modifier.align(Alignment.TopCenter),
             actions = {
                 PrismTopIconButton(
@@ -501,6 +514,7 @@ fun ChainEditorScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -911,14 +925,14 @@ private fun ChainIconAction(
 ) {
     Box(
         modifier = Modifier
-            .size(32.dp)
+            .size(34.dp)
             .clip(CircleShape)
             .prismPressable(scaleDown = 0.84f, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         HacIcon(
             glyph = glyph,
-            size = 14.dp,
+            size = 16.dp,
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
         )
     }

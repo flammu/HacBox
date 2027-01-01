@@ -264,14 +264,20 @@ func ownerTable(proc *syscall.LazyProc, v6 bool, class uintptr) []byte {
 	if size < 4 {
 		return nil
 	}
-	// Leave room for endpoints created between the size and data queries.
-	buf := make([]byte, int(size)+256)
-	size = uint32(len(buf))
-	ret, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, family, class, 0)
-	if ret != 0 || size < 4 || int(size) > len(buf) {
-		return nil
+	// An owner table can grow between consecutive calls.
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, int(size)+256)
+		size = uint32(len(buf))
+		ret, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, family, class, 0)
+		if ret == uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
+			continue
+		}
+		if ret != 0 || size < 4 || int(size) > len(buf) {
+			return nil
+		}
+		return buf[:size]
 	}
-	return buf[:size]
+	return nil
 }
 
 func tcpTablePID(table []byte, local, remote netip.AddrPort) uint32 {
